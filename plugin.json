@@ -1,7 +1,7 @@
 {
   "name": "gemini-web-workflow",
   "displayName": "Gemini Web Workflow",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Bilateral Gemini Web + Antigravity workflow with capability-driven boundaries, zero-manual-input load/quota routing, thin-shell no-reload Web relay, soft file leases, and secure local MCP tools.",
   "keywords": [
     "gemini",

@@ -8,7 +8,7 @@ import { createAgyClient } from './agy-client.mjs';
 import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, renderReceipt } from './protocol.mjs';
 import { isRateLimitText } from './quota.mjs';
 
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 const BRIDGE_RUNTIME = join(
   process.env.LOCALAPPDATA || join(process.env.USERPROFILE || '', 'AppData', 'Local'),
   'GeminiBridge',
@@ -245,6 +245,48 @@ export function createHubServer(options = {}) {
       return;
     }
 
+    if (req.method === 'POST' && pathname === '/api/quota/calibrate') {
+      const body = await readBody(req);
+      const patch = {};
+      let fieldCount = 0;
+      for (const side of ['web', 'agy']) {
+        const raw = body?.[side];
+        if (raw === undefined) continue;
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          json(res, 400, { ok: false, error: `${side} must be an object` });
+          return;
+        }
+        const target = {};
+        for (const key of ['pct5h', 'pctWeekly']) {
+          if (raw[key] === undefined) continue;
+          const value = Number(raw[key]);
+          if (!Number.isFinite(value) || value < 0 || value > 100) {
+            json(res, 400, { ok: false, error: `${side}.${key} must be a number in 0..100` });
+            return;
+          }
+          target[key] = value;
+          fieldCount += 1;
+        }
+        for (const key of ['reset5hAt', 'resetWeeklyAt']) {
+          if (raw[key] === undefined) continue;
+          if (raw[key] !== null && String(raw[key]).trim() !== '' && !Number.isFinite(Date.parse(String(raw[key])))) {
+            json(res, 400, { ok: false, error: `${side}.${key} must be a valid timestamp` });
+            return;
+          }
+          target[key] = raw[key] ? String(raw[key]) : null;
+          fieldCount += 1;
+        }
+        patch[side] = target;
+      }
+      if (fieldCount === 0) {
+        json(res, 400, { ok: false, error: 'At least one web or agy quota field is required' });
+        return;
+      }
+      const routing = store.calibrateQuota(patch);
+      json(res, 200, { ok: true, quota: store.state.quota, routing });
+      return;
+    }
+
     if (req.method === 'POST' && pathname === '/api/settings') {
       const body = await readBody(req);
       const settings = store.updateSettings(body);
@@ -464,6 +506,7 @@ export function createHubServer(options = {}) {
         }
       }
       const routing = store.getRouting();
+      store.recordAgyTaskBurn(Date.now(), false);
       const adaptiveModel = ['web_heavy', 'conserve'].includes(routing.mode)
         ? (routing.recommendedAgyModel || 'flash')
         : (store.settings.defaultAgyModel || 'pro');

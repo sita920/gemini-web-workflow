@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHubServer } from '../server/hub-daemon.mjs';
 import { WorkflowStore, normalizePath, pathsOverlap, resolveLeasePath, atomicWriteFile } from '../server/store.mjs';
-import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, DEFAULT_WEB_SCOPE, DEFAULT_AGY_SCOPE, inferNeedsReply, buildRoleBrief } from '../server/protocol.mjs';
+import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, DEFAULT_WEB_SCOPE, DEFAULT_AGY_SCOPE, inferNeedsReply, buildRoleBrief, buildRelayPolicy } from '../server/protocol.mjs';
+import { evaluateRouting } from '../server/quota.mjs';
 
 const TOKEN = 'a'.repeat(64);
 const root = mkdtempSync(join(tmpdir(), 'gww-hub-test-'));
@@ -24,6 +25,56 @@ assert.equal(inferNeedsReply('closed'), false);
 assert.equal(inferNeedsReply('question'), true);
 assert.equal(inferNeedsReply('question', false), false);
 assert.equal(inferNeedsReply('fyi', true), true);
+const quotaNow = Date.now();
+const calibratedAt = new Date(quotaNow).toISOString();
+const dual = evaluateRouting({
+  quotaState: {
+    web: { pct5h: 33, pctWeekly: 57, calibratedAt, reset5hAt: null, resetWeeklyAt: null, burn5h: [], burnWeekly: [] },
+    agy: { pct5h: 67, pctWeekly: 67, calibratedAt, reset5hAt: null, resetWeeklyAt: null, burn5h: [], burnWeekly: [] },
+  },
+  snapshot: { available: false },
+  now: quotaNow,
+});
+assert.equal(dual.web.effectivePct, 33);
+assert.equal(dual.agy.effectivePct, 67);
+assert.equal(dual.web.bottleneck, '5h');
+assert.equal(dual.agy.bottleneck, '5h');
+assert.equal(dual.webSharePct, 33);
+assert.equal(dual.agySharePct, 67);
+assert.equal(dual.mode, 'agy_heavy');
+assert.equal(dual.recommendedAgyModel, 'pro');
+assert.equal(dual.label, 'AGY主力 W33/A67 (33:67)');
+function dualMode(webPct, agyPct) {
+  return evaluateRouting({
+    quotaState: {
+      web: { pct5h: webPct, pctWeekly: webPct, calibratedAt, burn5h: [], burnWeekly: [] },
+      agy: { pct5h: agyPct, pctWeekly: agyPct, calibratedAt, burn5h: [], burnWeekly: [] },
+    },
+    snapshot: { available: false }, now: quotaNow,
+  });
+}
+assert.equal(dualMode(10, 10).mode, 'conserve');
+assert.equal(dualMode(80, 10).mode, 'web_heavy');
+assert.equal(dualMode(33, 67).mode, 'agy_heavy');
+assert.equal(dualMode(60, 60).mode, 'balanced');
+assert.equal(dualMode(80, 30).recommendedAgyModel, 'flash');
+const halfWindow = new Date(quotaNow - 2.5 * 3600_000).toISOString();
+const rebound = evaluateRouting({
+  quotaState: {
+    web: { pct5h: 50, pctWeekly: 100, calibratedAt: halfWindow, burn5h: [{ at: quotaNow, delta: 10 }], burnWeekly: [] },
+    agy: { pct5h: 100, pctWeekly: 100, calibratedAt: halfWindow, burn5h: [], burnWeekly: [] },
+  }, snapshot: { available: false }, now: quotaNow,
+});
+assert.equal(rebound.web.effectivePct, 65);
+const resetQuota = {
+  web: { pct5h: 30, pctWeekly: 30, calibratedAt: halfWindow, reset5hAt: new Date(quotaNow - 1000).toISOString(), resetWeeklyAt: new Date(quotaNow - 1000).toISOString(), burn5h: [{ at: quotaNow - 2000, delta: 20 }], burnWeekly: [] },
+  agy: { pct5h: 100, pctWeekly: 100, calibratedAt: halfWindow, burn5h: [], burnWeekly: [] },
+};
+const recovered = evaluateRouting({ quotaState: resetQuota, snapshot: { available: false }, now: quotaNow });
+assert.equal(recovered.web.effectivePct, 100);
+const expiredQuota = { web: { pct5h: 100, pctWeekly: 100, calibratedAt: new Date(quotaNow - 7 * 3600_000).toISOString(), burn5h: [{ at: quotaNow - 6 * 3600_000, delta: 50 }], burnWeekly: [] }, agy: { pct5h: 100, pctWeekly: 100, calibratedAt, burn5h: [], burnWeekly: [] } };
+evaluateRouting({ quotaState: expiredQuota, snapshot: { available: false }, now: quotaNow });
+assert.equal(expiredQuota.web.burn5h.length, 0);
 
 assert.equal(normalizePath('.\\Foo\\Bar\\'), 'foo/bar');
 assert.equal(normalizePath('C:\\Repo\\Src\\'), 'c:/repo/src');
@@ -360,6 +411,8 @@ try {
   const quotaInitial = await api('/api/quota');
   assert.equal(quotaInitial.status, 200);
   assert.equal(quotaInitial.json.routing.mode, 'balanced');
+  assert.ok(quotaInitial.json.quota.web.burn5h.length > 0);
+  assert.ok(quotaInitial.json.quota.web.burnWeekly.length > 0);
   const rateLimited = await api('/api/quota/signal', {
     method: 'POST',
     body: { side: 'agy', kind: 'rate_limit', retryAfterSec: 300, reason: 'HTTP 429 RESOURCE_EXHAUSTED' },
@@ -367,12 +420,28 @@ try {
   assert.equal(rateLimited.status, 200);
   assert.equal(rateLimited.json.routing.mode, 'web_heavy');
   assert.equal(rateLimited.json.routing.recommendedAgyModel, 'flash');
+  const limitedQuota = await api('/api/quota');
+  assert.equal(limitedQuota.json.quota.agy.pct5h, 0);
+  assert.equal(limitedQuota.json.quota.agy.burn5h.length, 0);
   const clearedLimit = await api('/api/quota/signal', {
     method: 'POST',
     body: { side: 'agy', kind: 'clear', cleared: true },
   });
   assert.equal(clearedLimit.status, 200);
   assert.equal(clearedLimit.json.routing.mode, 'balanced');
+  const calibration = await api('/api/quota/calibrate', {
+    method: 'POST',
+    body: {
+      web: { pct5h: 33, pctWeekly: 57 },
+      agy: { pct5h: 67, pctWeekly: 67 },
+    },
+  });
+  assert.equal(calibration.status, 200);
+  assert.equal(calibration.json.routing.label, 'AGY主力 W33/A67 (33:67)');
+  assert.equal(buildRelayPolicy(calibration.json.routing).routingLabel, 'AGY主力 W33/A67 (33:67)');
+  assert.equal((await api('/api/quota/calibrate', { method: 'POST', body: { web: { pct5h: 101 } } })).status, 400);
+  assert.equal((await api('/api/quota/calibrate', { method: 'POST', body: {} })).status, 400);
+
 
   const snapPath = join(root, 'agy-snapshot.json');
   writeFileSync(snapPath, JSON.stringify({

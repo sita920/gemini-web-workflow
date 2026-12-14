@@ -10,7 +10,7 @@ const DATA_DIR = resolve(process.env.GEMINI_WEB_WORKFLOW_DATA_DIR || join(PLUGIN
 const RUNTIME_FILE = join(DATA_DIR, 'hub-runtime.json');
 const HUB_PORT = Number(process.env.GEMINI_WEB_WORKFLOW_PORT || 47665);
 const RESOURCE_URI = 'ui://gemini-web-workflow/panel.html';
-const SERVER_INFO = { name: 'gemini-web-workflow', version: '0.3.0' };
+const SERVER_INFO = { name: 'gemini-web-workflow', version: '0.3.1' };
 
 const FALLBACK_PANEL = `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -333,6 +333,49 @@ const tools = [
         },
       });
       return toolResult(data, { text: `Routing updated: ${data.routing?.mode || 'balanced'}.` });
+    },
+  },
+  {
+    name: 'workflow_calibrate_quota',
+    description: 'Calibrate Web/AGY 5-hour and weekly quota percentages and reset timestamps.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        webPct5h: { type: 'number' },
+        webPctWeekly: { type: 'number' },
+        webReset5hAt: { type: 'string' },
+        webResetWeeklyAt: { type: 'string' },
+        agyPct5h: { type: 'number' },
+        agyPctWeekly: { type: 'number' },
+        agyReset5hAt: { type: 'string' },
+        agyResetWeeklyAt: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const web = { ...(args.web && typeof args.web === 'object' ? args.web : {}) };
+      const agy = { ...(args.agy && typeof args.agy === 'object' ? args.agy : {}) };
+      for (const [key, value] of Object.entries({
+        pct5h: args.webPct5h,
+        pctWeekly: args.webPctWeekly,
+        reset5hAt: args.webReset5hAt,
+        resetWeeklyAt: args.webResetWeeklyAt,
+      })) {
+        if (value !== undefined) web[key] = value;
+      }
+      for (const [key, value] of Object.entries({
+        pct5h: args.agyPct5h,
+        pctWeekly: args.agyPctWeekly,
+        reset5hAt: args.agyReset5hAt,
+        resetWeeklyAt: args.agyResetWeeklyAt,
+      })) {
+        if (value !== undefined) agy[key] = value;
+      }
+      const body = {};
+      if (Object.keys(web).length) body.web = web;
+      if (Object.keys(agy).length) body.agy = agy;
+      const data = await hubFetch('/api/quota/calibrate', { method: 'POST', body });
+      return toolResult(data, { text: `Quota calibrated: ${data.routing?.label || data.routing?.mode || 'balanced'}.` });
     },
   },
   {

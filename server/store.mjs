@@ -18,6 +18,10 @@ import {
   pruneBurnTimestamps,
   evaluateRouting,
   computeWebMountHash,
+  defaultDualQuota,
+  ensureDualQuota,
+  recordQuotaBurn,
+  applyAgySnapshotCost,
 } from './quota.mjs';
 
 export const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -79,6 +83,7 @@ function freshState() {
     leases: [],
     lsRegistration: null,
     quota: {
+      ...defaultDualQuota(),
       agyRateLimitedUntil: null,
       agyRateLimitReason: '',
       webBurnTimestamps: [],
@@ -229,11 +234,12 @@ export class WorkflowStore {
       tasks: asArray(parsed?.tasks),
       leases: asArray(parsed?.leases),
       lsRegistration,
-      quota: {
+      quota: ensureDualQuota({
+        ...(parsed?.quota && typeof parsed.quota === 'object' ? parsed.quota : {}),
         agyRateLimitedUntil: parsed?.quota?.agyRateLimitedUntil || null,
         agyRateLimitReason: String(parsed?.quota?.agyRateLimitReason || ''),
         webBurnTimestamps: pruneBurnTimestamps(parsed?.quota?.webBurnTimestamps),
-      },
+      }),
     };
   }
 
@@ -481,7 +487,11 @@ export class WorkflowStore {
         thread.lastAutoRelayAt = null;
       }
     }
-    if (message.from === 'web') this.recordWebActivity(Date.now(), false);
+    if (message.from === 'web') {
+      this.recordWebActivity(Date.now(), false);
+      this.recordWebBurn(Date.now(), false);
+    }
+    if (message.from === 'agy') this.recordAgyTaskBurn(Date.now(), false);
     this.save();
     this.event('message.sent', { messageId: message.id, threadId: message.threadId, from: message.from, to: message.to, kind: message.kind });
     return message;
@@ -585,7 +595,10 @@ export class WorkflowStore {
       expiresAt,
     };
     this.state.leases.push(lease);
-    if (lease.owner === 'web') this.recordWebActivity(Date.now(), false);
+    if (lease.owner === 'web') {
+      this.recordWebActivity(Date.now(), false);
+      this.recordWebBurn(Date.now(), false);
+    }
     this.save();
     this.event('lease.claimed', { leaseId: lease.id, owner: lease.owner, threadId: lease.threadId, paths: wanted });
     return { ok: true, conflicts: [], lease: { ...clone(lease), leaseId: lease.id }, leases: [{ ...clone(lease), leaseId: lease.id }] };
@@ -760,26 +773,50 @@ export class WorkflowStore {
   }
 
   recordWebActivity(now = Date.now(), persist = true) {
-    if (!this.state.quota) {
-      this.state.quota = { agyRateLimitedUntil: null, agyRateLimitReason: '', webBurnTimestamps: [] };
-    }
+    this.state.quota = ensureDualQuota(this.state.quota || {});
     const list = pruneBurnTimestamps(this.state.quota.webBurnTimestamps, now);
     list.push(now);
     this.state.quota.webBurnTimestamps = pruneBurnTimestamps(list, now);
     if (persist) this.save();
   }
 
+  recordWebBurn(now = Date.now(), persist = true) {
+    this.state.quota = ensureDualQuota(this.state.quota || {});
+    recordQuotaBurn(this.state.quota, 'web', '5h', Number(process.env.GWW_WEB_BURN_5H_PCT) || 1.5, now);
+    recordQuotaBurn(this.state.quota, 'web', 'weekly', Number(process.env.GWW_WEB_BURN_WEEKLY_PCT) || 0.3, now);
+    if (persist) this.save();
+  }
+
+  recordAgyTaskBurn(now = Date.now(), persist = true) {
+    this.state.quota = ensureDualQuota(this.state.quota || {});
+    if (this.agySnapshotFresh && this.state.quota.agy.lastSnapshotCostUsd !== null) return;
+    recordQuotaBurn(this.state.quota, 'agy', '5h', Number(process.env.GWW_AGY_TASK_BURN_5H_PCT) || 1.5, now);
+    recordQuotaBurn(this.state.quota, 'agy', 'weekly', Number(process.env.GWW_AGY_TASK_BURN_WEEKLY_PCT) || 0.3, now);
+    if (persist) this.save();
+  }
+
   recordAgyRateLimit({ retryAfterSec = 1800, reason = 'rate_limit', cleared = false } = {}, now = Date.now()) {
-    if (!this.state.quota) {
-      this.state.quota = { agyRateLimitedUntil: null, agyRateLimitReason: '', webBurnTimestamps: [] };
-    }
+    this.state.quota = ensureDualQuota(this.state.quota || {});
     if (cleared) {
       this.state.quota.agyRateLimitedUntil = null;
       this.state.quota.agyRateLimitReason = '';
+      this.state.quota.agy.rateLimitedUntil = null;
+      this.state.quota.agy.pct5h = Number.isFinite(Number(this.state.quota.agy.preRateLimitPct5h))
+        ? Number(this.state.quota.agy.preRateLimitPct5h)
+        : 100;
+      this.state.quota.agy.preRateLimitPct5h = null;
+      this.state.quota.agy.calibratedAt = null;
+      this.state.quota.agy.burn5h = [];
     } else {
       const sec = Math.min(7200, Math.max(60, Number(retryAfterSec) || 1800));
-      this.state.quota.agyRateLimitedUntil = new Date(now + sec * 1000).toISOString();
+      const until = new Date(now + sec * 1000).toISOString();
+      this.state.quota.agyRateLimitedUntil = until;
       this.state.quota.agyRateLimitReason = String(reason || 'rate_limit').slice(0, 200);
+      this.state.quota.agy.rateLimitedUntil = until;
+      this.state.quota.agy.preRateLimitPct5h = Number(this.state.quota.agy.pct5h);
+      this.state.quota.agy.pct5h = 0;
+      this.state.quota.agy.calibratedAt = nowIso();
+      this.state.quota.agy.burn5h = [];
     }
     this.save();
     this.event('quota.agy_rate_limit', {
@@ -791,16 +828,38 @@ export class WorkflowStore {
   }
 
   getRouting(now = Date.now()) {
-    if (!this.state.quota) {
-      this.state.quota = { agyRateLimitedUntil: null, agyRateLimitReason: '', webBurnTimestamps: [] };
-    }
+    this.state.quota = ensureDualQuota(this.state.quota || {});
     const snapshot = readAgyMonitorSnapshot(this.agySnapshotPath, now);
+    this.agySnapshotFresh = Boolean(snapshot?.available && Number.isFinite(Number(snapshot.sessionCostUsd)));
+    const before = JSON.stringify(this.state.quota.agy);
+    applyAgySnapshotCost(this.state.quota, snapshot, now);
+    if (JSON.stringify(this.state.quota.agy) !== before) this.save();
     return evaluateRouting({
       quotaState: this.state.quota,
       snapshot,
       now,
       thresholds: this.routingThresholds,
     });
+  }
+
+  calibrateQuota(patch = {}, now = Date.now()) {
+    this.state.quota = ensureDualQuota(this.state.quota || {});
+    for (const side of ['web', 'agy']) {
+      const values = patch?.[side];
+      if (!values || typeof values !== 'object') continue;
+      const target = this.state.quota[side];
+      for (const key of ['pct5h', 'pctWeekly']) {
+        if (values[key] !== undefined) target[key] = Math.min(100, Math.max(0, Number(values[key])));
+      }
+      for (const key of ['reset5hAt', 'resetWeeklyAt']) {
+        if (values[key] !== undefined) target[key] = values[key] || null;
+      }
+      target.calibratedAt = nowIso();
+      target.burn5h = [];
+      target.burnWeekly = [];
+    }
+    this.save();
+    return this.getRouting(now);
   }
 
   snapshot(options = {}) {

@@ -280,6 +280,7 @@ try {
     'workflow_release_lease',
     'workflow_complete_task',
     'workflow_report_rate_limit',
+    'workflow_calibrate_quota',
     'app_get_snapshot',
     'app_update_settings',
     'app_toggle_emergency_stop',
@@ -344,6 +345,22 @@ try {
     arguments: { cleared: true },
   });
   assert.equal(cleared429.structuredContent.routing.mode, 'balanced');
+
+  const calibrated = await rpc.request('tools/call', {
+    name: 'workflow_calibrate_quota',
+    arguments: { webPct5h: 33, webPctWeekly: 57, agyPct5h: 67, agyPctWeekly: 67 },
+  });
+  assert.equal(calibrated.structuredContent.routing.mode, 'agy_heavy');
+  assert.equal(calibrated.structuredContent.routing.webSharePct, 33);
+  assert.equal(calibrated.structuredContent.routing.agySharePct, 67);
+  assert.equal(calibrated.structuredContent.routing.label, 'AGY主力 W33/A67 (33:67)');
+  const calibrateTool = listed.tools.find((tool) => tool.name === 'workflow_calibrate_quota');
+  assert.equal(calibrateTool.inputSchema.properties.web, undefined);
+  assert.equal(calibrateTool.inputSchema.properties.webPct5h.type, 'number');
+  await rpc.request('tools/call', {
+    name: 'workflow_calibrate_quota',
+    arguments: { webPct5h: 100, webPctWeekly: 100, agyPct5h: 100, agyPctWeekly: 100 },
+  });
 
   const bigBody = 'b'.repeat(5000);
   const bigSent = await api('/api/messages/send', {
