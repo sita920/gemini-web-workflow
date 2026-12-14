@@ -1,0 +1,11 @@
+{
+  "gemini-web-workflow-inbox": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node -e \"import(require('url').pathToFileURL(require('path').join(require('os').homedir(),'.gemini','config','plugins','gemini-web-workflow','hooks','pre-invocation.mjs')).href)\"",
+        "timeout": 5
+      }
+    ]
+  }
+}

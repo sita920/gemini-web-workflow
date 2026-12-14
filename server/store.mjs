@@ -1,0 +1,798 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, appendFileSync, statSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  MAX_MESSAGE_BODY_CHARS,
+  DEFAULT_WEB_SCOPE,
+  DEFAULT_AGY_SCOPE,
+  DEFAULT_ROLE_CHARTER,
+  CHARTER_HASH,
+  inferNeedsReply,
+  buildRoleBrief,
+} from './protocol.mjs';
+
+export const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+export const DEFAULT_DATA_DIR = join(PLUGIN_ROOT, '.data');
+export const DEFAULT_BRIDGE_MEMORY_DIR = join(
+  process.env.LOCALAPPDATA || join(process.env.USERPROFILE || '', 'AppData', 'Local'),
+  'GeminiBridge',
+  'memory',
+);
+
+export const DEFAULT_SETTINGS = Object.freeze({
+  autoRelayEnabled: false,
+  autoRelayMaxTurns: 6,
+  autoRelayCooldownSec: 15,
+  autoWakeAgyPane: true,
+  defaultAgyModel: 'pro',
+  leaseTtlMinutes: 30,
+  syncBridgeMemory: true,
+  emergencyStopped: false,
+});
+
+let atomicCounter = 0;
+export function atomicWriteFile(targetPath, content) {
+  const target = resolve(targetPath);
+  mkdirSync(dirname(target), { recursive: true });
+  const tmp = `${target}.${process.pid}.${Date.now()}.${atomicCounter++}.tmp`;
+  writeFileSync(tmp, content, 'utf-8');
+  let lastError;
+  for (let attempt = 0; attempt <= 6; attempt += 1) {
+    try {
+      renameSync(tmp, target);
+      return target;
+    } catch (error) {
+      lastError = error;
+      if (!['EPERM', 'EBUSY'].includes(error?.code) || attempt === 6) break;
+      const until = Date.now() + 15 * (attempt + 1);
+      while (Date.now() < until) { /* short synchronous backoff */ }
+    }
+  }
+  try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
+  throw lastError;
+}
+
+export function resolveDataDir(explicit) {
+  return resolve(explicit || process.env.GEMINI_WEB_WORKFLOW_DATA_DIR || DEFAULT_DATA_DIR);
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function freshState() {
+  return {
+    version: 1,
+    settings: { ...DEFAULT_SETTINGS },
+    threads: [],
+    messages: [],
+    tasks: [],
+    leases: [],
+    lsRegistration: null,
+    createdAt: nowIso(),
+    updatedAt: nowIso(),
+  };
+}
+
+function clone(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function asArray(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+/**
+ * Normalize a path for soft-lease comparison. This is intentionally lexical:
+ * leases must not fail because an overlapping path does not exist yet.
+ */
+export function normalizePath(input) {
+  if (typeof input !== 'string') return '';
+  let value = input.trim().replace(/\\/g, '/');
+  if (!value) return '';
+  while (value.startsWith('./')) value = value.slice(2);
+  const drive = /^([a-zA-Z]):/.exec(value);
+  const prefix = drive ? `${drive[1].toLowerCase()}:` : value.startsWith('/') ? '/' : '';
+  if (drive) value = value.slice(2);
+  const parts = [];
+  for (const part of value.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (parts.length) parts.pop();
+      continue;
+    }
+    parts.push(part);
+  }
+  const joined = parts.join('/');
+  if (!prefix) return joined.toLowerCase();
+  if (prefix === '/') return `/${joined}`.replace(/\/+$/, '').toLowerCase();
+  return `${prefix}/${joined}`.replace(/\/+$/, '').toLowerCase();
+}
+
+export function pathsOverlap(a, b) {
+  const left = normalizePath(a);
+  const right = normalizePath(b);
+  if (!left || !right) return false;
+  return left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
+}
+
+export function resolveLeasePath(input, projectRoot) {
+  const raw = typeof input === 'string' ? input.trim() : '';
+  const slash = raw.replace(/\\/g, '/');
+  if (!raw || raw === '.' || raw === '..' || slash === '/' || /^[a-zA-Z]:\/?$/.test(slash)) {
+    throw { status: 400, message: `Invalid or overly broad lease path: ${raw || '(empty)'}` };
+  }
+  const hasDrive = /^[a-zA-Z]:/.test(raw);
+  const absolute = hasDrive || slash.startsWith('/');
+  const target = !absolute && projectRoot ? join(String(projectRoot), raw) : raw;
+  const normalized = normalizePath(target);
+  if (!normalized) throw { status: 400, message: `Invalid or overly broad lease path: ${raw}` };
+  return normalized;
+}
+
+export function truncateUtf8(text, maxBytes, suffix = '\n…[truncated]\n') {
+  const value = String(text ?? '');
+  if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value;
+  const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+  let buffer = Buffer.from(value, 'utf8').subarray(0, Math.max(0, maxBytes - suffixBytes));
+  let out = buffer.toString('utf8');
+  while (out.endsWith('\uFFFD')) out = out.slice(0, -1);
+  return out + suffix;
+}
+
+function newestFirst(a, b) {
+  return new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime();
+}
+
+export function publicThread(thread) {
+  if (!thread) return null;
+  return {
+    ...thread,
+    threadId: thread.id,
+    roleAgreement: thread.roleAgreement || (thread.agyConversationId ? 'agreed' : 'pending'),
+    roleBrief: buildRoleBrief(thread),
+    charterHash: CHARTER_HASH,
+    autoRelayCount: Number(thread.autoRelayCount) || 0,
+    autoRelayLimitReached: Boolean(thread.autoRelayLimitReached),
+  };
+}
+
+export class WorkflowStore {
+  constructor(options = {}) {
+    this.pluginRoot = resolve(options.pluginRoot || PLUGIN_ROOT);
+    this.dataDir = resolveDataDir(options.dataDir);
+    this.stateFile = join(this.dataDir, 'workflow-state.json');
+    this.eventsFile = join(this.dataDir, 'events.jsonl');
+    this.bridgeMemoryDir = options.bridgeMemoryDir || process.env.GEMINI_WEB_WORKFLOW_BRIDGE_MEMORY_DIR || DEFAULT_BRIDGE_MEMORY_DIR;
+    this.state = this.load();
+  }
+
+  ensureDataDir() {
+    mkdirSync(this.dataDir, { recursive: true });
+  }
+
+  load() {
+    this.ensureDataDir();
+    if (!existsSync(this.stateFile)) return freshState();
+    let raw;
+    try {
+      raw = readFileSync(this.stateFile, 'utf-8');
+    } catch {
+      return freshState();
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      try {
+        renameSync(this.stateFile, join(this.dataDir, `workflow-state.corrupt.${Date.now()}.json`));
+      } catch {
+        // Keep the original corrupt file if the backup rename fails.
+      }
+      return freshState();
+    }
+    const base = freshState();
+    let lsRegistration = parsed?.lsRegistration || null;
+    if (lsRegistration && typeof lsRegistration === 'object') {
+      const legacyCsrf = typeof lsRegistration.csrfToken === 'string' ? lsRegistration.csrfToken : '';
+      lsRegistration = {
+        lsAddress: String(lsRegistration.lsAddress || ''),
+        csrfHash: String(lsRegistration.csrfHash || ''),
+        hasCsrfToken: Boolean(lsRegistration.hasCsrfToken || legacyCsrf),
+        hubPid: Number(lsRegistration.hubPid) || 0,
+        conversationId: String(lsRegistration.conversationId || ''),
+        updatedAt: lsRegistration.updatedAt || lsRegistration.registeredAt || nowIso(),
+      };
+    }
+    return {
+      ...base,
+      ...(parsed && typeof parsed === 'object' ? parsed : {}),
+      settings: { ...DEFAULT_SETTINGS, ...(parsed?.settings || {}) },
+      threads: asArray(parsed?.threads),
+      messages: asArray(parsed?.messages),
+      tasks: asArray(parsed?.tasks),
+      leases: asArray(parsed?.leases),
+      lsRegistration,
+    };
+  }
+
+  pruneState() {
+    if (this.state.threads.length > 50) {
+      const primary = this.state.threads.filter((item) => item.status === 'active').sort(newestFirst).slice(0, 50);
+      const keep = new Set(primary.map((item) => item.id));
+      if (keep.size < 50) {
+        for (const item of this.state.threads.filter((item) => item.status !== 'active').sort(newestFirst)) {
+          if (keep.size >= 50) break;
+          keep.add(item.id);
+        }
+      }
+      this.state.threads = this.state.threads.filter((item) => keep.has(item.id));
+    }
+    if (this.state.messages.length > 200) {
+      const keep = new Set(this.state.messages.filter((item) => item.unread).sort(newestFirst).slice(0, 200).map((item) => item.id));
+      for (const item of this.state.messages.filter((item) => !item.unread).sort(newestFirst)) {
+        if (keep.size >= 200) break;
+        keep.add(item.id);
+      }
+      this.state.messages = this.state.messages.filter((item) => keep.has(item.id));
+    }
+    if (this.state.tasks.length > 100) {
+      const keep = new Set(this.state.tasks.filter((item) => item.status !== 'completed').sort(newestFirst).slice(0, 100).map((item) => item.id));
+      for (const item of this.state.tasks.filter((item) => item.status === 'completed').sort(newestFirst)) {
+        if (keep.size >= 100) break;
+        keep.add(item.id);
+      }
+      this.state.tasks = this.state.tasks.filter((item) => keep.has(item.id));
+    }
+  }
+
+  rotateEventsIfNeeded() {
+    try {
+      if (!existsSync(this.eventsFile) || statSync(this.eventsFile).size <= 1048576) return;
+      const lines = readFileSync(this.eventsFile, 'utf-8').split(/\r?\n/).filter(Boolean);
+      atomicWriteFile(this.eventsFile, `${lines.slice(-500).join('\n')}\n`);
+    } catch {
+      // Audit rotation must never break the workflow.
+    }
+  }
+
+  save() {
+    this.ensureDataDir();
+    this.state.updatedAt = nowIso();
+    this.pruneState();
+    atomicWriteFile(this.stateFile, `${JSON.stringify(this.state, null, 2)}\n`);
+  }
+
+  event(type, data = {}) {
+    try {
+      this.ensureDataDir();
+      appendFileSync(this.eventsFile, `${JSON.stringify({ at: nowIso(), type, ...data })}\n`, 'utf-8');
+      this.rotateEventsIfNeeded();
+    } catch {
+      // Audit logging must never break the workflow.
+    }
+  }
+
+  get settings() {
+    return this.state.settings;
+  }
+
+  updateSettings(patch = {}) {
+    const next = { ...this.state.settings };
+    const bounds = {
+      autoRelayMaxTurns: [1, 20],
+      autoRelayCooldownSec: [5, 120],
+      leaseTtlMinutes: [5, 180],
+    };
+    for (const key of Object.keys(DEFAULT_SETTINGS)) {
+      if (!(key in patch)) continue;
+      const fallback = DEFAULT_SETTINGS[key];
+      if (typeof fallback === 'boolean') next[key] = Boolean(patch[key]);
+      else if (key in bounds) {
+        const value = Number(patch[key]);
+        if (Number.isFinite(value)) next[key] = Math.min(bounds[key][1], Math.max(bounds[key][0], Math.round(value)));
+      } else if (key === 'defaultAgyModel') {
+        const model = String(patch[key] || '').trim();
+        next[key] = ['pro', 'flash', 'flash_lite', 'inherit'].includes(model) ? model : 'pro';
+      } else if (typeof patch[key] === 'string' && patch[key].trim()) {
+        next[key] = patch[key].trim();
+      }
+    }
+    const turnedOn = !this.state.settings.autoRelayEnabled && next.autoRelayEnabled;
+    this.state.settings = next;
+    if (turnedOn) this.resetAutoRelay();
+    this.save();
+    this.event('settings.updated', { settings: next });
+    return next;
+  }
+
+  resetAutoRelay(threadId = '') {
+    const matches = threadId
+      ? this.state.threads.filter((thread) => thread.id === threadId)
+      : this.state.threads.filter((thread) => Number(thread.autoRelayCount) > 0 || thread.autoRelayLimitReached);
+    for (const thread of matches) {
+      thread.autoRelayCount = 0;
+      thread.autoRelayLimitReached = false;
+      thread.lastAutoRelayAt = null;
+      thread.updatedAt = nowIso();
+    }
+    if (matches.length) this.save();
+    return { ok: true, reset: matches.length };
+  }
+
+  setEmergencyStop(stopped) {
+    this.state.settings.emergencyStopped = Boolean(stopped);
+    this.save();
+    this.event('emergency.stop', { stopped: this.state.settings.emergencyStopped });
+    return this.state.settings.emergencyStopped;
+  }
+
+  getLsRegistration() {
+    return this.state.lsRegistration;
+  }
+
+  registerLs({ lsAddress, csrfHash, hubPid, conversationId }) {
+    const address = String(lsAddress || '').trim().replace(/\/+$/, '');
+    const hash = String(csrfHash || '');
+    this.state.lsRegistration = {
+      lsAddress: /^https?:\/\//i.test(address) ? address : `http://${address}`,
+      csrfHash: hash,
+      hasCsrfToken: Boolean(hash),
+      hubPid: Number(hubPid) || 0,
+      conversationId: String(conversationId || ''),
+      updatedAt: nowIso(),
+    };
+    this.save();
+    this.event('agy.ls_registered', { lsAddress: this.state.lsRegistration.lsAddress, hasCsrfToken: Boolean(hash) });
+    return this.state.lsRegistration;
+  }
+
+  findThread({ threadId, webChatPath, agyConversationId } = {}) {
+    const list = this.state.threads;
+    if (threadId) {
+      const found = list.find((thread) => thread.id === threadId);
+      if (found) return found;
+    }
+    const normalizedWeb = normalizePath(webChatPath);
+    if (normalizedWeb) {
+      const found = list.find((thread) => normalizePath(thread.webChatPath) === normalizedWeb);
+      if (found) return found;
+    }
+    if (agyConversationId) {
+      const found = list.find((thread) => thread.agyConversationId === agyConversationId);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  createThread(input = {}) {
+    const at = nowIso();
+    const thread = {
+      id: input.threadId || randomUUID(),
+      project: String(input.project || '').trim(),
+      projectRoot: String(input.projectRoot || '').trim(),
+      webChatPath: String(input.webChatPath || '').trim(),
+      agyConversationId: String(input.agyConversationId || '').trim(),
+      agyMode: String(input.agyMode || '').trim(),
+      proposal: String(input.proposal || '').trim(),
+      webScope: input.webScope ?? null,
+      agyScope: input.agyScope ?? null,
+      status: 'active',
+      autoRelayCount: 0,
+      lastAutoRelayAt: null,
+      autoRelayLimitReached: false,
+      createdAt: at,
+      updatedAt: at,
+      linkedAt: input.agyConversationId ? at : null,
+    };
+    this.state.threads.push(thread);
+    return thread;
+  }
+
+  upsertThread(input = {}) {
+    let thread = this.findThread({
+      threadId: input.threadId,
+      webChatPath: input.webChatPath,
+      agyConversationId: input.agyConversationId,
+    });
+    const created = !thread;
+    if (!thread) thread = this.createThread(input);
+    const fields = ['project', 'projectRoot', 'webChatPath', 'agyConversationId', 'agyMode', 'proposal', 'webScope', 'agyScope'];
+    for (const field of fields) {
+      if (input[field] !== undefined && input[field] !== null && input[field] !== '') thread[field] = input[field];
+    }
+    if (input.agyConversationId && !thread.linkedAt) thread.linkedAt = nowIso();
+    if (!thread.webScope) thread.webScope = DEFAULT_WEB_SCOPE;
+    if (!thread.agyScope) thread.agyScope = DEFAULT_AGY_SCOPE;
+    if (input.status) thread.status = input.status;
+    thread.updatedAt = nowIso();
+    this.save();
+    if (created) this.event('thread.created', { threadId: thread.id });
+    return { thread, created };
+  }
+
+  linkThread(input = {}) {
+    const threadResult = this.upsertThread({ ...input, status: 'active' });
+    const thread = threadResult.thread;
+    thread.agyConversationId = String(input.agyConversationId || thread.agyConversationId || '');
+    thread.linkedAt = nowIso();
+    thread.updatedAt = nowIso();
+    this.save();
+    this.event('thread.linked', { threadId: thread.id, agyConversationId: thread.agyConversationId });
+    return thread;
+  }
+
+  getThreads(filters = {}) {
+    const normalizedWeb = normalizePath(filters.webChatPath);
+    return this.state.threads
+      .filter((thread) => !filters.threadId || thread.id === filters.threadId)
+      .filter((thread) => !normalizedWeb || !thread.webChatPath || normalizePath(thread.webChatPath) === normalizedWeb)
+      .filter((thread) => !filters.agyConversationId || thread.agyConversationId === filters.agyConversationId)
+      .map(publicThread);
+  }
+
+  sendMessage(input = {}) {
+    const body = String(input.body || '');
+    if (body.length > MAX_MESSAGE_BODY_CHARS) throw { status: 400, message: `Message body exceeds ${MAX_MESSAGE_BODY_CHARS} characters` };
+    const message = {
+      id: input.messageId || randomUUID(),
+      threadId: String(input.threadId || ''),
+      from: input.from === 'agy' ? 'agy' : 'web',
+      to: input.to === 'web' ? 'web' : 'agy',
+      kind: String(input.kind || 'note'),
+      title: String(input.title || ''),
+      body,
+      payload: input.payload ?? null,
+      needsReply: inferNeedsReply(input.kind, input.needsReply),
+      ownedPaths: Array.isArray(input.ownedPaths) ? input.ownedPaths.map(String) : [],
+      unread: input.unread !== false,
+      deliveryState: input.deliveryState || 'pending',
+      createdAt: nowIso(),
+      ackAt: null,
+    };
+    this.state.messages.push(message);
+    const thread = this.state.threads.find((item) => item.id === message.threadId);
+    if (thread) {
+      thread.updatedAt = nowIso();
+      if (message.from === 'web') {
+        thread.autoRelayCount = 0;
+        thread.autoRelayLimitReached = false;
+        thread.lastAutoRelayAt = null;
+      }
+    }
+    this.save();
+    this.event('message.sent', { messageId: message.id, threadId: message.threadId, from: message.from, to: message.to, kind: message.kind });
+    return message;
+  }
+
+  getInbox({ to = 'agy', threadId, webChatPath, agyConversationId, unreadOnly = false } = {}) {
+    let threadIds = null;
+    if (threadId || webChatPath || agyConversationId) {
+      threadIds = new Set(this.getThreads({ threadId, webChatPath, agyConversationId }).map((thread) => thread.id));
+    }
+    return this.state.messages
+      .filter((message) => message.to === to)
+      .filter((message) => !threadIds || threadIds.has(message.threadId))
+      .filter((message) => !unreadOnly || message.unread)
+      .map(clone);
+  }
+
+  ackMessages(messageIds, deliveryState = 'acknowledged') {
+    const ids = new Set(asArray(messageIds).map(String));
+    const acked = [];
+    for (const message of this.state.messages) {
+      if (!ids.has(message.id)) continue;
+      message.unread = false;
+      message.deliveryState = deliveryState;
+      message.ackAt = nowIso();
+      acked.push(message.id);
+    }
+    this.save();
+    if (acked.length) this.event('message.acked', { messageIds: acked });
+    return acked;
+  }
+
+  incrementAutoRelay(threadId) {
+    const thread = this.state.threads.find((item) => item.id === threadId);
+    if (!thread) return null;
+    const max = Math.max(1, Number(this.state.settings.autoRelayMaxTurns) || 6);
+    thread.autoRelayCount = (Number(thread.autoRelayCount) || 0) + 1;
+    thread.lastAutoRelayAt = nowIso();
+    thread.autoRelayLimitReached = thread.autoRelayCount >= max;
+    thread.updatedAt = nowIso();
+    this.save();
+    this.event('thread.auto_relay', { threadId, count: thread.autoRelayCount, limitReached: thread.autoRelayLimitReached });
+    return publicThread(thread);
+  }
+
+  pruneLeases() {
+    const at = Date.now();
+    const before = this.state.leases.length;
+    this.state.leases = this.state.leases.filter((lease) => new Date(lease.expiresAt).getTime() > at);
+    if (this.state.leases.length !== before) this.save();
+  }
+
+  activeLeases() {
+    this.pruneLeases();
+    return this.state.leases.map((lease) => ({ ...clone(lease), leaseId: lease.id }));
+  }
+
+  checkLeases({ owner = 'agy', paths = [], excludeOwner = null, threadId = null, projectRoot = '' } = {}) {
+    this.pruneLeases();
+    const thread = threadId ? this.state.threads.find((item) => item.id === threadId) : null;
+    const root = projectRoot || thread?.projectRoot || '';
+    const wanted = asArray(paths).map((path) => resolveLeasePath(path, root));
+    const conflicts = [];
+    for (const lease of this.state.leases) {
+      if (excludeOwner && lease.owner === excludeOwner) continue;
+      if (threadId && lease.threadId === threadId && lease.owner === owner) continue;
+      for (const path of asArray(lease.paths)) {
+        for (const wantedPath of wanted) {
+          if (pathsOverlap(path, wantedPath)) {
+            conflicts.push({
+              path: wantedPath,
+              leasePath: path,
+              owner: lease.owner,
+              threadId: lease.threadId,
+              expiresAt: lease.expiresAt,
+            });
+          }
+        }
+      }
+    }
+    return { ok: conflicts.length === 0, conflicts, normalizedPaths: wanted };
+  }
+
+  claimLeases({ owner = 'agy', threadId = '', paths = [], ttlMinutes, excludeOwner = null, projectRoot = '' } = {}) {
+    const thread = threadId ? this.state.threads.find((item) => item.id === threadId) : null;
+    const root = projectRoot || thread?.projectRoot || '';
+    const check = this.checkLeases({ owner, paths, excludeOwner, threadId, projectRoot: root });
+    if (!check.ok) return { ...check, leases: [] };
+    const wanted = check.normalizedPaths;
+    if (!wanted.length) return { ok: false, error: 'No paths supplied', conflicts: [], leases: [] };
+    const configured = Number(ttlMinutes) || Number(this.state.settings.leaseTtlMinutes) || 30;
+    const ttl = Math.min(180, Math.max(5, configured));
+    const at = nowIso();
+    const expiresAt = new Date(Date.now() + ttl * 60_000).toISOString();
+    const lease = {
+      id: randomUUID(),
+      owner: owner === 'web' ? 'web' : 'agy',
+      threadId: String(threadId || ''),
+      paths: wanted,
+      claimedAt: at,
+      expiresAt,
+    };
+    this.state.leases.push(lease);
+    this.save();
+    this.event('lease.claimed', { leaseId: lease.id, owner: lease.owner, threadId: lease.threadId, paths: wanted });
+    return { ok: true, conflicts: [], lease: { ...clone(lease), leaseId: lease.id }, leases: [{ ...clone(lease), leaseId: lease.id }] };
+  }
+
+  releaseLeases({ ids = [], leaseIds = [], leaseId = '', threadId = '', owner = null, path = '', paths = [], projectRoot = '' } = {}) {
+    const wantedIds = new Set([...asArray(ids), ...asArray(leaseIds), ...(leaseId ? [leaseId] : [])].map(String));
+    const root = projectRoot || (threadId ? this.findThread({ threadId })?.projectRoot : '') || '';
+    const normalized = [];
+    for (const value of [...asArray(paths), path]) {
+      const raw = typeof value === 'string' ? value.trim() : '';
+      if (!raw) continue;
+      const slash = raw.replace(/\\/g, '/');
+      const relative = !/^[a-zA-Z]:/.test(raw) && !slash.startsWith('/');
+      const candidate = relative && root ? join(String(root), raw) : raw;
+      const clean = normalizePath(candidate);
+      if (clean) normalized.push(clean);
+    }
+    const before = this.state.leases.length;
+    const released = [];
+    this.state.leases = this.state.leases.filter((lease) => {
+      const ownerMatch = !owner || lease.owner === owner;
+      const pathMatch = !normalized.length || asArray(lease.paths).some((item) => normalized.some((wanted) => pathsOverlap(item, wanted)));
+      const match = (wantedIds.size && wantedIds.has(lease.id))
+        || (threadId && lease.threadId === threadId && ownerMatch && pathMatch)
+        || (!threadId && !wantedIds.size && normalized.length && ownerMatch && pathMatch);
+      if (match) released.push(lease.id);
+      return !match;
+    });
+    if (this.state.leases.length !== before) {
+      this.save();
+      this.event('lease.released', { leaseIds: released });
+    }
+    return { ok: true, released };
+  }
+
+  createTask(input = {}) {
+    const task = {
+      id: randomUUID(),
+      threadId: String(input.threadId || ''),
+      project: String(input.project || ''),
+      projectRoot: String(input.projectRoot || ''),
+      title: String(input.title || ''),
+      goal: String(input.goal || ''),
+      mode: String(input.mode || ''),
+      model: String(input.model || ''),
+      ownedPaths: asArray(input.ownedPaths).map(String),
+      constraints: input.constraints ?? null,
+      acceptance: input.acceptance ?? null,
+      status: 'pending',
+      agyConversationId: String(input.agyConversationId || ''),
+      createdAt: nowIso(),
+      completedAt: null,
+      result: null,
+    };
+    this.state.tasks.push(task);
+    this.save();
+    this.event('task.created', { taskId: task.id, threadId: task.threadId, mode: task.mode });
+    return task;
+  }
+
+  updateTask(taskId, patch = {}) {
+    const task = this.state.tasks.find((item) => item.id === taskId);
+    if (!task) return null;
+    Object.assign(task, patch);
+    this.save();
+    return task;
+  }
+
+  completeTask({ threadId, taskId, summary, filesChanged, diffStat, verification, openQuestions, nextAction, releaseLeases = true, needsReply = true }) {
+    const thread = this.findThread({ threadId });
+    if (!thread) return { ok: false, error: 'Thread not found' };
+    let task = taskId ? this.state.tasks.find((item) => item.id === taskId) : null;
+    if (!task) {
+      task = [...this.state.tasks].reverse().find((item) => item.threadId === thread.id && item.status !== 'completed');
+    }
+    const completedAt = nowIso();
+    if (task) {
+      task.status = 'completed';
+      task.completedAt = completedAt;
+      task.result = { summary, filesChanged, diffStat, verification, openQuestions, nextAction };
+    }
+    thread.status = 'completed';
+    thread.updatedAt = completedAt;
+    if (releaseLeases) this.releaseLeases({ threadId: thread.id, owner: 'agy' });
+    const message = this.sendMessage({
+      threadId: thread.id,
+      from: 'agy',
+      to: 'web',
+      kind: 'task_report',
+      title: task?.title || 'Task completed',
+      body: String(summary || ''),
+      needsReply,
+      payload: { taskId: task?.id || null, filesChanged, diffStat, verification, openQuestions, nextAction },
+    });
+    const mirror = this.syncBridgeMemoryMirror({
+      project: thread.project,
+      threadId: thread.id,
+      taskId: task?.id || null,
+      summary,
+      filesChanged,
+      diffStat,
+      verification,
+      openQuestions,
+      nextAction,
+      completedAt,
+    });
+    this.event('task.completed', { taskId: task?.id || null, threadId: thread.id });
+    return { ok: true, task, thread: publicThread(thread), message, mirror };
+  }
+
+  syncBridgeMemoryMirror(summaryObj) {
+    if (!this.state.settings.syncBridgeMemory) return { ok: false, skipped: true, reason: 'disabled' };
+    try {
+      if (!existsSync(this.bridgeMemoryDir)) return { ok: false, skipped: true, reason: 'missing-bridge-memory-dir' };
+      const target = join(this.bridgeMemoryDir, 'workflow_handoff_latest.md');
+      const summary = String(summaryObj.summary || '(none)').slice(0, 1000);
+      const diffStat = String(summaryObj.diffStat || '(no diff stat)').slice(0, 600);
+      const verification = String(summaryObj.verification || '(not reported)').slice(0, 600);
+      const filesChanged = Array.isArray(summaryObj.filesChanged) ? summaryObj.filesChanged.slice(0, 30) : [];
+      const lines = [
+        '# Workflow Handoff (latest)',
+        '',
+        `- Updated: ${summaryObj.completedAt || nowIso()}`,
+        `- Project: ${summaryObj.project || '(unknown)'}`,
+        `- Thread: ${summaryObj.threadId || ''}`,
+        `- Task: ${summaryObj.taskId || ''}`,
+        '',
+        '## Summary',
+        summary,
+        '',
+        '## Files / Diff',
+        '```',
+        diffStat,
+        '```',
+      ];
+      if (filesChanged.length) {
+        lines.push('', 'Changed files:', ...filesChanged.map((file) => `- ${String(file).slice(0, 300)}`));
+      }
+      lines.push('', '## Verification', verification);
+      if (summaryObj.openQuestions) lines.push('', '## Open Questions', String(summaryObj.openQuestions).slice(0, 600));
+      if (summaryObj.nextAction) lines.push('', '## Next Action', String(summaryObj.nextAction).slice(0, 600));
+      const text = truncateUtf8(`${lines.join('\n')}\n`, 4096);
+      atomicWriteFile(target, text);
+      this.event('bridge.memory_synced', { target });
+      return { ok: true, target, bytes: Buffer.byteLength(text, 'utf8') };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  recentMessages(limit = 50) {
+    return this.state.messages.slice(-Math.max(1, limit)).map(clone);
+  }
+
+  compactThread(thread) {
+    return {
+      id: thread.id,
+      threadId: thread.id,
+      project: thread.project,
+      projectRoot: thread.projectRoot,
+      webChatPath: thread.webChatPath,
+      agyConversationId: thread.agyConversationId,
+      status: thread.status,
+      roleAgreement: thread.roleAgreement || (thread.agyConversationId ? 'agreed' : 'pending'),
+      roleBrief: buildRoleBrief(thread),
+      charterHash: CHARTER_HASH,
+      autoRelayCount: Number(thread.autoRelayCount) || 0,
+      autoRelayLimitReached: Boolean(thread.autoRelayLimitReached),
+      updatedAt: thread.updatedAt,
+    };
+  }
+
+  snapshot(options = {}) {
+    const activeLeases = this.activeLeases();
+    const registration = this.state.lsRegistration ? {
+      lsAddress: this.state.lsRegistration.lsAddress || '',
+      csrfHash: this.state.lsRegistration.csrfHash || '',
+      hasCsrfToken: Boolean(this.state.lsRegistration.hasCsrfToken),
+      hubPid: Number(this.state.lsRegistration.hubPid) || 0,
+      conversationId: this.state.lsRegistration.conversationId || '',
+      updatedAt: this.state.lsRegistration.updatedAt || null,
+    } : null;
+    const result = {
+      settings: clone(this.state.settings),
+      emergencyStopped: Boolean(this.state.settings.emergencyStopped),
+      hubOnline: true,
+      roleCharter: DEFAULT_ROLE_CHARTER,
+      charterHash: CHARTER_HASH,
+      lsConnected: Boolean(this.state.lsRegistration?.lsAddress),
+      lsRegistration: registration,
+      threads: options.view === 'compact' ? this.state.threads.map((thread) => this.compactThread(thread)) : this.state.threads.map(publicThread),
+      activeLeases,
+      leases: activeLeases,
+    };
+    if (options.view === 'compact') {
+      const inboxFilter = {
+        to: options.to || 'agy',
+        threadId: options.threadId,
+        webChatPath: options.webChatPath,
+        unreadOnly: true,
+      };
+      const allUnread = this.getInbox(inboxFilter);
+      const limit = Math.max(1, Math.min(50, Number(options.limit) || 5));
+      const maxBodyChars = Math.max(0, Math.min(MAX_MESSAGE_BODY_CHARS, Number(options.maxBodyChars) || 800));
+      result.unreadCount = allUnread.length;
+      result.inbox = allUnread.slice(-limit).map((message) => {
+        const bodyLength = String(message.body || '').length;
+        const truncated = maxBodyChars > 0 && bodyLength > maxBodyChars;
+        return { ...message, body: truncated ? message.body.slice(0, maxBodyChars) : message.body, truncated, bodyLength };
+      });
+    } else {
+      result.recentMessages = this.recentMessages(50);
+      result.tasks = clone(this.state.tasks.slice(-30));
+    }
+    return result;
+  }
+
+  close() {
+    try {
+      const runtimePath = join(this.dataDir, 'hub-runtime.json');
+      if (existsSync(runtimePath)) {
+        const runtime = JSON.parse(readFileSync(runtimePath, 'utf-8'));
+        if (runtime.pid === process.pid) rmSync(runtimePath, { force: true });
+      }
+    } catch {
+      // best effort
+    }
+  }
+}
+
+export default WorkflowStore;

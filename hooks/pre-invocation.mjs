@@ -1,0 +1,142 @@
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DEFAULT_ROLE_CHARTER, CHARTER_HASH } from '../server/protocol.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = resolve(__dirname, '..');
+const DATA_DIR = resolve(process.env.GEMINI_WEB_WORKFLOW_DATA_DIR || join(PLUGIN_ROOT, '.data'));
+const STATE_FILE = join(DATA_DIR, 'workflow-state.json');
+const RUNTIME_FILE = join(DATA_DIR, 'hub-runtime.json');
+const BRIEF_FILE = join(DATA_DIR, '.hook-brief-state.json');
+
+function readBriefState() {
+  try {
+    if (!existsSync(BRIEF_FILE)) return {};
+    const parsed = JSON.parse(readFileSync(BRIEF_FILE, 'utf-8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveBriefState(state) {
+  try {
+    const entries = Object.entries(state).slice(-200);
+    writeFileSync(BRIEF_FILE, JSON.stringify(Object.fromEntries(entries)), 'utf-8');
+  } catch {
+    // Brief tracking is best effort.
+  }
+}
+
+function readStdin() {
+  return new Promise((resolvePromise) => {
+    let buffer = '';
+    process.stdin.setEncoding('utf-8');
+    process.stdin.on('data', (chunk) => { buffer += chunk; });
+    process.stdin.on('end', () => resolvePromise(buffer));
+    process.stdin.on('error', () => resolvePromise(''));
+  });
+}
+
+function output(value) {
+  process.stdout.write(JSON.stringify(value));
+}
+
+async function syncLsRegistration(state, conversationId) {
+  const lsAddress = String(process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+  const csrfToken = String(process.env.ANTIGRAVITY_CSRF_TOKEN || process.env.ANTIGRAVITY_SERVER_CSRF_TOKEN || '').trim();
+  if (!lsAddress || !csrfToken || !existsSync(RUNTIME_FILE)) return;
+  try {
+    const runtime = JSON.parse(readFileSync(RUNTIME_FILE, 'utf-8'));
+    const csrfHash = createHash('sha256').update(csrfToken).digest('hex').slice(0, 16);
+    const registration = state?.lsRegistration;
+    if (registration?.lsAddress === lsAddress
+      && registration?.csrfHash === csrfHash
+      && Number(registration?.hubPid) === Number(runtime?.pid)) return;
+    const port = Number(runtime?.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || !runtime?.token) return;
+    await fetch(`http://127.0.0.1:${port}/api/agy/register-ls`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Workflow-Token': String(runtime.token),
+      },
+      body: JSON.stringify({ lsAddress, csrfToken, conversationId: conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '' }),
+      signal: AbortSignal.timeout(400),
+    });
+  } catch {
+    // Registration is opportunistic; the hook must stay fast and non-fatal.
+  }
+}
+
+async function main(input) {
+  if (!input || typeof input !== 'object') return output({});
+  const conversationId = typeof input.conversationId === 'string' ? input.conversationId.trim() : '';
+  let state = null;
+  if (existsSync(STATE_FILE)) {
+    try {
+      state = JSON.parse(readFileSync(STATE_FILE, 'utf-8'));
+    } catch {
+      state = null;
+    }
+  }
+
+  await syncLsRegistration(state, conversationId);
+  if (!conversationId || !state) return output({});
+
+  const thread = (state.threads || []).find((item) => item.agyConversationId === conversationId);
+  if (!thread) return output({});
+
+  const briefState = readBriefState();
+  const needsCharter = briefState[conversationId] !== CHARTER_HASH;
+  if (needsCharter) {
+    briefState[conversationId] = CHARTER_HASH;
+    saveBriefState(briefState);
+  }
+
+  const unread = (state.messages || []).filter((message) => (
+    message.threadId === thread.id
+    && message.to === 'agy'
+    && message.unread
+  ));
+  const now = Date.now();
+  const webLeases = (state.leases || []).filter((lease) => (
+    lease.threadId === thread.id
+    && lease.owner === 'web'
+    && new Date(lease.expiresAt).getTime() > now
+  ));
+
+  if (!unread.length && !webLeases.length && !needsCharter) return output({});
+
+  const parts = [];
+  if (needsCharter) parts.push(`[WEB-WORKFLOW CHARTER] ${DEFAULT_ROLE_CHARTER}`);
+  if (unread.length || webLeases.length) parts.push('[WEB-WORKFLOW] A linked Web panel has pending work for this conversation.');
+  if (unread.length) {
+    const samples = unread.slice(-3).map((message) => `- ${message.kind}: ${message.title || String(message.body || '').slice(0, 100)}`);
+    parts.push(`Unread handoff(s): ${unread.length}`, ...samples, 'Call workflow_get_inbox to read them, then acknowledge handled items.');
+  }
+  if (webLeases.length) {
+    const paths = [...new Set(webLeases.flatMap((lease) => lease.paths || []))].slice(0, 8);
+    parts.push(`Active Web soft lease(s) on: ${paths.join(', ')}. Do not edit these paths unless the lease is released or explicitly handed off.`);
+  }
+  if (state.settings?.emergencyStopped) {
+    parts.push('Emergency stop is active. Do not start new edits.');
+  }
+  parts.push(`Thread: ${thread.id}`);
+
+  output({
+    injectSteps: [{ systemMessage: { systemMessage: parts.join('\n') } }],
+    terminationBehavior: '',
+  });
+}
+
+const raw = await readStdin();
+let parsed = null;
+try {
+  parsed = raw.trim() ? JSON.parse(raw) : null;
+} catch {
+  parsed = null;
+}
+main(parsed).catch(() => output({}));

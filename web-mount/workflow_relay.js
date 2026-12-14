@@ -1,0 +1,666 @@
+// Gemini Web Workflow relay: a small Shadow-DOM capsule for the Antigravity handoff.
+const WORKFLOW_CHANNEL = "gemini-web-workflow-v1";
+const ext = globalThis.browser ?? globalThis.chrome;
+const HOST_ID = "gemini-web-workflow-relay";
+const DEFAULT_SETTINGS = {
+  autoRelayEnabled: false,
+  emergencyStopped: false,
+  autoRelayMaxTurns: 6,
+  autoRelayCooldownSec: 15,
+  autoWakeAgyPane: true,
+  defaultAgyModel: "pro",
+  leaseTtlMinutes: 30,
+};
+
+if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
+  globalThis.__GEMINI_WEB_WORKFLOW_RELAY__ = true;
+  let mounted = false;
+
+  function escapeHtml(value) {
+    return String(value ?? "")
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#39;");
+  }
+
+  function runtimeSend(payload) {
+    return new Promise((resolve, reject) => {
+      try {
+        const maybe = ext.runtime.sendMessage(payload, (reply) => {
+          const error = ext.runtime.lastError;
+          if (error) {
+            reject(Object.assign(new Error(error.message || "扩展后台通信失败"), { code: "transport" }));
+            return;
+          }
+          if (!reply?.ok) {
+            reject(Object.assign(new Error(reply?.error?.message || "工作流中继失败"), {
+              code: reply?.error?.code || "transport",
+            }));
+            return;
+          }
+          resolve(reply.data);
+        });
+        if (maybe?.then) {
+          maybe.then((reply) => {
+            if (!reply?.ok) {
+              reject(Object.assign(new Error(reply?.error?.message || "工作流中继失败"), {
+                code: reply?.error?.code || "transport",
+              }));
+              return;
+            }
+            resolve(reply.data);
+          }, reject);
+        }
+      } catch (error) {
+        reject(error);
+      }
+    });
+  }
+
+  function visible(element) {
+    if (!(element instanceof Element)) return false;
+    const style = getComputedStyle(element);
+    if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function isGeminiIdle() {
+    const stop = [...document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"]')]
+      .some(visible);
+    const busy = [...document.querySelectorAll('model-response[aria-busy="true"]')].some(visible);
+    return !stop && !busy;
+  }
+
+  function findComposer() {
+    const selectors = [
+      'rich-textarea [contenteditable="true"]',
+      '[contenteditable="true"][role="textbox"]',
+      "textarea",
+    ];
+    for (const selector of selectors) {
+      for (const element of document.querySelectorAll(selector)) {
+        if (!visible(element)) continue;
+        if (element.closest(`[data-gemini-bridge-host], [data-gemini-workflow-host], #${HOST_ID}`)) continue;
+        return element;
+      }
+    }
+    return null;
+  }
+
+  function insertComposer(text) {
+    const composer = findComposer();
+    if (!composer) return false;
+    composer.focus();
+    if (composer instanceof HTMLTextAreaElement) {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      if (setter) setter.call(composer, text);
+      else composer.value = text;
+      composer.dispatchEvent(new InputEvent("input", {
+        bubbles: true, inputType: "insertText", data: text,
+      }));
+      return true;
+    }
+    const selection = window.getSelection();
+    if (!selection) return false;
+    const range = document.createRange();
+    range.selectNodeContents(composer);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    let inserted = false;
+    try {
+      inserted = document.execCommand("insertText", false, text);
+    } catch {
+      inserted = false;
+    }
+    if (!inserted) {
+      composer.textContent = text;
+      composer.dispatchEvent(new InputEvent("input", {
+        bubbles: true, inputType: "insertText", data: text,
+      }));
+    }
+    return true;
+  }
+
+  function sendButton() {
+    const selectors = [
+      'button[aria-label*="Send" i]',
+      'button[aria-label*="发送"]',
+      "button.send-button",
+    ];
+    for (const selector of selectors) {
+      for (const button of document.querySelectorAll(selector)) {
+        if (!visible(button) || button.disabled) continue;
+        if (button.closest(`[data-gemini-bridge-host], [data-gemini-workflow-host], #${HOST_ID}`)) continue;
+        return button;
+      }
+    }
+    return null;
+  }
+
+  function clickSend() {
+    const button = sendButton();
+    if (!button) return false;
+    button.click();
+    return true;
+  }
+
+  function normalize(data, keys) {
+    if (Array.isArray(data)) return data;
+    for (const key of keys) {
+      if (Array.isArray(data?.[key])) return data[key];
+    }
+    return [];
+  }
+
+  function textOf(message) {
+    const body = message?.body ?? message?.message ?? message?.payload?.summary ?? message?.payload?.text;
+    if (typeof body === "string") return body.trim();
+    if (body !== undefined) {
+      try {
+        return JSON.stringify(body);
+      } catch {
+        return String(body);
+      }
+    }
+    return "";
+  }
+
+  const BRIEFED_PATHS_KEY = "gww_briefed_paths_v1";
+  const NO_REPLY_KINDS = new Set(["fyi", "ack", "progress", "closed"]);
+  const CHARTER_LINE = "[分工与回传规则] Web:架构/审阅+快修(<=3文件<=150行,改前租约); AGY:重度开发/构建测试。正文<=500字(报告<=1500字); 终态/needsReply=false/纯收到禁往返。";
+
+  function isNoReply(message) {
+    return message?.needsReply === false || NO_REPLY_KINDS.has(String(message?.kind || "").toLowerCase());
+  }
+
+  function loadBriefedPaths() {
+    try {
+      const raw = sessionStorage.getItem(BRIEFED_PATHS_KEY);
+      const list = raw ? JSON.parse(raw) : [];
+      return Array.isArray(list) ? list.filter((item) => typeof item === "string") : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function saveBriefedPaths(paths) {
+    try {
+      sessionStorage.setItem(BRIEFED_PATHS_KEY, JSON.stringify([...paths]));
+    } catch {
+      /* sessionStorage unavailable */
+    }
+  }
+
+  function toMs(value) {
+    if (typeof value === "number") return value;
+    return Date.parse(String(value || "")) || 0;
+  }
+
+  function normalizePath(value) {
+    try {
+      return new URL(String(value || ""), location.origin).pathname.replace(/\/+$/, "") || "/";
+    } catch {
+      return String(value || "").replace(/\/+$/, "");
+    }
+  }
+
+  function composerText(composer) {
+    if (!composer) return "";
+    if (composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement) return composer.value || "";
+    return composer.innerText ?? composer.textContent ?? "";
+  }
+
+  function composerIsEmpty() {
+    const composer = findComposer();
+    return Boolean(composer) && composerText(composer).trim().length === 0;
+  }
+
+  function mount() {
+    if (mounted || document.getElementById(HOST_ID)) return;
+    mounted = true;
+    const host = document.createElement("div");
+    host.id = HOST_ID;
+    host.dataset.geminiWorkflowHost = "true";
+    host.style.cssText = "all:initial;position:fixed;right:14px;bottom:104px;z-index:2147483001;pointer-events:none;";
+    const shadow = host.attachShadow({ mode: "open" });
+    shadow.innerHTML = `
+      <style>
+        :host{all:initial}
+        *{box-sizing:border-box;font-family:ui-sans-serif,-apple-system,"Segoe UI",sans-serif}
+        .wrap{pointer-events:auto;width:min(360px,calc(100vw - 24px));color:#e9eef7}
+        .capsule{display:flex;align-items:center;gap:9px;min-height:38px;padding:8px 12px;border:1px solid rgba(130,170,255,.35);border-radius:14px;background:linear-gradient(135deg,rgba(21,29,48,.96),rgba(12,17,30,.96));box-shadow:0 8px 28px rgba(0,0,0,.38);cursor:pointer;backdrop-filter:blur(12px)}
+        .dot{width:8px;height:8px;border-radius:50%;background:#f59e0b;box-shadow:0 0 0 3px rgba(245,158,11,.13);flex:0 0 auto}
+        .dot.online{background:#34d399;box-shadow:0 0 0 3px rgba(52,211,153,.14)}
+        .dot.offline{background:#ef4444;box-shadow:0 0 0 3px rgba(239,68,68,.13)}
+        .label{font-size:12px;font-weight:700;letter-spacing:.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+        .badge{margin-left:auto;font-size:10px;line-height:18px;padding:0 7px;border-radius:9px;background:rgba(120,150,220,.22);color:#cfe0ff;white-space:nowrap}
+        .drawer{display:none;margin-top:8px;max-height:min(62vh,560px);overflow:auto;padding:13px;border:1px solid rgba(130,170,255,.28);border-radius:16px;background:rgba(12,17,30,.97);box-shadow:0 18px 48px rgba(0,0,0,.45)}
+        .wrap.open .drawer{display:block}
+        .row{display:flex;align-items:center;gap:8px;margin:0 0 9px}
+        .title{font-size:12px;font-weight:800;color:#f8fbff}
+        .muted{font-size:10px;color:#91a0bb;line-height:1.45}
+        .thread{font-size:10px;color:#b9c8e3;word-break:break-all}
+        .card{margin:10px 0;padding:10px;border:1px solid rgba(130,170,255,.2);border-radius:11px;background:rgba(32,44,70,.55)}
+        .card h4{margin:0 0 5px;font-size:11px;color:#dce8ff}
+        .card p{margin:0;max-height:150px;overflow:auto;white-space:pre-wrap;font-size:11px;line-height:1.5;color:#c6d3ea}
+        .actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+        button{appearance:none;border:1px solid rgba(130,170,255,.3);border-radius:9px;background:rgba(53,74,115,.55);color:#eaf2ff;padding:6px 9px;font-size:10px;font-weight:700;cursor:pointer}
+        button:hover{background:rgba(70,100,155,.7)}
+        button.primary{background:#3b6fe8;border-color:#5b8cff}
+        button.danger{background:rgba(180,45,55,.7);border-color:rgba(255,120,130,.5)}
+        button.active{background:#247a57;border-color:#38b985}
+        .meta{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0;font-size:10px;color:#9fb0cb}
+        .lease{font-family:ui-monospace,Consolas,monospace;font-size:10px;color:#c9d7ef;margin:2px 0;word-break:break-all}
+        .owner{display:inline-block;margin-right:5px;padding:0 5px;border-radius:6px;background:rgba(120,150,220,.25);color:#d7e4ff;font-family:ui-sans-serif,sans-serif;font-weight:700}
+        .owner.agy{background:rgba(52,211,153,.2);color:#a7f3d0}
+        .err{font-size:10px;color:#ffb4b4;margin-top:6px}
+        .no-reply{display:inline-block;margin-left:5px;padding:0 6px;border-radius:8px;background:rgba(148,163,184,.28);color:#dbe3f0;font-size:9px;font-weight:700}
+        .no-reply::before{content:"· "}
+      </style>
+      <div class="wrap" id="wrap">
+        <div class="capsule" id="capsule">
+          <span class="dot" id="dot"></span>
+          <span class="label" id="label">Antigravity Workflow</span>
+          <span class="badge" id="badge">0 未读</span>
+        </div>
+        <div class="drawer">
+          <div class="row"><span class="title">Gemini Web ↔ Antigravity</span><span class="muted" id="conn">连接中…</span></div>
+          <div class="thread" id="thread">尚未握手</div>
+          <div class="meta" id="meta"></div>
+          <div id="leases"></div>
+          <div id="card"></div>
+          <div class="actions">
+            <button data-action="fill">填入输入框</button>
+            <button class="primary" data-action="send">填入并发送</button>
+            <button data-action="auto">全自动接力：关</button>
+            <button class="danger" data-action="stop">熔断</button>
+          </div>
+          <div class="err" id="error"></div>
+        </div>
+      </div>`;
+    (document.documentElement || document.body).appendChild(host);
+
+    const $ = (id) => shadow.getElementById(id);
+    const state = {
+      connected: false,
+      stateData: null,
+      inbox: [],
+      thread: null,
+      threadId: "",
+      settings: { ...DEFAULT_SETTINGS },
+      leases: [],
+      latest: null,
+      error: "",
+      idleSince: Date.now(),
+      lastAutoSendAt: 0,
+      lastDispatchedHash: "",
+      dispatchedIds: new Set(),
+      autoSending: false,
+      polling: false,
+      briefedPaths: new Set(loadBriefedPaths()),
+    };
+
+    const esc = escapeHtml;
+    const threadIdOf = (thread) => String(thread?.threadId || thread?.id || "");
+    const autoCountOf = (thread) => Number(thread?.autoRelayCount || 0);
+    const autoMaxOf = () => Math.max(0, Number(state.settings.autoRelayMaxTurns || 0));
+    const cooldownMs = () => Math.max(5, Number(state.settings.autoRelayCooldownSec || 15)) * 1000;
+
+    function briefPrefix() {
+      const path = location.pathname || "/";
+      return state.briefedPaths.has(path) ? "" : `${CHARTER_LINE}\n`;
+    }
+
+    function markBriefed() {
+      const path = location.pathname || "/";
+      if (state.briefedPaths.has(path)) return;
+      state.briefedPaths.add(path);
+      saveBriefedPaths(state.briefedPaths);
+    }
+
+    function insertReceipt(message) {
+      const inserted = insertComposer(receiptText(message));
+      if (inserted) markBriefed();
+      return inserted;
+    }
+
+    function compactFiles(value) {
+      const files = Array.isArray(value)
+        ? value.map((item) => String(item || "").trim()).filter(Boolean)
+        : typeof value === "string"
+          ? value.split(/[,\n]/).map((item) => item.trim()).filter(Boolean)
+          : [];
+      if (!files.length) return "";
+      const shown = files.slice(0, 3).join(", ");
+      return `变更(${files.length} files): ${shown}${files.length > 3 ? ` (+${files.length - 3})` : ""}`;
+    }
+
+    function capReceipt(value, max) {
+      if (value.length <= max) return value;
+      const suffix = "\n…[已截断，完整内容请查本地记忆锚点/日志]";
+      return value.slice(0, Math.max(0, max - suffix.length - 1)).replace(/\s+$/, "") + suffix;
+    }
+
+    function receiptText(message) {
+      const title = String(message?.title || message?.kind || "Antigravity 回执");
+      const body = textOf(message) || "(无正文)";
+      const lines = [`[Antigravity 回执] ${title}`, body];
+      if (String(message?.kind || "").toLowerCase() === "task_report" && message?.payload && typeof message.payload === "object") {
+        const payload = message.payload;
+        const filesLine = compactFiles(payload.filesChanged);
+        if (filesLine && !body.includes(filesLine)) lines.push(filesLine);
+        const fields = [
+          ["diffStat", "变更统计"],
+          ["verification", "验证"],
+          ["nextAction", "下一步"],
+        ];
+        for (const [key, label] of fields) {
+          const value = payload[key];
+          if (value === undefined || value === null || value === "") continue;
+          const rendered = typeof value === "string" ? value : JSON.stringify(value);
+          if (!rendered || body.includes(rendered)) continue;
+          lines.push(`${label}：${rendered}`);
+        }
+      }
+      return capReceipt(`${briefPrefix()}${lines.join("\n")}`, 2400);
+    }
+
+    function fingerprint(message) {
+      const basis = [state.threadId, String(message?.kind || ""), String(message?.title || ""), textOf(message)].join("|");
+      let hash = 2166136261;
+      for (let i = 0; i < basis.length; i += 1) {
+        hash ^= basis.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+      }
+      return `${(hash >>> 0).toString(16)}:${basis.length}`;
+    }
+
+    function render() {
+      const wrap = $("wrap");
+      const dot = $("dot");
+      dot.className = `dot ${state.connected ? "online" : "offline"}`;
+      $("conn").textContent = state.connected ? "Hub 在线" : "Hub 离线";
+      $("label").textContent = state.threadId ? `Workflow · ${state.threadId.slice(-8)}` : "Antigravity Workflow";
+      $("badge").textContent = `${state.inbox.length} 未读`;
+      $("thread").textContent = state.threadId
+        ? `线程 ${state.threadId}${state.thread?.project ? ` · ${state.thread.project}` : ""}`
+        : "尚未握手：请在 Bridge 面板创建/连接工作流线程";
+      const count = autoCountOf(state.thread);
+      const max = autoMaxOf();
+      $("meta").innerHTML = `
+        <span>自动接力：${state.settings.autoRelayEnabled ? "开" : "关"}</span>
+        <span>轮次：${count}/${max || 0}</span>
+        <span>冷却：${Math.max(5, Number(state.settings.autoRelayCooldownSec || 15))}s</span>`;
+      const leases = state.leases.slice(0, 6);
+      $("leases").innerHTML = leases.length
+        ? `<div class="muted">活跃文件租约</div>${leases.map((lease) => {
+            const owner = String(lease?.owner || "web").toLowerCase() === "agy" ? "AGY" : "Web";
+            const paths = Array.isArray(lease?.paths) ? lease.paths : [lease?.path].filter(Boolean);
+            const body = paths.length ? paths.map((path) => esc(path)).join("<br>") : "（无路径）";
+            return `<div class="lease"><span class="owner${owner === "AGY" ? " agy" : ""}">[${owner}]</span>${body}</div>`;
+          }).join("")}`
+        : "";
+      const latest = state.latest;
+      if (latest) {
+        const kind = String(latest.kind || latest.title || "回执");
+        const unread = latest.unread !== false;
+        const noReply = isNoReply(latest);
+        $("card").innerHTML = `
+          <div class="card">
+            <h4>${esc(kind)}${noReply ? '<span class="no-reply">无需回复</span>' : ""}${unread ? " · 待处理" : ""}</h4>
+            <p>${esc(textOf(latest))}</p>
+            <div class="actions"><button data-action="ack" data-id="${esc(latest.id || "")}">标记已读</button></div>
+          </div>`;
+      } else {
+        $("card").innerHTML = `<div class="card"><p class="muted">暂无待处理的 Antigravity 回执或提问。</p></div>`;
+      }
+      $("error").textContent = state.error || "";
+      const autoButton = shadow.querySelector('button[data-action="auto"]');
+      if (autoButton) {
+        autoButton.textContent = `全自动接力：${state.settings.autoRelayEnabled ? "开" : "关"}`;
+        autoButton.classList.toggle("active", Boolean(state.settings.autoRelayEnabled));
+      }
+      wrap.classList.toggle("open", Boolean(state.open));
+      const stopButton = shadow.querySelector('button[data-action="stop"]');
+      if (stopButton) stopButton.disabled = Boolean(state.settings.emergencyStopped);
+    }
+
+    function chooseThread(snapshotOrThreads) {
+      const threads = Array.isArray(snapshotOrThreads)
+        ? snapshotOrThreads
+        : normalize(snapshotOrThreads?.threads, ["threads", "activeThreads", "items"]);
+      const currentPath = normalizePath(location.pathname);
+      const byPath = threads.find((thread) =>
+        String(thread?.webChatPath || "").trim() && normalizePath(thread?.webChatPath) === currentPath);
+      if (byPath) return byPath;
+      const wanted = state.threadId;
+      const byId = wanted ? threads.find((thread) => threadIdOf(thread) === wanted) : null;
+      if (byId) return byId;
+      return threads.find((thread) => thread?.active !== false) || threads[0] || null;
+    }
+
+    function chooseInbox() {
+      const items = normalize(state.inboxData, ["items", "messages", "inbox"]);
+      const settled = ["delivered", "auto_relayed", "acknowledged", "acked"];
+      return items
+        .filter((item) => item?.unread !== false)
+        .filter((item) => !settled.includes(String(item?.deliveryState || "").toLowerCase()))
+        .sort((a, b) => toMs(a?.createdAt ?? a?.created) - toMs(b?.createdAt ?? b?.created));
+    }
+
+    async function poll() {
+      if (state.polling) return;
+      state.polling = true;
+      try {
+        const webChatPath = location.pathname || "";
+        const stateReply = await runtimeSend({ channel: WORKFLOW_CHANNEL, op: "state", compact: true });
+        const snapshot = stateReply?.state ?? stateReply?.data ?? stateReply ?? {};
+        state.stateData = snapshot;
+        state.settings = { ...DEFAULT_SETTINGS, ...(snapshot.settings || stateReply?.settings || {}) };
+        const thread = chooseThread(snapshot);
+        state.thread = thread;
+        state.threadId = threadIdOf(thread) || state.threadId;
+        const leases = normalize(snapshot?.leases ?? snapshot?.fileLeases, ["leases", "fileLeases", "items"]);
+        state.leases = leases.filter((lease) =>
+          lease && lease.active !== false && ["web", "agy"].includes(String(lease.owner || "web").toLowerCase()));
+        try {
+          state.inboxData = await runtimeSend({
+            channel: WORKFLOW_CHANNEL,
+            op: "inbox",
+            threadId: state.threadId || undefined,
+            webChatPath,
+            unreadOnly: true,
+          });
+          state.inbox = chooseInbox();
+          const priority = ["task_report", "handoff", "question", "review", "note"];
+          state.latest = priority
+            .map((kind) => [...state.inbox].reverse().find((item) => String(item?.kind || "").toLowerCase() === kind))
+            .find(Boolean) || state.inbox[0] || null;
+          state.connected = true;
+          state.error = "";
+        } catch (inboxError) {
+          state.connected = false;
+          state.error = inboxError?.message || String(inboxError);
+        }
+      } catch (error) {
+        state.connected = false;
+        state.error = error?.message || String(error);
+      } finally {
+        state.polling = false;
+        render();
+        maybeAutoRelay();
+      }
+    }
+
+    async function ack(messageId, increment = false) {
+      if (!messageId) return;
+      await runtimeSend({
+        channel: WORKFLOW_CHANNEL,
+        op: "ack",
+        messageIds: [messageId],
+        deliveryState: increment ? "auto_relayed" : "delivered",
+        incrementAutoRelayThreadId: Boolean(increment),
+      });
+      await poll();
+    }
+
+    async function fillAndMaybeSend(send) {
+      const latest = state.latest;
+      if (!latest) {
+        state.error = "没有可填入的回执。";
+        render();
+        return false;
+      }
+      if (!insertReceipt(latest)) {
+        state.error = "未找到 Gemini 输入框；请确认页面已加载。";
+        render();
+        return false;
+      }
+      if (!send) return true;
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      if (!clickSend()) {
+        state.error = "已填入，但未找到发送按钮；请手动发送。";
+        render();
+        return false;
+      }
+      try {
+        await ack(latest.id, false);
+      } catch (error) {
+        state.error = error?.message || String(error);
+        render();
+      }
+      return true;
+    }
+
+    function maybeAutoRelay() {
+      if (!state.connected || !state.threadId) return;
+      if (!state.settings.autoRelayEnabled || state.settings.emergencyStopped) return;
+      if (state.autoSending) return;
+      const autoLatest = [...state.inbox].reverse().find((item) => !isNoReply(item)) || null;
+      if (!autoLatest) return;
+      const max = autoMaxOf();
+      if (max <= 0 || autoCountOf(state.thread) >= max) return;
+      if (!isGeminiIdle()) {
+        state.idleSince = 0;
+        return;
+      }
+      if (!state.idleSince) state.idleSince = Date.now();
+      if (Date.now() - state.idleSince < 2500) return;
+      if (Date.now() - state.lastAutoSendAt < cooldownMs()) return;
+      const latest = autoLatest;
+      const messageId = String(latest?.id || "");
+      const hash = fingerprint(latest);
+      if (messageId && state.dispatchedIds.has(messageId)) return;
+      if (hash === state.lastDispatchedHash) return;
+      // Never overwrite a draft the user is typing.
+      if (!composerIsEmpty()) return;
+      state.autoSending = true;
+      try {
+        if (!insertReceipt(latest)) {
+          state.autoSending = false;
+          return;
+        }
+        state.lastAutoSendAt = Date.now();
+        state.lastDispatchedHash = hash;
+        if (messageId) state.dispatchedIds.add(messageId);
+        if (state.dispatchedIds.size > 200) {
+          state.dispatchedIds = new Set([...state.dispatchedIds].slice(-100));
+        }
+        setTimeout(() => {
+          if (!clickSend()) {
+            state.lastDispatchedHash = "";
+            if (messageId) state.dispatchedIds.delete(messageId);
+            state.autoSending = false;
+            return;
+          }
+          ack(latest.id, true)
+            .catch((error) => {
+              state.error = error?.message || String(error);
+              render();
+            })
+            .finally(() => {
+              state.autoSending = false;
+            });
+        }, 220);
+      } catch (error) {
+        state.autoSending = false;
+        state.error = error?.message || String(error);
+        render();
+      }
+    }
+
+    async function setAutoRelay(enabled) {
+      state.settings = { ...state.settings, autoRelayEnabled: Boolean(enabled) };
+      render();
+      try {
+        const saved = await runtimeSend({
+          channel: WORKFLOW_CHANNEL,
+          op: "settings",
+          settings: { autoRelayEnabled: Boolean(enabled) },
+        });
+        if (saved?.settings) state.settings = { ...state.settings, ...saved.settings };
+      } catch (error) {
+        state.error = error?.message || String(error);
+      }
+      render();
+    }
+
+    async function emergencyStop() {
+      state.settings = { ...state.settings, emergencyStopped: true, autoRelayEnabled: false };
+      render();
+      try {
+        await runtimeSend({ channel: WORKFLOW_CHANNEL, op: "emergency_stop", stopped: true });
+      } catch (error) {
+        state.error = error?.message || String(error);
+      }
+      render();
+    }
+
+    shadow.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target.closest("[data-action], #capsule") : null;
+      if (!target) return;
+      if (target.id === "capsule") {
+        state.open = !state.open;
+        render();
+        return;
+      }
+      const action = target.getAttribute("data-action");
+      if (action === "fill") fillAndMaybeSend(false);
+      if (action === "send") fillAndMaybeSend(true);
+      if (action === "auto") setAutoRelay(!state.settings.autoRelayEnabled);
+      if (action === "stop") emergencyStop();
+      if (action === "ack") ack(target.getAttribute("data-id"), false).catch((error) => {
+        state.error = error?.message || String(error);
+        render();
+      });
+    });
+
+    let timer = 0;
+    function schedule() {
+      clearTimeout(timer);
+      timer = setTimeout(async () => {
+        await poll();
+        schedule();
+      }, document.hidden ? 10000 : 3000);
+    }
+    document.addEventListener("visibilitychange", schedule);
+    render();
+    poll().finally(schedule);
+  }
+
+  function mountWorkflowRelay() {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", mount, { once: true });
+    } else {
+      mount();
+    }
+  }
+
+  mountWorkflowRelay();
+  globalThis.mountWorkflowRelay = mountWorkflowRelay;
+}
+
+export { };

@@ -1,0 +1,173 @@
+// Gemini Web Workflow MV3 relay: validated page -> loopback Hub proxy.
+const WORKFLOW_CHANNEL = "gemini-web-workflow-v1";
+const WORKFLOW_ORIGIN = "https://gemini.google.com";
+const ext = globalThis.browser ?? globalThis.chrome;
+
+let configPromise = null;
+
+function allowedSender(sender) {
+  try {
+    if (sender?.frameId !== undefined && sender.frameId !== 0) return false;
+    const url = new URL(String(sender?.url || sender?.tab?.url || ""));
+    return url.origin === WORKFLOW_ORIGIN;
+  } catch {
+    return false;
+  }
+}
+
+async function workflowConfig() {
+  if (!configPromise) {
+    configPromise = (async () => {
+      const url = ext.runtime.getURL("workflow_config.json");
+      const response = await fetch(url, { cache: "no-store" });
+      if (!response.ok) throw Object.assign(new Error(`workflow_config.json HTTP ${response.status}`), { code: "config" });
+      const config = await response.json();
+      const port = Number(config?.port);
+      const token = String(config?.token || "");
+      if (!Number.isInteger(port) || port < 1 || port > 65535 || !token) {
+        throw Object.assign(new Error("workflow_config.json is invalid"), { code: "config" });
+      }
+      return { port, token };
+    })().catch((error) => {
+      configPromise = null;
+      throw error;
+    });
+  }
+  return configPromise;
+}
+
+async function hubRequest(path, { method = "GET", body } = {}) {
+  const config = await workflowConfig();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const response = await fetch(`http://127.0.0.1:${config.port}${path}`, {
+      method,
+      cache: "no-store",
+      signal: controller.signal,
+      headers: {
+        Accept: "application/json",
+        "X-Workflow-Token": config.token,
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const text = await response.text();
+    let data = {};
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { text };
+      }
+    }
+    if (!response.ok) {
+      const message = data?.error || data?.message || text.slice(0, 400) || `HTTP ${response.status}`;
+      throw Object.assign(new Error(String(message)), { code: `http_${response.status}` });
+    }
+    return data;
+  } catch (error) {
+    if (error?.name === "AbortError") {
+      throw Object.assign(new Error("Hub request timed out."), { code: "timeout" });
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function queryString(values) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(values)) {
+    if (value !== undefined && value !== null && value !== "") params.set(key, String(value));
+  }
+  const text = params.toString();
+  return text ? `?${text}` : "";
+}
+
+function asObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+
+async function handleWorkflowMessage(message) {
+  const op = String(message?.op || "");
+  switch (op) {
+    case "inbox":
+      return hubRequest(`/api/messages/inbox${queryString({
+        to: "web",
+        threadId: message.threadId,
+        webChatPath: message.webChatPath,
+        unreadOnly: message.unreadOnly === false ? "false" : "true",
+      })}`);
+    case "state": {
+      const compact = message.compact === true || message.view === "compact";
+      const query = queryString({
+        view: compact ? "compact" : message.view,
+        to: message.to,
+        threadId: message.threadId,
+        webChatPath: message.webChatPath,
+        limit: compact ? (message.limit ?? 5) : message.limit,
+        maxBodyChars: compact ? (message.maxBodyChars ?? 800) : message.maxBodyChars,
+      });
+      return hubRequest(`/api/state${query}`);
+    }
+    case "ack": {
+      const ids = Array.isArray(message.messageIds)
+        ? message.messageIds.filter((id) => typeof id === "string" && id).slice(0, 200)
+        : [];
+      if (!ids.length) throw Object.assign(new Error("messageIds is required."), { code: "invalid_request" });
+      return hubRequest("/api/messages/ack", {
+        method: "POST",
+        body: {
+          messageIds: ids,
+          deliveryState: typeof message.deliveryState === "string" ? message.deliveryState : "delivered",
+          ...(message.incrementAutoRelayThreadId ? { incrementAutoRelayThreadId: true } : {}),
+        },
+      });
+    }
+    case "settings": {
+      const settings = asObject(message.settings ?? message.payload);
+      if (!Object.keys(settings).length) throw Object.assign(new Error("settings is required."), { code: "invalid_request" });
+      return hubRequest("/api/settings", { method: "POST", body: settings });
+    }
+    case "emergency_stop":
+      return hubRequest("/api/emergency-stop", {
+        method: "POST",
+        body: { stopped: message.stopped !== false },
+      });
+    case "send": {
+      const threadId = String(message.threadId || "");
+      if (!threadId) throw Object.assign(new Error("threadId is required."), { code: "invalid_request" });
+      return hubRequest("/api/messages/send", {
+        method: "POST",
+        body: {
+          threadId,
+          from: "web",
+          to: "agy",
+          kind: String(message.kind || "chat"),
+          ...(message.title ? { title: String(message.title) } : {}),
+          body: String(message.body ?? message.message ?? ""),
+          ...(message.payload !== undefined ? { payload: message.payload } : {}),
+          ...(Array.isArray(message.ownedPaths) ? { ownedPaths: message.ownedPaths.filter((p) => typeof p === "string") } : {}),
+        },
+      });
+    }
+    default:
+      throw Object.assign(new Error(`Unsupported workflow op: ${op || "(empty)"}`), { code: "unsupported" });
+  }
+}
+
+ext?.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
+  if (!message || message.channel !== WORKFLOW_CHANNEL) return false;
+  if (!allowedSender(sender)) {
+    sendResponse({ ok: false, error: { code: "forbidden_origin", message: "Only the Gemini top frame may use this relay." } });
+    return false;
+  }
+  handleWorkflowMessage(message)
+    .then((data) => sendResponse({ ok: true, data }))
+    .catch((error) => sendResponse({
+      ok: false,
+      error: { code: error?.code || "unknown", message: error?.message || String(error) },
+    }));
+  return true;
+});

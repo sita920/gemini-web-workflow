@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "hub": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/server/mcp-server.mjs"
+      ],
+      "env": {
+        "GEMINI_WEB_WORKFLOW_DATA_DIR": "${PLUGIN_ROOT}/.data",
+        "GEMINI_WEB_WORKFLOW_ROOT": "${PLUGIN_ROOT}"
+      }
+    }
+  }
+}

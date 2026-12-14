@@ -1,0 +1,1284 @@
+/**
+ * Antigravity MCP App · Gemini Web Workflow control panel
+ *
+ * SEP-1865 single-view app. Handlers are registered BEFORE connect() so the
+ * host's one-shot tool-input / tool-result notifications are never missed.
+ * All server interaction goes through App-Only tools (app_*) proxied by the
+ * host via app.callServerTool().
+ */
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from "@modelcontextprotocol/ext-apps";
+
+/* ------------------------------------------------------------------ types */
+
+type Theme = "light" | "dark";
+type Surface = "aux_pane" | "global";
+type MessageKind = "chat" | "question" | "answer" | "diff" | "note" | string;
+type DeliveryState = "pending" | "delivered" | "failed";
+
+interface Settings {
+  autoRelayEnabled: boolean;
+  autoRelayMaxTurns: number;
+  autoRelayCooldownSec: number;
+  autoWakeAgyPane: boolean;
+  defaultAgyModel: "pro" | "flash" | "flash_lite" | string;
+  syncBridgeMemory: boolean;
+  leaseTtlMinutes: number;
+}
+
+interface ThreadInfo {
+  threadId: string;
+  project: string;
+  webChatPath: string;
+  agyMode?: string;
+  agyConversationId: string;
+  status: string;
+  roleAgreement: string;
+  autoRelayCount: number;
+  updatedAt: number | string;
+}
+
+interface LeaseInfo {
+  leaseId: string;
+  threadId: string;
+  owner: "web" | "agy" | string;
+  project: string;
+  paths: string[];
+  gitHead?: string;
+  expiresAt: number | string;
+}
+
+interface MessageInfo {
+  id: string;
+  threadId: string;
+  from: "web" | "agy" | string;
+  to: string;
+  kind: MessageKind;
+  title: string;
+  body: string;
+  payload?: unknown;
+  deliveryState: string;
+  createdAt: number | string;
+  needsReply?: boolean;
+}
+
+interface BridgeStatus {
+  online: boolean;
+  port?: number;
+  origin?: string;
+}
+
+interface Snapshot {
+  ok: boolean;
+  hubOnline: boolean;
+  hubPort: number;
+  settings: Settings;
+  emergencyStopped: boolean;
+  lsConnected: boolean;
+  bridgeStatus: BridgeStatus;
+  threads: ThreadInfo[];
+  activeLeases: LeaseInfo[];
+  recentMessages: MessageInfo[];
+  currentConversationId: string | null;
+  view?: string;
+}
+
+type ToolResult = { ok?: boolean; error?: string; settings?: Partial<Settings> } & Record<string, unknown>;
+
+/* ---------------------------------------------------------------- helpers */
+
+const DEFAULT_SETTINGS: Settings = {
+  autoRelayEnabled: false,
+  autoRelayMaxTurns: 6,
+  autoRelayCooldownSec: 15,
+  autoWakeAgyPane: true,
+  defaultAgyModel: "pro",
+  syncBridgeMemory: true,
+  leaseTtlMinutes: 30,
+};
+
+const $ = <T extends HTMLElement>(id: string): T => {
+  const node = document.getElementById(id);
+  if (!node) throw new Error(`Missing element #${id}`);
+  return node as T;
+};
+
+const ESCAPES: Record<string, string> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
+};
+const esc = (value: unknown): string => String(value ?? "").replace(/[&<>"']/g, (c) => ESCAPES[c] ?? c);
+const clamp = (n: number, min: number, max: number): number => Math.min(max, Math.max(min, n));
+const text = (value: unknown): string => (typeof value === "string" ? value : value == null ? "" : String(value));
+
+const toMillis = (value: unknown): number => {
+  if (typeof value === "number" && Number.isFinite(value)) return value < 1e12 ? value * 1000 : value;
+  if (typeof value === "string") {
+    const numeric = Number(value);
+    if (value.trim() !== "" && Number.isFinite(numeric)) return numeric < 1e12 ? numeric * 1000 : numeric;
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  return 0;
+};
+
+const pad = (n: number): string => String(n).padStart(2, "0");
+const fmtTime = (value: unknown): string => {
+  const ms = toMillis(value);
+  if (!ms) return "—";
+  const d = new Date(ms);
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  return `${sameDay ? "" : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} `}${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+
+const fmtCountdown = (expiresAt: unknown): { label: string; expired: boolean } => {
+  const ms = toMillis(expiresAt);
+  if (!ms) return { label: "到期时间未知", expired: false };
+  const diff = ms - Date.now();
+  if (diff <= 0) return { label: "已过期", expired: true };
+  const total = Math.floor(diff / 1000);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  return { label: h > 0 ? `剩 ${h}h ${pad(m)}m` : `剩 ${m}m ${pad(s)}s`, expired: false };
+};
+
+const failMessage = (error: unknown): string => {
+  if (error instanceof Error && error.message) return error.message;
+  return typeof error === "string" ? error : "操作失败，请重试";
+};
+
+let toastTimer = 0;
+function toast(message: string, isError = false): void {
+  const node = $("toast");
+  node.textContent = message;
+  node.classList.toggle("err", isError);
+  node.classList.add("show");
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => node.classList.remove("show"), 3200);
+}
+
+/* ------------------------------------------------------------------ state */
+
+const state = {
+  connected: false,
+  connecting: true,
+  preview: false,
+  surface: "global" as Surface,
+  surfaceHint: null as Surface | null,
+  snapshot: null as Snapshot | null,
+  selectedThreadId: "",
+  settings: { ...DEFAULT_SETTINGS },
+  emergencyStopped: false,
+  emergencyBusy: false,
+  busySettings: new Set<keyof Settings>(),
+  attempted: new Set<string>(),
+  failed: new Set<string>(),
+  delivering: new Set<string>(),
+  expanded: new Set<string>(),
+  polling: false,
+  autoRunning: false,
+  lastUpdated: 0,
+  lastSyncError: "",
+};
+
+const app = new App(
+  { name: "gemini-web-workflow-panel", version: "1.0.0" },
+  { availableDisplayModes: ["inline", "fullscreen"] },
+  { autoResize: true, strict: false },
+);
+
+/* ------------------------------------------------------------ host bridge */
+
+function hostCaps() {
+  return app.getHostCapabilities();
+}
+function hostCtx(): Record<string, unknown> {
+  return (app.getHostContext() ?? {}) as Record<string, unknown>;
+}
+
+function hostConversationId(): string {
+  const ctx = hostCtx();
+  const conversation = ctx.conversation as Record<string, unknown> | undefined;
+  const candidates = [
+    ctx.conversationId,
+    ctx.conversation_id,
+    conversation?.id,
+    conversation?.conversationId,
+    ctx.threadId,
+  ];
+  return (candidates.find((v) => typeof v === "string" && v.trim()) as string | undefined) ?? "";
+}
+
+function detectSurface(): Surface {
+  if (state.surfaceHint) return state.surfaceHint;
+  const ctx = hostCtx();
+  const hints = [
+    ctx.view,
+    ctx.surface,
+    ctx.pane,
+    ctx.placement,
+    (ctx as { layout?: unknown }).layout,
+  ]
+    .filter((v) => typeof v === "string")
+    .join(" ")
+    .toLowerCase();
+  if (/global|launcher|standalone|sidebar|main/.test(hints)) return "global";
+  if (/aux|side|conversation|chat|thread/.test(hints)) return "aux_pane";
+  if (ctx.toolInfo) return "aux_pane";
+  if (state.snapshot?.currentConversationId) return "aux_pane";
+  return "global";
+}
+
+function applyHostTheme(ctx: Record<string, unknown>): void {
+  const theme = ctx.theme;
+  if (theme === "light" || theme === "dark") applyDocumentTheme(theme as Theme);
+  const styles = ctx.styles as { variables?: Record<string, string> } | undefined;
+  if (styles?.variables && typeof styles.variables === "object") {
+    applyHostStyleVariables(styles.variables as never);
+  }
+}
+
+async function callTool<T = ToolResult>(
+  name: string,
+  args: Record<string, unknown>,
+  options: { quiet?: boolean } = {},
+): Promise<T | null> {
+  if (!state.connected) {
+    if (!options.quiet) toast("未连接 Antigravity 宿主", true);
+    return null;
+  }
+  if (!hostCaps()?.serverTools) {
+    if (!options.quiet) toast("宿主未启用 serverTools 能力，无法调用 " + name, true);
+    return null;
+  }
+  try {
+    const result = await app.callServerTool({ name, arguments: args });
+    if (result.isError) throw new Error(text(result.content?.[0]?.text) || `${name} 返回错误`);
+    const structured = result.structuredContent as ToolResult | undefined;
+    if (structured && structured.ok === false) {
+      throw new Error(text(structured.error) || `${name} 执行失败`);
+    }
+    return (structured ?? null) as T | null;
+  } catch (error) {
+    if (!options.quiet) toast(failMessage(error), true);
+    return null;
+  }
+}
+
+/* ----------------------------------------------------------------- render */
+
+function setPill(node: HTMLElement, tone: "on" | "off" | "muted", label: string, title?: string): void {
+  node.classList.remove("on", "off", "muted");
+  node.classList.add(tone);
+  node.textContent = label;
+  if (title) node.title = title;
+}
+
+function renderHeader(): void {
+  const snap = state.snapshot;
+  const hubOnline = !!snap?.hubOnline;
+  const bridge = snap?.bridgeStatus;
+  setPill(
+    $("pill-hub"),
+    hubOnline ? "on" : snap ? "off" : "muted",
+    hubOnline ? (snap?.hubPort ? `Hub :${snap.hubPort}` : "Hub 在线") : snap ? "Hub 离线" : "Hub 检测中",
+    hubOnline ? "本地 Hub 正在运行" : "Hub 未运行，自动接力不可用",
+  );
+  setPill(
+    $("pill-bridge"),
+    bridge?.online ? "on" : snap ? "off" : "muted",
+    bridge?.online ? `Bridge :${bridge.port || "?"}` : snap ? "Bridge 离线" : "Bridge 检测中",
+    bridge?.origin || "浏览器扩展 Bridge 连接状态",
+  );
+  setPill(
+    $("pill-ls"),
+    snap?.lsConnected ? "on" : snap ? "off" : "muted",
+    snap?.lsConnected ? "LS 已连接" : snap ? "LS 断开" : "LS 检测中",
+    "Language Server 连接状态",
+  );
+  const surfaceLabel = state.surface === "aux_pane" ? "AUX_PANE" : "GLOBAL";
+  setPill($("pill-surface"), "muted", surfaceLabel, surfaceLabel === "GLOBAL" ? "全局视图：仅保留手动控制" : "侧边栏视图：可联通当前对话");
+
+  const link = $("btn-link");
+  const canLink = state.connected && state.surface === "aux_pane" && !!hostCaps()?.serverTools;
+  link.hidden = !canLink;
+  link.disabled = !canLink || !snap?.hubOnline;
+  link.title = !snap?.hubOnline ? "Hub 离线，无法联通" : "把当前对话绑定到选中线程";
+
+  $("conn-state").textContent = state.connected ? "● 已连接宿主" : state.preview ? "○ 静态预览" : "○ 正在连接";
+}
+
+function renderEmergency(): void {
+  const stopped = state.emergencyStopped;
+  const bar = $("emergency-bar");
+  bar.classList.toggle("stopped", stopped);
+  $("emergency-title").textContent = stopped ? "已熔断 · 自动动作全部暂停" : "运行正常";
+  $("emergency-note").textContent = stopped
+    ? "自动接力、自动唤醒、消息投递均已暂停；可安全手动作业，恢复后继续。"
+    : "自动接力就绪 · 熔断会立即暂停全部自动动作";
+  const btn = $("btn-emergency");
+  btn.textContent = stopped ? "恢复运行" : "一键熔断";
+  btn.classList.toggle("btn-danger", !stopped);
+  btn.classList.toggle("btn-ok", stopped);
+  btn.setAttribute("aria-pressed", String(stopped));
+  btn.disabled = !state.connected;
+}
+
+function syncSettingsUI(): void {
+  const s = state.settings;
+  const swRelay = $<HTMLInputElement>("sw-autorelay");
+  const swWake = $<HTMLInputElement>("sw-wake");
+  const swSync = $<HTMLInputElement>("sw-sync");
+  const max = $<HTMLInputElement>("in-max");
+  const cool = $<HTMLInputElement>("in-cool");
+  const model = $<HTMLSelectElement>("sel-model");
+
+  swRelay.checked = !!s.autoRelayEnabled;
+  swWake.checked = !!s.autoWakeAgyPane;
+  swSync.checked = !!s.syncBridgeMemory;
+  if (document.activeElement !== max) max.value = String(s.autoRelayMaxTurns);
+  if (document.activeElement !== cool) cool.value = String(s.autoRelayCooldownSec);
+  if (document.activeElement !== model) model.value = s.defaultAgyModel || "pro";
+  model.querySelectorAll("option").forEach((option) => {
+    if (!["pro", "flash", "flash_lite"].includes(option.value)) option.remove();
+  });
+
+  $("auto-warn").hidden = !s.autoRelayEnabled;
+  const sync = $("settings-sync");
+  sync.textContent = state.busySettings.size ? "同步中…" : state.connected ? "已同步" : "预览";
+  sync.classList.toggle("warn", state.busySettings.size > 0);
+
+  const disabled = !state.connected;
+  [swRelay, swWake, swSync, max, cool, model].forEach((node) => {
+    node.disabled = disabled;
+  });
+}
+
+function sortedThreads(): ThreadInfo[] {
+  return [...(state.snapshot?.threads ?? [])].sort((a, b) => toMillis(b.updatedAt) - toMillis(a.updatedAt));
+}
+
+function selectedThread(): ThreadInfo | null {
+  const threads = sortedThreads();
+  const id = state.selectedThreadId;
+  return threads.find((t) => t.threadId === id) ?? threads[0] ?? null;
+}
+
+function linkedThread(): ThreadInfo | null {
+  const cid = text(state.snapshot?.currentConversationId).trim();
+  if (!cid) return null;
+  return (state.snapshot?.threads ?? []).find((t) => text(t.agyConversationId) === cid) ?? null;
+}
+
+function renderThreads(): void {
+  const threads = sortedThreads();
+  const snap = state.snapshot;
+  $("thread-count").textContent = `${threads.length} 线程`;
+
+  if (threads.length && !threads.some((t) => t.threadId === state.selectedThreadId)) {
+    state.selectedThreadId = linkedThread()?.threadId ?? threads[0]!.threadId;
+  }
+  if (!threads.length) state.selectedThreadId = "";
+
+  const select = $<HTMLSelectElement>("thread-select");
+  const options = threads.length
+    ? threads
+        .map((t) => {
+          const label = `${t.project || "未命名项目"} · ${text(t.threadId).slice(0, 12)}`;
+          return `<option value="${esc(t.threadId)}">${esc(label)}</option>`;
+        })
+        .join("")
+    : `<option value="">暂无联通线程</option>`;
+  const signature = options + `|${state.selectedThreadId}`;
+  if (select.dataset.sig !== signature) {
+    select.innerHTML = options;
+    select.dataset.sig = signature;
+  }
+  select.value = state.selectedThreadId;
+  select.disabled = !threads.length;
+
+  const thread = selectedThread();
+  const tile = $("thread-card");
+  tile.hidden = !thread;
+  const linked = linkedThread();
+  $("thread-linked").hidden = !(thread && linked && thread.threadId === linked.threadId);
+
+  if (thread) {
+    $("tc-project").textContent = thread.project || "未命名项目";
+    $("tc-status").textContent = statusLabel(thread.status);
+    $("tc-role").textContent = roleLabel(thread.roleAgreement);
+    const pathEl = $("tc-path");
+    const path = text(thread.webChatPath) || "—";
+    const canOpen = /^https?:\/\//i.test(path) && !!hostCaps()?.openLinks;
+    pathEl.innerHTML = canOpen
+      ? `<a href="#" data-open-link="${esc(path)}" title="在宿主中打开">${esc(path)}</a>`
+      : esc(path);
+    $("tc-conv").textContent = text(thread.agyConversationId) || "未绑定";
+    $("tc-agreement").textContent = roleLabel(thread.roleAgreement);
+    const maxTurns = Math.max(1, Number(state.settings.autoRelayMaxTurns) || 6);
+    const count = Number(thread.autoRelayCount) || 0;
+    $("tc-relay").textContent = `${count} / ${maxTurns} 轮`;
+    const resetBtn = $<HTMLButtonElement>("btn-reset-relay");
+    resetBtn.disabled = !state.connected || count <= 0;
+    resetBtn.title = !state.connected ? "未连接宿主" : count <= 0 ? "当前线程尚无接力轮次" : "把该线程的自动接力轮数归零";
+    $("tc-updated").textContent = fmtTime(thread.updatedAt);
+    $<HTMLElement>("tc-progress").style.width = `${clamp((count / maxTurns) * 100, 0, 100)}%`;
+  }
+
+  const quickHint = $("quick-target");
+  quickHint.textContent = thread ? `→ ${thread.project || "未命名"} · ${text(thread.threadId).slice(0, 10)}` : "未选择线程";
+  const noteBtn = $<HTMLButtonElement>("btn-send-note");
+  noteBtn.disabled = !state.connected || !thread;
+  noteBtn.title = !state.connected ? "未连接宿主" : !thread ? "请先选择线程" : "发送便签给 Web Gemini";
+}
+
+function statusLabel(status: string): string {
+  const key = text(status).toLowerCase();
+  if (["active", "running", "working"].includes(key)) return "活跃";
+  if (["idle", "paused", "waiting"].includes(key)) return key === "idle" ? "空闲" : "等待";
+  if (["done", "closed", "archived"].includes(key)) return "已结束";
+  if (["error", "failed"].includes(key)) return "异常";
+  return status ? text(status) : "未知";
+}
+
+function roleLabel(role: string): string {
+  const key = text(role).toLowerCase();
+  if (["agreed", "aligned", "ok", "confirmed"].includes(key)) return "角色已对齐";
+  if (["pending", "negotiating", "draft"].includes(key)) return "待确认";
+  if (["conflict", "mismatch", "rejected"].includes(key)) return "存在冲突";
+  return role ? text(role) : "未约定";
+}
+
+function deliveryOf(message: MessageInfo): DeliveryState {
+  const key = text(message.deliveryState).toLowerCase();
+  if (["delivered", "sent", "acked", "acknowledged", "read", "done"].includes(key)) return "delivered";
+  if (["failed", "error", "rejected"].includes(key)) return "failed";
+  return "pending";
+}
+
+function isPendingAgy(message: MessageInfo): boolean {
+  return text(message.to).toLowerCase() === "agy" && deliveryOf(message) === "pending";
+}
+
+function isNoReply(message: MessageInfo): boolean {
+  return message.needsReply === false || ["fyi", "ack", "progress", "closed"].includes(text(message.kind).toLowerCase());
+}
+
+function pendingForThread(thread: ThreadInfo): MessageInfo[] {
+  return (state.snapshot?.recentMessages ?? []).filter(
+    (m) => text(m.threadId) === thread.threadId && isPendingAgy(m),
+  );
+}
+
+function kindLabel(kind: string): string {
+  const key = text(kind).toLowerCase();
+  const map: Record<string, string> = {
+    chat: "对话",
+    question: "提问",
+    answer: "答复",
+    diff: "变更",
+    note: "便签",
+    handoff: "交接",
+  };
+  return map[key] ?? (kind ? text(kind) : "消息");
+}
+
+function deliveryLabel(message: MessageInfo): { label: string; cls: DeliveryState | "sending" } {
+  if (state.delivering.has(message.id)) return { label: "投递中…", cls: "pending" };
+  if (state.failed.has(message.id)) return { label: "投递失败", cls: "failed" };
+  if (state.attempted.has(message.id)) return { label: "已投递", cls: "delivered" };
+  const d = deliveryOf(message);
+  if (d === "delivered") return { label: "已送达", cls: "delivered" };
+  if (d === "failed") return { label: "失败", cls: "failed" };
+  return { label: "待投递", cls: "pending" };
+}
+
+function canDeliver(): { ok: boolean; reason: string } {
+  if (!state.connected) return { ok: false, reason: "未连接宿主" };
+  if (state.surface !== "aux_pane") return { ok: false, reason: "全局视图没有归属对话，请在 AUX_PANE 中投递" };
+  if (!hostCaps()?.message) return { ok: false, reason: "宿主未授予 ui/message 能力" };
+  if (!text(state.snapshot?.currentConversationId).trim()) return { ok: false, reason: "当前视图尚未绑定对话" };
+  return { ok: true, reason: "" };
+}
+
+function messageCard(message: MessageInfo): string {
+  const from = text(message.from).toLowerCase();
+  const fromLabel = from === "web" ? "Web" : from === "agy" ? "AGY" : text(message.from) || "?";
+  const pending = isPendingAgy(message);
+  const noReply = isNoReply(message);
+  const delivery = deliveryLabel(message);
+  const deliverState = canDeliver();
+  const expanded = state.expanded.has(message.id);
+  const body = text(message.body);
+  const long = body.length > 260 || body.split("\n").length > 4;
+  const deliverDisabled = !deliverState.ok || state.delivering.has(message.id) || (state.attempted.has(message.id) && !state.failed.has(message.id));
+  const deliverLabel = state.attempted.has(message.id) && !state.failed.has(message.id)
+    ? "已投递"
+    : state.failed.has(message.id)
+      ? "重试投递"
+      : "投递到当前对话";
+  const payload = message.payload && typeof message.payload === "object" && Object.keys(message.payload as object).length
+    ? `<div class="msg-payload"><code class="path">${esc(JSON.stringify(message.payload).slice(0, 180))}</code></div>`
+    : "";
+  return `<article class="msg from-${esc(from || "unknown")}${pending ? " pending" : ""}" data-id="${esc(message.id)}">
+  <div class="msg-top">
+    <span class="msg-badge">${esc(fromLabel)}</span>
+    <span class="badge">${esc(kindLabel(message.kind))}</span>
+    ${noReply ? `<span class="badge">无需回复</span>` : ""}
+    <time datetime="${esc(new Date(toMillis(message.createdAt) || Date.now()).toISOString())}">${esc(fmtTime(message.createdAt))}</time>
+  </div>
+  <div class="msg-title">${esc(message.title || "(无标题)")}</div>
+  <p class="msg-body${expanded ? " open" : ""}">${esc(body || "(空)")}</p>
+  ${payload}
+  <div class="msg-foot">
+    <span class="state ${delivery.cls}">${esc(delivery.label)}</span>
+    ${long ? `<button class="btn btn-sm btn-ghost" type="button" data-expand="${esc(message.id)}">${expanded ? "收起" : "展开"}</button>` : ""}
+    ${pending ? `<button class="btn btn-sm ${deliverDisabled ? "btn-ghost" : "btn-primary"}" type="button" data-deliver="${esc(message.id)}" ${deliverDisabled ? "disabled" : ""} title="${esc(deliverState.reason || "通过宿主把消息投递到当前对话")}">${esc(deliverLabel)}</button>` : ""}
+  </div>
+</article>`;
+}
+
+function renderMessages(): void {
+  const thread = selectedThread();
+  const all = state.snapshot?.recentMessages ?? [];
+  const messages = all
+    .filter((m) => !thread || text(m.threadId) === thread.threadId)
+    .sort((a, b) => toMillis(a.createdAt) - toMillis(b.createdAt))
+    .slice(-40);
+  const list = $("msg-list");
+  const scrollTop = list.scrollTop;
+  const atBottom = list.scrollHeight - list.clientHeight - list.scrollTop < 24;
+  const html = messages.length
+    ? messages.map(messageCard).join("")
+    : `<div class="empty">${state.connected ? (thread ? "该线程暂无消息" : "暂无消息记录") : state.preview ? "静态预览：示例数据未加载" : "正在同步消息…"}</div>`;
+  if (list.dataset.sig !== html) {
+    list.innerHTML = html;
+    list.dataset.sig = html;
+    list.scrollTop = atBottom ? list.scrollHeight : scrollTop;
+  }
+  $("msg-count").textContent = `${messages.length} 条`;
+  const pending = messages.filter(isPendingAgy).length;
+  const badge = $("msg-pending");
+  badge.hidden = pending === 0;
+  badge.textContent = `${pending} 待投递`;
+}
+
+function renderLeases(): void {
+  const leases = [...(state.snapshot?.activeLeases ?? [])].sort((a, b) => toMillis(a.expiresAt) - toMillis(b.expiresAt));
+  $("lease-count").textContent = String(leases.length);
+  const html = leases.length
+    ? leases
+        .map((lease) => {
+          const owner = text(lease.owner).toLowerCase();
+          const ownerLabel = owner === "agy" ? "AGY" : owner === "web" ? "Web" : text(lease.owner) || "?";
+          const paths = (lease.paths ?? []).map((p) => `<span class="path" title="${esc(p)}">${esc(p)}</span>`).join("");
+          const countdown = fmtCountdown(lease.expiresAt);
+          return `<div class="lease" data-lease="${esc(lease.leaseId)}">
+  <div class="lease-top">
+    <span class="owner${owner === "agy" ? " agy" : ""}">${esc(ownerLabel)}</span>
+    <span class="lease-project" title="${esc(lease.project)}">${esc(lease.project || "未命名项目")}</span>
+    <span class="countdown${countdown.expired ? " expired" : ""}" data-expires="${esc(String(toMillis(lease.expiresAt)))}">${esc(countdown.label)}</span>
+  </div>
+  <div class="paths">${paths || `<span class="path">（无路径）</span>`}</div>
+  <div class="lease-foot">
+    <span title="租约 ID">${esc(text(lease.leaseId).slice(0, 16))}</span>
+    <button class="btn btn-sm btn-ghost" type="button" data-release="${esc(lease.leaseId)}" ${state.connected ? "" : "disabled"}>释放</button>
+  </div>
+</div>`;
+        })
+        .join("")
+    : `<div class="empty">${state.connected ? "当前没有活跃软租约" : "正在读取租约…"}</div>`;
+  const list = $("lease-list");
+  if (list.dataset.sig !== html) {
+    list.innerHTML = html;
+    list.dataset.sig = html;
+  }
+  tickCountdowns();
+}
+
+function tickCountdowns(): void {
+  document.querySelectorAll<HTMLElement>(".countdown[data-expires]").forEach((node) => {
+    const value = Number(node.dataset.expires);
+    const countdown = fmtCountdown(value);
+    node.textContent = countdown.label;
+    node.classList.toggle("expired", countdown.expired);
+  });
+}
+
+function renderBanner(): void {
+  const banner = $("banner");
+  const retry = $<HTMLButtonElement>("banner-retry");
+  let message = "";
+  if (state.preview) {
+    message = state.lastSyncError
+      ? `静态预览：${state.lastSyncError}`
+      : "静态预览：未检测到 Antigravity 宿主，当前展示示例数据，操作按钮不可用。";
+  } else if (!state.connected && !state.connecting) {
+    message = "未连接到 Antigravity 宿主。请从 Antigravity 的 MCP App 面板重新打开。";
+  } else if (state.connected && state.lastSyncError) {
+    message = `快照同步失败：${state.lastSyncError}`;
+  }
+  banner.hidden = !message;
+  $("banner-text").textContent = message;
+  retry.hidden = !state.preview;
+}
+
+function renderAll(): void {
+  renderHeader();
+  renderEmergency();
+  syncSettingsUI();
+  renderThreads();
+  renderMessages();
+  renderLeases();
+  renderBanner();
+  $("last-updated").textContent = state.lastUpdated
+    ? `快照 ${new Date(state.lastUpdated).toLocaleTimeString("zh-CN", { hour12: false })}`
+    : state.preview
+      ? "示例数据"
+      : "尚未同步";
+}
+
+/* --------------------------------------------------------------- snapshot */
+
+/**
+ * Tolerates both the documented contract and early server builds that expose
+ * `thread.id` / `lease.id` / `lsRegistration.conversationId`.
+ */
+function normalizeSnapshot(raw: unknown): Snapshot | null {
+  if (!raw || typeof raw !== "object") return null;
+  const data = raw as Record<string, unknown>;
+  const rawSettings = (data.settings && typeof data.settings === "object" ? data.settings : {}) as Record<string, unknown>;
+  const settings: Settings = { ...DEFAULT_SETTINGS, ...rawSettings } as Settings;
+  const currentConversationId =
+    text(data.currentConversationId || data.conversationId || (data.lsRegistration as Record<string, unknown> | undefined)?.conversationId || hostConversationId()).trim() ||
+    null;
+
+  const threads = (Array.isArray(data.threads) ? data.threads : [])
+    .map((value) => {
+      const thread = (value ?? {}) as Record<string, unknown>;
+      return {
+        threadId: text(thread.threadId || thread.id).trim(),
+        project: text(thread.project),
+        webChatPath: text(thread.webChatPath),
+        agyMode: text(thread.agyMode),
+        agyConversationId: text(thread.agyConversationId),
+        status: text(thread.status || "idle"),
+        roleAgreement: text(thread.roleAgreement || ""),
+        autoRelayCount: Number(thread.autoRelayCount) || 0,
+        updatedAt: (thread.updatedAt ?? thread.createdAt ?? 0) as number | string,
+      };
+    })
+    .filter((thread) => thread.threadId);
+
+  const projectByThread = new Map(threads.map((thread) => [thread.threadId, thread.project]));
+  const activeLeases = (Array.isArray(data.activeLeases) ? data.activeLeases : [])
+    .map((value) => {
+      const lease = (value ?? {}) as Record<string, unknown>;
+      const threadId = text(lease.threadId);
+      return {
+        leaseId: text(lease.leaseId || lease.id).trim(),
+        threadId,
+        owner: text(lease.owner || "web"),
+        project: text(lease.project || projectByThread.get(threadId) || ""),
+        paths: Array.isArray(lease.paths) ? lease.paths.map((p) => text(p)) : [],
+        gitHead: text(lease.gitHead),
+        expiresAt: (lease.expiresAt ?? 0) as number | string,
+      };
+    })
+    .filter((lease) => lease.leaseId);
+
+  const recentMessages = (Array.isArray(data.recentMessages) ? data.recentMessages : [])
+    .map((value) => {
+      const message = (value ?? {}) as Record<string, unknown>;
+      return {
+        id: text(message.id || message.messageId).trim(),
+        threadId: text(message.threadId),
+        from: text(message.from || "web"),
+        to: text(message.to || "agy"),
+        kind: text(message.kind || "chat"),
+        title: text(message.title),
+        body: text(message.body ?? message.text),
+        payload: message.payload,
+        deliveryState: text(
+          message.deliveryState || (message.ackAt ? "acknowledged" : message.deliveredAt ? "delivered" : "pending"),
+        ),
+        createdAt: (message.createdAt ?? message.at ?? 0) as number | string,
+        needsReply: message.needsReply === undefined ? true : Boolean(message.needsReply),
+      };
+    })
+    .filter((message) => message.id);
+
+  const bridge = (data.bridgeStatus ?? {}) as Record<string, unknown>;
+  return {
+    ok: data.ok !== false,
+    hubOnline: typeof data.hubOnline === "boolean" ? data.hubOnline : true,
+    hubPort: Number(data.hubPort) || 0,
+    settings,
+    emergencyStopped: Boolean(data.emergencyStopped ?? rawSettings.emergencyStopped),
+    lsConnected: Boolean(data.lsConnected),
+    bridgeStatus: { online: Boolean(bridge.online), port: Number(bridge.port) || undefined, origin: text(bridge.origin) || undefined },
+    threads,
+    activeLeases,
+    recentMessages,
+    currentConversationId,
+    view: typeof data.view === "string" ? data.view : undefined,
+  };
+}
+
+function applySnapshot(raw: unknown): void {
+  const snapshot = normalizeSnapshot(raw);
+  if (!snapshot) {
+    state.lastSyncError = "快照格式无效";
+    renderBanner();
+    return;
+  }
+  state.snapshot = snapshot;
+  const incoming: Settings = { ...DEFAULT_SETTINGS, ...(snapshot.settings ?? {}) };
+  for (const key of state.busySettings) {
+    (incoming as Record<string, unknown>)[key] = state.settings[key];
+  }
+  state.settings = incoming;
+  if (!state.emergencyBusy) state.emergencyStopped = !!snapshot.emergencyStopped;
+  state.lastUpdated = Date.now();
+  state.lastSyncError = "";
+
+  const view = text(snapshot.view).toLowerCase();
+  if (/^(aux|aux_pane|side|conversation)/.test(view)) state.surfaceHint = "aux_pane";
+  else if (/^(global|sidebar|standalone)/.test(view)) state.surfaceHint = "global";
+  state.surface = detectSurface();
+
+  renderAll();
+  void maybeAutoDeliver();
+}
+
+async function refresh(manual = false): Promise<void> {
+  if (!state.connected || state.polling) return;
+  state.polling = true;
+  $<HTMLButtonElement>("btn-refresh").disabled = true;
+  try {
+    if (!hostCaps()?.serverTools) throw new Error("宿主未启用 serverTools 能力");
+    const result = await app.callServerTool({ name: "app_get_snapshot", arguments: {} });
+    if (result.isError) throw new Error(text(result.content?.[0]?.text) || "app_get_snapshot 返回错误");
+    const snapshot = result.structuredContent as Snapshot | undefined;
+    if (!snapshot || typeof snapshot !== "object") throw new Error("宿主未返回快照数据");
+    applySnapshot(snapshot);
+  } catch (error) {
+    state.lastSyncError = failMessage(error);
+    renderBanner();
+    if (manual) toast(`同步失败：${state.lastSyncError}`, true);
+  } finally {
+    state.polling = false;
+    $<HTMLButtonElement>("btn-refresh").disabled = false;
+  }
+}
+
+/* ---------------------------------------------------------------- actions */
+
+async function toggleEmergency(): Promise<void> {
+  if (!state.connected) return toast("未连接宿主", true);
+  const next = !state.emergencyStopped;
+  state.emergencyBusy = true;
+  state.emergencyStopped = next;
+  renderEmergency();
+  const result = await callTool<ToolResult>("app_toggle_emergency_stop", { stopped: next });
+  state.emergencyBusy = false;
+  if (!result) {
+    state.emergencyStopped = !next;
+    renderEmergency();
+    return;
+  }
+  toast(next ? "已熔断：自动动作全部暂停" : "已恢复运行");
+  await refresh(true);
+}
+
+async function patchSettings(patch: Partial<Settings>, keys: (keyof Settings)[]): Promise<void> {
+  if (!state.connected) return toast("未连接宿主", true);
+  const previous = { ...state.settings };
+  Object.assign(state.settings, patch);
+  keys.forEach((key) => state.busySettings.add(key));
+  syncSettingsUI();
+  const result = await callTool<ToolResult>("app_update_settings", patch);
+  keys.forEach((key) => state.busySettings.delete(key));
+  if (!result) {
+    state.settings = previous;
+    syncSettingsUI();
+    await refresh(true);
+    return;
+  }
+  if (result.settings) state.settings = { ...state.settings, ...result.settings };
+  syncSettingsUI();
+  toast("设置已更新");
+  await refresh(true);
+}
+
+async function resetRelay(): Promise<void> {
+  if (!state.connected) return toast("未连接宿主", true);
+  const thread = selectedThread();
+  if (!thread) return toast("请先选择线程", true);
+  const result = await callTool<ToolResult>("app_reset_relay", { threadId: thread.threadId });
+  if (result) {
+    toast("已重置接力轮数");
+    await refresh(true);
+  }
+}
+
+async function linkConversation(): Promise<void> {  if (!state.connected) return toast("未连接宿主", true);
+  if (state.surface !== "aux_pane") return toast("全局视图没有归属对话", true);
+  const thread = selectedThread();
+  const args: Record<string, unknown> = {};
+  const hostId = hostConversationId();
+  if (hostId) args.agyConversationId = hostId;
+  if (thread) {
+    args.threadId = thread.threadId;
+    args.webChatPath = thread.webChatPath;
+    args.project = thread.project;
+  }
+  const result = await callTool<ToolResult>("app_link_current_conversation", args);
+  if (result) {
+    toast("已联通当前对话");
+    await refresh(true);
+  }
+}
+
+async function releaseLease(leaseId: string): Promise<void> {
+  if (!leaseId) return;
+  let result = await callTool<ToolResult>("app_release_lease", { leaseId }, { quiet: true });
+  if (!result) result = await callTool<ToolResult>("app_release_lease", { ids: [leaseId] });
+  if (result) {
+    toast("租约已释放");
+    await refresh(true);
+  }
+}
+
+async function sendQuickNote(): Promise<void> {
+  if (!state.connected) return toast("未连接宿主", true);
+  const thread = selectedThread();
+  if (!thread) return toast("请先选择线程", true);
+  const input = $<HTMLTextAreaElement>("quick-input");
+  const body = input.value.trim();
+  if (!body) return toast("请先输入内容", true);
+  const kind = ($<HTMLSelectElement>("quick-kind").value === "question" ? "question" : "chat") as "chat" | "question";
+  const button = $<HTMLButtonElement>("btn-send-note");
+  button.disabled = true;
+  let result = await callTool<ToolResult>(
+    "app_send_quick_note",
+    { threadId: thread.threadId, body, kind },
+    { quiet: true },
+  );
+  if (!result) {
+    result = await callTool<ToolResult>("app_send_quick_note", {
+      threadId: thread.threadId,
+      body,
+      title: kind === "question" ? "提问" : "便签",
+    });
+  }
+  button.disabled = false;
+  if (result) {
+    input.value = "";
+    toast("已发送到 Web Gemini");
+    await refresh(true);
+  }
+}
+
+/* ---------------------------------------------------- AGY message delivery */
+
+function formatPrompt(message: MessageInfo, thread: ThreadInfo | null): string {
+  const rawBody = text(message.body).trim();
+  const body = rawBody.length > 2400
+    ? `${rawBody.slice(0, 2400)}\n…[正文已截断，请调用 workflow_get_inbox 读取完整原文]`
+    : rawBody;
+  const lines = [
+    "【Web Gemini → AGY 接力】",
+    `项目: ${thread?.project || "未知"}`,
+    `线程: ${message.threadId}`,
+    `类型: ${kindLabel(message.kind)}`,
+    `标题: ${message.title || "(无标题)"}`,
+    "",
+    body,
+  ];
+  if (message.payload && typeof message.payload === "object") {
+    try {
+      lines.push("", "payload:", JSON.stringify(message.payload, null, 2).slice(0, 400));
+    } catch {
+      /* ignore cyclic payloads */
+    }
+  }
+  lines.push("", "请以此为交接上下文继续执行，并在完成后回传结果。");
+  return lines.join("\n");
+}
+
+async function deliver(message: MessageInfo, thread: ThreadInfo | null): Promise<boolean> {
+  if (!state.connected) {
+    toast("未连接宿主", true);
+    return false;
+  }
+  const gate = canDeliver();
+  if (!gate.ok) {
+    toast(gate.reason, true);
+    return false;
+  }
+  if (state.attempted.has(message.id)) {
+    toast("该消息已投递，已阻止重复发送");
+    return false;
+  }
+  if (state.delivering.has(message.id)) return false;
+  if (state.failed.has(message.id)) state.failed.delete(message.id);
+
+  state.delivering.add(message.id);
+  renderMessages();
+  try {
+    const result = await app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text: formatPrompt(message, thread) }],
+    });
+    if (result?.isError) throw new Error("宿主拒绝投递该消息");
+    state.attempted.add(message.id);
+    const ack = await callTool<ToolResult>("app_ack_agy_message", { messageIds: [message.id] }, { quiet: true });
+    if (ack) {
+      if (message) message.deliveryState = "delivered";
+      toast("已投递到当前对话");
+    } else {
+      toast("已投递，但回执同步失败，稍后自动重试", true);
+    }
+    return true;
+  } catch (error) {
+    state.failed.add(message.id);
+    toast(`投递失败：${failMessage(error)}`, true);
+    return false;
+  } finally {
+    state.delivering.delete(message.id);
+    renderMessages();
+    syncQuickButtons();
+  }
+}
+
+function syncQuickButtons(): void {
+  const thread = selectedThread();
+  $<HTMLButtonElement>("btn-send-note").disabled = !state.connected || !thread;
+}
+
+async function maybeAutoDeliver(): Promise<void> {
+  if (state.autoRunning || !state.connected || state.preview) return;
+  if (state.surface !== "aux_pane") return;
+  if (!state.settings.autoWakeAgyPane || state.emergencyStopped) return;
+  if (!hostCaps()?.message) return;
+  const thread = linkedThread();
+  if (!thread) return;
+  const pending = pendingForThread(thread).filter(
+    (m) => !state.attempted.has(m.id) && !state.delivering.has(m.id) && !state.failed.has(m.id) && !isNoReply(m),
+  );
+  if (!pending.length) return;
+
+  state.autoRunning = true;
+  try {
+    for (const message of pending.slice(0, 5)) {
+      if (!state.settings.autoWakeAgyPane || state.emergencyStopped) break;
+      if (state.attempted.has(message.id) || state.delivering.has(message.id)) continue;
+      const sent = await deliver(message, thread);
+      if (!sent) break;
+    }
+  } finally {
+    state.autoRunning = false;
+  }
+}
+
+/* ---------------------------------------------------------------- wiring */
+
+function bindEvents(): void {
+  $("btn-refresh").addEventListener("click", () => void refresh(true));
+  $("btn-emergency").addEventListener("click", () => void toggleEmergency());
+  $("btn-link").addEventListener("click", () => void linkConversation());
+  $("btn-reset-relay").addEventListener("click", () => void resetRelay());
+  $("banner-retry").addEventListener("click", () => window.location.reload());
+
+  $("sw-autorelay").addEventListener("change", (event) => {
+    const enabled = (event.target as HTMLInputElement).checked;
+    void patchSettings({ autoRelayEnabled: enabled }, ["autoRelayEnabled"]);
+  });
+  $("sw-wake").addEventListener("change", (event) => {
+    const enabled = (event.target as HTMLInputElement).checked;
+    void patchSettings({ autoWakeAgyPane: enabled }, ["autoWakeAgyPane"]);
+  });
+  $("sw-sync").addEventListener("change", (event) => {
+    const enabled = (event.target as HTMLInputElement).checked;
+    void patchSettings({ syncBridgeMemory: enabled }, ["syncBridgeMemory"]);
+  });
+  $("sel-model").addEventListener("change", (event) => {
+    const model = (event.target as HTMLSelectElement).value || "pro";
+    void patchSettings({ defaultAgyModel: model }, ["defaultAgyModel"]);
+  });
+
+  const commitNumber = (input: HTMLInputElement, key: "autoRelayMaxTurns" | "autoRelayCooldownSec") => {
+    const min = key === "autoRelayMaxTurns" ? 1 : 5;
+    const max = key === "autoRelayMaxTurns" ? 20 : 120;
+    const parsed = Number.parseInt(input.value, 10);
+    if (!Number.isFinite(parsed)) {
+      input.value = String(state.settings[key]);
+      toast("请输入有效数字", true);
+      return;
+    }
+    const next = clamp(parsed, min, max);
+    input.value = String(next);
+    if (next !== state.settings[key]) void patchSettings({ [key]: next }, [key]);
+  };
+  $<HTMLInputElement>("in-max").addEventListener("change", (event) =>
+    commitNumber(event.target as HTMLInputElement, "autoRelayMaxTurns"),
+  );
+  $<HTMLInputElement>("in-cool").addEventListener("change", (event) =>
+    commitNumber(event.target as HTMLInputElement, "autoRelayCooldownSec"),
+  );
+
+  $("thread-select").addEventListener("change", (event) => {
+    state.selectedThreadId = (event.target as HTMLSelectElement).value;
+    renderThreads();
+    renderMessages();
+    void maybeAutoDeliver();
+  });
+
+  $("btn-send-note").addEventListener("click", () => void sendQuickNote());
+  $("quick-input").addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      void sendQuickNote();
+    }
+  });
+
+  $("msg-list").addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const expandId = target.closest<HTMLElement>("[data-expand]")?.dataset.expand;
+    if (expandId) {
+      if (state.expanded.has(expandId)) state.expanded.delete(expandId);
+      else state.expanded.add(expandId);
+      renderMessages();
+      return;
+    }
+    const deliverId = target.closest<HTMLElement>("[data-deliver]")?.dataset.deliver;
+    if (deliverId && !(target as HTMLButtonElement).disabled) {
+      const message = (state.snapshot?.recentMessages ?? []).find((m) => m.id === deliverId);
+      if (message) void deliver(message, selectedThread());
+    }
+  });
+
+  $("lease-list").addEventListener("click", (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLElement>("[data-release]");
+    if (button && !(button as HTMLButtonElement).disabled) void releaseLease(button.dataset.release || "");
+  });
+
+  $("tc-path").addEventListener("click", (event) => {
+    const anchor = (event.target as HTMLElement).closest<HTMLElement>("[data-open-link]");
+    if (!anchor) return;
+    event.preventDefault();
+    const url = anchor.dataset.openLink;
+    if (url && hostCaps()?.openLinks) {
+      app.openLink({ url }).catch((error) => toast(failMessage(error), true));
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.connected) void refresh();
+  });
+  window.setInterval(tickCountdowns, 1000);
+}
+
+/* ------------------------------------------------------------------- boot */
+
+function initialTheme(): void {
+  const prefersDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? true;
+  applyDocumentTheme(prefersDark ? "dark" : "light");
+}
+
+function enterPreview(reason?: string): void {
+  state.preview = true;
+  state.connecting = false;
+  state.connected = false;
+  if (reason) state.lastSyncError = reason;
+  state.snapshot = demoSnapshot();
+  state.settings = { ...state.snapshot.settings };
+  state.emergencyStopped = false;
+  state.surface = detectSurface();
+  state.lastUpdated = Date.now();
+  $("btn-link").hidden = true;
+  renderAll();
+}
+
+async function onConnected(): Promise<void> {
+  if (state.connected) return;
+  state.connected = true;
+  state.connecting = false;
+  state.preview = false;
+  state.lastSyncError = "";
+  applyHostTheme(hostCtx());
+  state.surface = detectSurface();
+  renderAll();
+  await refresh(true);
+  window.setInterval(() => {
+    if (!document.hidden) void refresh();
+  }, 3000);
+}
+
+function registerHandlers(): void {
+  app.ontoolinput = (params) => {
+    const args = (params.arguments ?? {}) as Record<string, unknown>;
+    const view = [args.view, args.surface, args.pane].find((v) => typeof v === "string") as string | undefined;
+    if (view) {
+      const normalized = view.toLowerCase();
+      if (/(global|sidebar|standalone)/.test(normalized)) state.surfaceHint = "global";
+      if (/(aux|side|conversation|chat)/.test(normalized)) state.surfaceHint = "aux_pane";
+    }
+    if (typeof args.threadId === "string" && args.threadId) state.selectedThreadId = args.threadId;
+    if (typeof args.project === "string" && args.project && !state.selectedThreadId) {
+      const match = (state.snapshot?.threads ?? []).find((t) => t.project === args.project);
+      if (match) state.selectedThreadId = match.threadId;
+    }
+    state.surface = detectSurface();
+    renderAll();
+  };
+
+  app.ontoolresult = (params) => {
+    if (params.isError) {
+      toast(text(params.content?.[0]?.text) || "工具调用失败", true);
+      return;
+    }
+    const structured = params.structuredContent as Snapshot | undefined;
+    if (structured && typeof structured === "object" && (structured.threads || structured.hubOnline !== undefined)) {
+      applySnapshot(structured as Snapshot);
+      return;
+    }
+    const raw = text(params.content?.[0]?.text).trim();
+    if (raw.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(raw) as Snapshot;
+        if (parsed && typeof parsed === "object" && (parsed.threads || parsed.hubOnline !== undefined)) applySnapshot(parsed);
+      } catch {
+        /* not a snapshot */
+      }
+    }
+  };
+
+  app.onhostcontextchanged = (params) => {
+    const ctx = params as Record<string, unknown>;
+    applyHostTheme(ctx);
+    const view = [ctx.view, ctx.surface, ctx.pane, ctx.placement].find((v) => typeof v === "string") as string | undefined;
+    if (view) {
+      const normalized = view.toLowerCase();
+      if (/(global|sidebar|standalone)/.test(normalized)) state.surfaceHint = "global";
+      else if (/(aux|side|conversation|chat)/.test(normalized)) state.surfaceHint = "aux_pane";
+    }
+    state.surface = detectSurface();
+    renderAll();
+  };
+}
+
+function demoSnapshot(): Snapshot {
+  const now = Date.now();
+  return {
+    ok: true,
+    hubOnline: true,
+    hubPort: 8787,
+    settings: { ...DEFAULT_SETTINGS, autoWakeAgyPane: true },
+    emergencyStopped: false,
+    lsConnected: true,
+    bridgeStatus: { online: true, port: 8790, origin: "chrome-extension://demo" },
+    currentConversationId: "conv_demo_agy",
+    view: "aux_pane",
+    threads: [
+      {
+        threadId: "th_8f2c41",
+        project: "gemini-web-workflow",
+        webChatPath: "https://gemini.google.com/app/demo-thread",
+        agyMode: "flash",
+        agyConversationId: "conv_demo_agy",
+        status: "active",
+        roleAgreement: "agreed",
+        autoRelayCount: 2,
+        updatedAt: now - 60_000,
+      },
+      {
+        threadId: "th_11ab90",
+        project: "neon-hy-orchestrator",
+        webChatPath: "https://gemini.google.com/app/older",
+        agyMode: "pro",
+        agyConversationId: "conv_old",
+        status: "idle",
+        roleAgreement: "pending",
+        autoRelayCount: 6,
+        updatedAt: now - 3_600_000,
+      },
+    ],
+    activeLeases: [
+      {
+        leaseId: "lease_web_02",
+        threadId: "th_8f2c41",
+        owner: "web",
+        project: "gemini-web-workflow",
+        paths: ["server/mcp-server.mjs", "ui/panel.html"],
+        gitHead: "9f2c41a",
+        expiresAt: now + 125_000,
+      },
+    ],
+    recentMessages: [
+      {
+        id: "msg_demo_1",
+        threadId: "th_8f2c41",
+        from: "web",
+        to: "agy",
+        kind: "handoff",
+        title: "交接：完成控制面板 UI",
+        body: "请按 SEP-1865 完成 ui/panel.html，内联脚本与样式，无外部依赖。\n验收：npm run build 产出单文件，大小 < 1 MiB。",
+        payload: { files: ["ui/src/panel-app.ts", "ui/build.mjs"] },
+        deliveryState: "pending",
+        createdAt: now - 95_000,
+      },
+      {
+        id: "msg_demo_2",
+        threadId: "th_8f2c41",
+        from: "agy",
+        to: "web",
+        kind: "answer",
+        title: "已完成面板骨架",
+        body: "四段式布局与状态栏已就绪，等待宿主联通后验证自动投递。",
+        deliveryState: "delivered",
+        createdAt: now - 30_000,
+      },
+    ],
+  };
+}
+
+async function boot(): Promise<void> {
+  initialTheme();
+  bindEvents();
+  renderAll();
+
+  if (window.parent === window) {
+    enterPreview();
+    return;
+  }
+
+  registerHandlers();
+
+  const connection = app.connect();
+  const timeout = new Promise<"timeout">((resolve) => window.setTimeout(() => resolve("timeout"), 4000));
+  const settled = await Promise.race([
+    connection.then(() => "ok" as const).catch(() => "error" as const),
+    timeout,
+  ]);
+
+  if (settled === "ok") {
+    await onConnected();
+  } else if (settled === "error") {
+    enterPreview("宿主握手失败");
+  } else {
+    enterPreview("宿主握手超时，仍在后台重试");
+    connection.then(() => onConnected()).catch(() => undefined);
+  }
+}
+
+void boot();

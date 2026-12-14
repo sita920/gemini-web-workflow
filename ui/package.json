@@ -1,0 +1,17 @@
+{
+  "name": "gemini-web-workflow-ui",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Antigravity MCP App control panel for gemini-web-workflow (SEP-1865)",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "dev": "node build.mjs --watch"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "name": "gemini-web-workflow",
+  "displayName": "Gemini Web Workflow",
+  "version": "0.2.0",
+  "description": "Bilateral Gemini Web + Antigravity workflow with threaded handoffs, compact role-chartered replies, soft file leases, auto-relay, and secure local MCP tools.",
+  "keywords": [
+    "gemini",
+    "antigravity",
+    "workflow",
+    "mcp",
+    "multi-agent",
+    "handoff",
+    "file-leases",
+    "auto-relay"
+  ],
+  "license": "MIT",
+  "repository": "https://github.com/sita920/gemini-web-workflow",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/web-link 将这个 Web 对话接入当前 AGY 工作流",
+    "/web-handoff 把当前任务交接给 AGY，并按角色章程等待回执",
+    "打开 Web Workflow 面板并汇总当前状态"
+  ]
+}

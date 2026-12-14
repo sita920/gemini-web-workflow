@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="title desc">
+  <title id="title">Gemini Web Workflow</title>
+  <desc id="desc">Two connected nodes forming a bridge between Gemini Web and Antigravity.</desc>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M39 49h50M39 79h50" stroke="#0b1728" stroke-width="15" opacity=".9"/>
+    <path d="M39 47h50M39 79h50" stroke="#73e0ff" stroke-width="7"/>
+    <path d="M64 47v32M54 63h20" stroke="#f5b84b" stroke-width="7"/>
+    <circle cx="35" cy="63" r="20" fill="#0b1728" stroke="#0b1728" stroke-width="8"/>
+    <circle cx="35" cy="63" r="16" fill="#7de7ff" stroke="#f8fbff" stroke-width="4"/>
+    <circle cx="93" cy="63" r="20" fill="#0b1728" stroke="#0b1728" stroke-width="8"/>
+    <circle cx="93" cy="63" r="16" fill="#f5b84b" stroke="#f8fbff" stroke-width="4"/>
+    <path d="M32 63h6M90 63h6" stroke="#0b1728" stroke-width="4"/>
+    <path d="M44 33l-7 8M84 33l7 8M44 93l-7-8M84 93l7-8" stroke="#d8f6ff" stroke-width="4" opacity=".85"/>
+  </g>
+</svg>

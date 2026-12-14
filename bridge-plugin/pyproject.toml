@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gemini-bridge-agy-workflow"
+version = "0.1.0"
+description = "Gemini Bridge plugin linking Gemini Web with local Antigravity workflow threads"
+requires-python = ">=3.11"
+
+[project.entry-points."gemini_bridge.plugins"]
+agy_workflow = "gemini_bridge_agy_workflow:plugin"
+
+[tool.setuptools.packages.find]
+include = ["gemini_bridge_agy_workflow"]
+namespaces = false

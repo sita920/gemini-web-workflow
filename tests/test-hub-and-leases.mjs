@@ -1,0 +1,398 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHubServer } from '../server/hub-daemon.mjs';
+import { WorkflowStore, normalizePath, pathsOverlap, resolveLeasePath, atomicWriteFile } from '../server/store.mjs';
+import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, DEFAULT_WEB_SCOPE, DEFAULT_AGY_SCOPE, inferNeedsReply, buildRoleBrief } from '../server/protocol.mjs';
+
+const TOKEN = 'a'.repeat(64);
+const root = mkdtempSync(join(tmpdir(), 'gww-hub-test-'));
+const dataDir = join(root, 'data');
+const bridgeDir = join(root, 'bridge-memory');
+mkdirSync(bridgeDir, { recursive: true });
+
+assert.ok(DEFAULT_ROLE_CHARTER.length <= 320);
+assert.equal(CHARTER_HASH.length, 12);
+assert.ok(buildRoleBrief({ project: 'demo' }).length <= 140);
+assert.equal(MAX_MESSAGE_BODY_CHARS, 8000);
+assert.equal(inferNeedsReply('fyi'), false);
+assert.equal(inferNeedsReply('ack'), false);
+assert.equal(inferNeedsReply('progress'), false);
+assert.equal(inferNeedsReply('closed'), false);
+assert.equal(inferNeedsReply('question'), true);
+assert.equal(inferNeedsReply('question', false), false);
+assert.equal(inferNeedsReply('fyi', true), true);
+
+assert.equal(normalizePath('.\\Foo\\Bar\\'), 'foo/bar');
+assert.equal(normalizePath('C:\\Repo\\Src\\'), 'c:/repo/src');
+assert.ok(pathsOverlap('C:\\Repo\\Src', 'c:/repo/src/child/file.mjs'));
+assert.ok(!pathsOverlap('C:\\Repo\\Src', 'C:\\Repo\\Src2\\file.mjs'));
+for (const bad of ['', '.', '..', '/', 'c:', 'c:/']) {
+  assert.throws(() => resolveLeasePath(bad, 'C:\\Repo'));
+}
+assert.equal(resolveLeasePath('src/App', 'C:\\Repo'), 'c:/repo/src/app');
+
+const store = new WorkflowStore({ dataDir, bridgeMemoryDir: bridgeDir });
+const server = createHubServer({ store, token: TOKEN });
+await new Promise((resolvePromise, reject) => {
+  server.once('error', reject);
+  server.listen(0, '127.0.0.1', resolvePromise);
+});
+const port = server.address().port;
+const base = `http://127.0.0.1:${port}`;
+
+async function api(path, { method = 'GET', body, token = TOKEN, origin = '' } = {}) {
+  const headers = {};
+  if (token) headers['X-Workflow-Token'] = token;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (origin) headers.Origin = origin;
+  const response = await fetch(`${base}${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return {
+    status: response.status,
+    json: await response.json(),
+    headers: response.headers,
+  };
+}
+
+function rawHostRequest(host) {
+  return new Promise((resolvePromise, reject) => {
+    const req = httpRequest({ hostname: '127.0.0.1', port, path: '/api/health', method: 'GET', headers: { Host: host } }, (res) => {
+      let text = '';
+      res.setEncoding('utf-8');
+      res.on('data', (chunk) => { text += chunk; });
+      res.on('end', () => resolvePromise({ status: res.statusCode, text }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function readPersistedState() {
+  return JSON.parse(readFileSync(join(dataDir, 'workflow-state.json'), 'utf-8'));
+}
+
+try {
+  const health = await api('/api/health', { token: '' });
+  assert.equal(health.status, 200);
+  assert.equal(health.json.ok, true);
+
+  const unauthorized = await api('/api/state', { token: '' });
+  assert.equal(unauthorized.status, 401);
+  const wrongToken = await api('/api/state', { token: 'b'.repeat(64) });
+  assert.equal(wrongToken.status, 401);
+
+  assert.equal((await rawHostRequest('evil.example')).status, 403);
+  assert.equal((await rawHostRequest('127.0.0.1')).status, 200);
+  const badOrigin = await api('/api/health', { token: '', origin: 'https://evil.example' });
+  assert.equal(badOrigin.status, 403);
+  const allowedOrigin = 'http://localhost:5173';
+  const goodOrigin = await api('/api/health', { token: '', origin: allowedOrigin });
+  assert.equal(goodOrigin.status, 200);
+  assert.equal(goodOrigin.headers.get('access-control-allow-origin'), allowedOrigin);
+  assert.match(goodOrigin.headers.get('vary') || '', /Origin/i);
+  const noOrigin = await api('/api/health', { token: '' });
+  assert.equal(noOrigin.headers.get('access-control-allow-origin'), null);
+
+  const registration = await api('/api/agy/register-ls', {
+    method: 'POST',
+    body: { lsAddress: 'http://127.0.0.1:59999', csrfToken: 'top-secret-csrf', conversationId: 'conv-one' },
+  });
+  assert.equal(registration.status, 200);
+  assert.equal(registration.json.registration.csrfToken, undefined);
+  assert.equal(registration.json.registration.csrfHash.length, 16);
+  assert.equal(registration.json.registration.hasCsrfToken, true);
+  assert.equal(registration.json.registration.hubPid, process.pid);
+  const persisted = await readPersistedState();
+  assert.equal(JSON.stringify(persisted).includes('top-secret-csrf'), false);
+  assert.equal(JSON.stringify(persisted).includes('csrfToken'), false);
+  const stateAfterRegister = await api('/api/state');
+  assert.equal(JSON.stringify(stateAfterRegister.json).includes('csrfToken'), false);
+
+  const handshake = await api('/api/threads/handshake', {
+    method: 'POST',
+    body: { project: 'demo', projectRoot: 'C:\\Repo', webChatPath: 'C:\\Web\\chat-1', proposal: 'Implement feature' },
+  });
+  assert.equal(handshake.status, 201);
+  const threadId = handshake.json.thread.id;
+  assert.ok(threadId);
+  assert.equal(handshake.json.thread.threadId, threadId);
+  assert.equal(handshake.json.thread.roleAgreement, 'pending');
+  assert.equal(handshake.json.thread.webScope, DEFAULT_WEB_SCOPE);
+  assert.equal(handshake.json.thread.agyScope, DEFAULT_AGY_SCOPE);
+  assert.equal(handshake.json.thread.charterHash, CHARTER_HASH);
+  assert.ok(handshake.json.thread.roleBrief.length <= 140);
+  assert.equal(handshake.json.roleCharter, DEFAULT_ROLE_CHARTER);
+
+  const sent = await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId, from: 'web', to: 'agy', kind: 'task', title: 'Build it', body: 'Please implement.' },
+  });
+  assert.equal(sent.status, 201);
+  const messageId = sent.json.message.id;
+  assert.equal((await api('/api/messages/inbox?to=agy&threadId=' + threadId + '&unreadOnly=true')).json.count, 1);
+  assert.equal((await api('/api/messages/ack', { method: 'POST', body: { messageIds: [messageId] } })).status, 200);
+  const tooLong = await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId, from: 'web', to: 'agy', body: 'x'.repeat(MAX_MESSAGE_BODY_CHARS + 1) },
+  });
+  assert.equal(tooLong.status, 400);
+  const fyi = await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId, from: 'web', to: 'agy', kind: 'fyi', body: 'no reply needed' },
+  });
+  assert.equal(fyi.json.message.needsReply, false);
+  const question = await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId, from: 'web', to: 'agy', kind: 'question', needsReply: false, body: 'explicit no reply' },
+  });
+  assert.equal(question.json.message.needsReply, false);
+  const defaultQuestion = await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId, from: 'web', to: 'agy', kind: 'question', body: 'default reply' },
+  });
+  assert.equal(defaultQuestion.json.message.needsReply, true);
+  const inboxBigBody = 'z'.repeat(4000);
+  await api('/api/messages/send', { method: 'POST', body: { threadId, from: 'web', to: 'agy', body: inboxBigBody } });
+  const defaultInbox = await api(`/api/messages/inbox?to=agy&threadId=${threadId}`);
+  assert.ok(defaultInbox.json.count <= 5);
+  assert.equal(defaultInbox.json.messages.at(-1).body.length, 3000);
+  assert.equal(defaultInbox.json.messages.at(-1).truncated, true);
+
+  const webClaim = await api('/api/leases/claim', {
+    method: 'POST',
+    body: { owner: 'web', threadId, paths: ['src/App'] },
+  });
+  assert.equal(webClaim.status, 200);
+  assert.equal(webClaim.json.lease.paths[0], 'c:/repo/src/app');
+  const excludedClaim = await api('/api/leases/claim', {
+    method: 'POST',
+    body: { owner: 'agy', threadId, paths: ['C:\\Repo\\src\\App\\file.ts'], excludeOwner: 'web' },
+  });
+  assert.equal(excludedClaim.status, 409);
+  const excludedCheck = await api('/api/leases/check', {
+    method: 'POST',
+    body: { owner: 'agy', paths: ['C:\\Repo\\src\\App\\file.ts'], excludeOwner: 'web' },
+  });
+  assert.equal(excludedCheck.status, 200);
+  assert.equal(excludedCheck.json.ok, true);
+  for (const bad of ['/', 'c:/', '.', '..', '']) {
+    assert.equal((await api('/api/leases/check', { method: 'POST', body: { owner: 'agy', paths: [bad] } })).status, 400);
+  }
+  await api('/api/leases/release', { method: 'POST', body: { threadId, owner: 'web' } });
+  const agyClaim = await api('/api/leases/claim', {
+    method: 'POST',
+    body: { owner: 'agy', threadId, paths: ['C:\\Repo\\src\\App', 'C:\\Repo\\docs'] },
+  });
+  assert.equal(agyClaim.status, 200);
+  assert.equal(agyClaim.json.lease.paths.length, 2);
+
+  await api('/api/leases/release', { method: 'POST', body: { threadId, owner: 'agy' } });
+  const relClaim = await api('/api/leases/claim', {
+    method: 'POST',
+    body: { owner: 'agy', threadId, paths: ['src/app.py'], projectRoot: 'C:/repo' },
+  });
+  assert.equal(relClaim.status, 200);
+  const relRelease = await api('/api/leases/release', {
+    method: 'POST',
+    body: { owner: 'agy', paths: ['src/app.py'], projectRoot: 'C:/repo' },
+  });
+  assert.equal(relRelease.json.released.length, 1);
+  assert.equal((await api('/api/state')).json.activeLeases.length, 0);
+
+  assert.equal((await api('/api/leases/claim', {
+    method: 'POST',
+    body: { owner: 'agy', threadId, paths: ['src/app.py'] },
+  })).status, 200);
+  const relReleaseThread = await api('/api/leases/release', {
+    method: 'POST',
+    body: { owner: 'agy', threadId, paths: ['src/app.py'] },
+  });
+  assert.equal(relReleaseThread.json.released.length, 1);
+  assert.equal((await api('/api/state')).json.activeLeases.length, 0);
+
+  const threadB = await api('/api/threads/handshake', {
+    method: 'POST',
+    body: { project: 'demo-b', projectRoot: 'C:/repo', webChatPath: 'C:\\Web\\chat-b', proposal: 'parallel AGY' },
+  });
+  const threadBId = threadB.json.thread.id;
+  assert.equal((await api('/api/leases/claim', {
+    method: 'POST',
+    body: { owner: 'agy', threadId, paths: ['C:/repo/src/x.ts'] },
+  })).status, 200);
+  assert.equal((await api('/api/leases/claim', {
+    method: 'POST',
+    body: { owner: 'agy', threadId: threadBId, paths: ['C:/repo/src/x.ts'] },
+  })).status, 409);
+  assert.equal((await api('/api/leases/claim', {
+    method: 'POST',
+    body: { owner: 'agy', threadId, paths: ['C:/repo/src/x.ts'] },
+  })).status, 200);
+  await api('/api/leases/release', { method: 'POST', body: { owner: 'agy', threadId } });
+  assert.equal((await api('/api/state')).json.activeLeases.length, 0);
+
+  const clamped = await api('/api/settings', {
+    method: 'POST',
+    body: { autoRelayMaxTurns: 999, autoRelayCooldownSec: 0, leaseTtlMinutes: 999, defaultAgyModel: 'bad' },
+  });
+  assert.equal(clamped.json.settings.autoRelayMaxTurns, 20);
+  assert.equal(clamped.json.settings.autoRelayCooldownSec, 5);
+  assert.equal(clamped.json.settings.leaseTtlMinutes, 180);
+  assert.equal(clamped.json.settings.defaultAgyModel, 'pro');
+  await api('/api/settings', { method: 'POST', body: { autoRelayMaxTurns: 2, autoRelayCooldownSec: 5, leaseTtlMinutes: 30 } });
+  await api('/api/messages/ack', { method: 'POST', body: { messageIds: [], incrementAutoRelayThreadId: threadId } });
+  const relay2 = await api('/api/messages/ack', { method: 'POST', body: { messageIds: [], incrementAutoRelayThreadId: threadId } });
+  assert.equal(relay2.json.thread.autoRelayCount, 2);
+  assert.equal(relay2.json.thread.autoRelayLimitReached, true);
+  const resetMsg = await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId, from: 'web', to: 'agy', kind: 'chat', body: 'Reset by web send.' },
+  });
+  assert.equal((await api('/api/threads?threadId=' + threadId)).json.threads[0].autoRelayCount, 0);
+  await api('/api/messages/ack', { method: 'POST', body: { messageIds: [], incrementAutoRelayThreadId: threadId } });
+  assert.equal((await api('/api/threads/reset-relay', { method: 'POST', body: { threadId } })).status, 200);
+  assert.equal((await api('/api/threads?threadId=' + threadId)).json.threads[0].autoRelayCount, 0);
+  await api('/api/messages/ack', { method: 'POST', body: { messageIds: [], incrementAutoRelayThreadId: threadId } });
+  await api('/api/settings', { method: 'POST', body: { autoRelayEnabled: true } });
+  assert.equal((await api('/api/threads?threadId=' + threadId)).json.threads[0].autoRelayCount, 0);
+  await api('/api/settings', { method: 'POST', body: { autoRelayEnabled: false } });
+
+  await api('/api/emergency-stop', { method: 'POST', body: { stopped: true } });
+  const blocked = [
+    ['/api/tasks/dispatch-agy', { threadId, project: 'demo', title: 'Blocked', goal: 'blocked' }],
+    ['/api/messages/send', { threadId, from: 'web', to: 'agy', body: 'blocked' }],
+    ['/api/leases/claim', { owner: 'agy', threadId, paths: ['C:\\Repo\\blocked'] }],
+    ['/api/tasks/complete', { threadId, summary: 'blocked' }],
+  ];
+  for (const [path, body] of blocked) assert.equal((await api(path, { method: 'POST', body })).status, 423);
+  assert.equal((await api('/api/leases/release', { method: 'POST', body: { threadId, owner: 'agy' } })).status, 200);
+  assert.equal((await api('/api/messages/ack', { method: 'POST', body: { messageIds: [] } })).status, 200);
+  assert.equal((await api('/api/settings', { method: 'POST', body: { autoRelayMaxTurns: 2 } })).status, 200);
+  await api('/api/emergency-stop', { method: 'POST', body: { stopped: false } });
+
+  const dispatch = await api('/api/tasks/dispatch-agy', {
+    method: 'POST',
+    body: {
+      threadId,
+      project: 'demo',
+      projectRoot: 'C:\\Repo',
+      title: 'Feature implementation',
+      goal: 'Implement the feature and verify it.',
+      mode: 'auto',
+      ownedPaths: ['C:\\Repo\\src\\feature'],
+      acceptance: ['tests pass'],
+    },
+  });
+  assert.equal(dispatch.status, 200);
+  assert.equal(dispatch.json.mode, 'dedicated_session');
+  assert.equal(dispatch.json.pending, true);
+  assert.equal(dispatch.json.task.status, 'pending_inbox');
+  assert.equal(dispatch.json.ls.ok, false);
+
+  const largeSummary = '完成'.repeat(2500);
+  const complete = await api('/api/tasks/complete', {
+    method: 'POST',
+    body: {
+      threadId,
+      summary: largeSummary,
+      filesChanged: Array.from({ length: 35 }, (_, i) => `src/feature/${i}.mjs`),
+      diffStat: 'x'.repeat(2000),
+      verification: '验证'.repeat(500),
+      nextAction: 'Review',
+      needsReply: false,
+    },
+  });
+  assert.equal(complete.status, 200);
+  assert.equal(complete.json.task.status, 'completed');
+  assert.equal(complete.json.message.to, 'web');
+  assert.equal(complete.json.message.needsReply, false);
+  assert.equal(complete.json.mirror.ok, true);
+  const mirrorPath = join(bridgeDir, 'workflow_handoff_latest.md');
+  const mirrorBytes = Buffer.byteLength(readFileSync(mirrorPath, 'utf8'), 'utf8');
+  assert.ok(mirrorBytes <= 4096, `mirror is ${mirrorBytes} bytes`);
+  assert.match(readFileSync(mirrorPath, 'utf8'), /truncated/);
+  const afterComplete = await api('/api/state');
+  assert.equal(afterComplete.json.activeLeases.length, 0);
+  assert.equal(afterComplete.json.hubOnline, true);
+  assert.ok(afterComplete.json.hubPort > 0);
+  assert.deepEqual(afterComplete.json.leases, afterComplete.json.activeLeases);
+  assert.ok(afterComplete.json.threads.some((thread) => thread.threadId === threadId));
+
+  await api('/api/messages/ack', { method: 'POST', body: { messageIds: [], incrementAutoRelayThreadId: threadId } });
+  assert.equal((await api('/api/threads?threadId=' + threadId)).json.threads[0].autoRelayCount, 1);
+  await api('/api/settings', { method: 'POST', body: { autoRelayEnabled: true } });
+  const completedAfterToggle = (await api('/api/threads?threadId=' + threadId)).json.threads[0];
+  assert.equal(completedAfterToggle.status, 'completed');
+  assert.equal(completedAfterToggle.autoRelayCount, 0);
+  await api('/api/settings', { method: 'POST', body: { autoRelayEnabled: false } });
+
+  const compact = await api('/api/state?view=compact&to=web');
+  assert.equal(compact.status, 200);
+  assert.equal(compact.json.recentMessages, undefined);
+  assert.equal(compact.json.tasks, undefined);
+  assert.equal(compact.json.roleCharter, DEFAULT_ROLE_CHARTER);
+  assert.equal(compact.json.charterHash, CHARTER_HASH);
+  assert.equal(JSON.stringify(compact.json).includes('csrfToken'), false);
+  assert.equal(compact.json.threads[0].proposal, undefined);
+  assert.equal(compact.json.threads[0].charterHash, CHARTER_HASH);
+  assert.ok(Array.isArray(compact.json.inbox));
+  assert.ok(compact.json.inbox.length <= 5);
+  assert.ok(compact.json.unreadCount >= 1);
+  const bigInboxItem = compact.json.inbox.find((message) => message.bodyLength === largeSummary.length);
+  assert.ok(bigInboxItem);
+  assert.equal(bigInboxItem.truncated, true);
+  assert.ok(bigInboxItem.body.length <= 800);
+
+  const linkedHandshake = await api('/api/threads/handshake', {
+    method: 'POST',
+    body: { project: 'linked', webChatPath: 'C:\\Web\\chat-2', agyConversationId: 'conv-linked', proposal: 'linked mode' },
+  });
+  const linkedId = linkedHandshake.json.thread.id;
+  const linkedDispatch = await api('/api/tasks/dispatch-agy', {
+    method: 'POST',
+    body: { threadId: linkedId, project: 'linked', title: 'Linked work', goal: 'Use linked window', mode: 'auto' },
+  });
+  assert.equal(linkedDispatch.status, 200);
+  assert.equal(linkedDispatch.json.mode, 'linked_window');
+  assert.equal(linkedDispatch.json.pending, false);
+
+  const bulkDir = join(root, 'bulk');
+  const bulk = new WorkflowStore({ dataDir: bulkDir, bridgeMemoryDir: bridgeDir });
+  bulk.state.threads = Array.from({ length: 55 }, (_, i) => ({ id: `t${i}`, status: i < 5 ? 'active' : 'inactive', updatedAt: new Date().toISOString(), createdAt: new Date().toISOString(), autoRelayCount: 0 }));
+  bulk.state.messages = Array.from({ length: 220 }, (_, i) => ({ id: `m${i}`, unread: i < 190, createdAt: new Date().toISOString(), body: 'x', to: 'agy', threadId: 't0' }));
+  bulk.state.tasks = Array.from({ length: 110 }, (_, i) => ({ id: `k${i}`, status: i < 10 ? 'pending' : 'completed', createdAt: new Date().toISOString() }));
+  bulk.save();
+  const reloaded = new WorkflowStore({ dataDir: bulkDir, bridgeMemoryDir: bridgeDir });
+  assert.ok(reloaded.state.messages.length <= 200);
+  assert.ok(reloaded.state.messages.filter((m) => m.unread).length <= 200);
+  assert.ok(reloaded.state.tasks.length <= 100);
+  assert.ok(reloaded.state.threads.length <= 50);
+  writeFileSync(bulk.eventsFile, `${'event\n'.repeat(200000)}`);
+  bulk.rotateEventsIfNeeded();
+  assert.ok(readFileSync(bulk.eventsFile, 'utf-8').split(/\r?\n/).filter(Boolean).length <= 500);
+
+  const corruptDir = join(root, 'corrupt');
+  mkdirSync(corruptDir, { recursive: true });
+  writeFileSync(join(corruptDir, 'workflow-state.json'), '{not-json');
+  const corruptStore = new WorkflowStore({ dataDir: corruptDir });
+  assert.equal(corruptStore.state.threads.length, 0);
+  assert.ok(readdirSync(corruptDir).some((name) => name.startsWith('workflow-state.corrupt.')));
+
+  assert.equal(existsSync(join(dataDir, 'workflow-state.json')), true);
+  assert.match(readFileSync(join(dataDir, 'events.jsonl'), 'utf-8'), /task\.completed/);
+  assert.equal(existsSync(join(dataDir, 'hub-runtime.json')), false);
+
+  const atomicTarget = join(root, 'atomic.txt');
+  atomicWriteFile(atomicTarget, 'ok');
+  assert.equal(readFileSync(atomicTarget, 'utf-8'), 'ok');
+
+  console.log('test-hub-and-leases: PASS');
+} finally {
+  await new Promise((resolvePromise) => server.close(resolvePromise));
+  rmSync(root, { recursive: true, force: true });
+}

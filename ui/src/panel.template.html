@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Gemini Web Workflow · 控制台</title>
+<style>
+:root{
+  --color-background-primary:#fff;--color-background-secondary:#f4f5f8;
+  --color-text-primary:#141821;--color-text-secondary:#5c6473;
+  --color-border-primary:#e3e6ec;--color-text-danger:#c62d33;--color-text-success:#157f4a;
+  --font-sans:system-ui,-apple-system,"Segoe UI","PingFang SC","Hiragino Sans GB",sans-serif;
+  --accent:#4f46e5;--accent-ink:#fff;--accent-soft:rgba(79,70,229,.10);
+  --bg:var(--color-background-primary);--bg-soft:var(--color-background-secondary);
+  --ink:var(--color-text-primary);--ink-soft:var(--color-text-secondary);--line:var(--color-border-primary);
+  --ok:var(--color-text-success);--bad:var(--color-text-danger);--warn:#b25e09;
+  --radius:10px;--shadow:0 1px 2px rgba(16,20,30,.05),0 8px 24px -18px rgba(16,20,30,.35);
+}
+:root[data-theme="dark"]{
+  --color-background-primary:#0f1116;--color-background-secondary:#171a21;
+  --color-text-primary:#e8ebf1;--color-text-secondary:#9aa3b2;
+  --color-border-primary:#282d38;--color-text-danger:#ff7a7f;--color-text-success:#5ad39a;
+  --accent:#7c7bff;--accent-ink:#0b0c10;--accent-soft:rgba(124,123,255,.16);
+  --warn:#e7a94b;--shadow:none;
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    --color-background-primary:#0f1116;--color-background-secondary:#171a21;
+    --color-text-primary:#e8ebf1;--color-text-secondary:#9aa3b2;
+    --color-border-primary:#282d38;--color-text-danger:#ff7a7f;--color-text-success:#5ad39a;
+    --accent:#7c7bff;--accent-ink:#0b0c10;--accent-soft:rgba(124,123,255,.16);
+    --warn:#e7a94b;--shadow:none;
+  }
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{
+  background:var(--bg);color:var(--ink);
+  font-family:var(--font-sans);font-size:13px;line-height:1.45;
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
+}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#app{max-width:1180px;margin:0 auto;padding:10px 12px 18px;display:flex;flex-direction:column;gap:10px}
+.topbar{
+  position:sticky;top:0;z-index:20;display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;
+  padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius);
+  background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10px);
+  box-shadow:var(--shadow);
+}
+.brand{display:flex;align-items:center;gap:9px;min-width:0}
+.logo{
+  display:grid;place-items:center;width:30px;height:30px;border-radius:9px;flex:0 0 auto;
+  background:var(--accent);color:var(--accent-ink);font-size:16px;font-weight:700;
+}
+.brand-txt h1{margin:0;font-size:14px;font-weight:700;letter-spacing:.1px;white-space:nowrap}
+.brand-txt p{margin:1px 0 0;font-size:11px;color:var(--ink-soft);white-space:nowrap}
+.pills{display:flex;flex-wrap:wrap;gap:5px;margin-left:auto}
+.pill{
+  display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;
+  border:1px solid var(--line);background:var(--bg-soft);font-size:11px;color:var(--ink-soft);
+  white-space:nowrap;font-variant-numeric:tabular-nums;
+}
+.pill::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--ink-soft);flex:0 0 auto}
+.pill.on{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 35%,var(--line))}
+.pill.on::before{background:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 18%,transparent)}
+.pill.off{color:var(--bad)}
+.pill.off::before{background:var(--bad)}
+.pill.muted::before{background:var(--warn)}
+.top-actions{display:flex;gap:6px;flex:0 0 auto}
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:5px;
+  border:1px solid var(--line);border-radius:8px;background:var(--bg-soft);
+  padding:6px 10px;font-size:12px;font-weight:600;white-space:nowrap;
+  transition:background .15s,border-color .15s,transform .05s,opacity .15s;
+}
+.btn:hover{border-color:color-mix(in srgb,var(--accent) 45%,var(--line));background:var(--accent-soft)}
+.btn:active{transform:translateY(1px)}
+.btn:disabled{opacity:.45;cursor:not-allowed;transform:none}
+.btn-primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.btn-primary:hover{background:color-mix(in srgb,var(--accent) 86%,#000);border-color:transparent}
+.btn-danger{background:color-mix(in srgb,var(--bad) 12%,var(--bg-soft));border-color:color-mix(in srgb,var(--bad) 42%,var(--line));color:var(--bad)}
+.btn-danger:hover{background:color-mix(in srgb,var(--bad) 20%,var(--bg-soft))}
+.btn-ghost{background:transparent}
+.btn-sm{padding:3px 8px;font-size:11px;border-radius:7px}
+.btn-ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 38%,var(--line))}
+.emergency{
+  display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:9px 12px;
+  border:1px solid var(--line);border-radius:var(--radius);background:var(--bg-soft);
+  transition:border-color .2s,background .2s;
+}
+.emergency.stopped{
+  border-color:color-mix(in srgb,var(--bad) 55%,var(--line));
+  background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--bad) 12%,var(--bg-soft)) 0 10px,color-mix(in srgb,var(--bad) 6%,var(--bg-soft)) 10px 20px);
+}
+.emergency-copy{display:flex;align-items:center;gap:9px;min-width:0;flex:1 1 220px}
+.emergency-dot{width:9px;height:9px;border-radius:50%;background:var(--ok);flex:0 0 auto;box-shadow:0 0 0 4px color-mix(in srgb,var(--ok) 14%,transparent)}
+.emergency.stopped .emergency-dot{background:var(--bad);box-shadow:0 0 0 4px color-mix(in srgb,var(--bad) 16%,transparent)}
+.emergency-copy b{display:block;font-size:12.5px}
+.emergency-copy small{display:block;font-size:11px;color:var(--ink-soft);margin-top:1px}
+.emergency.stopped .emergency-copy b{color:var(--bad)}
+.grid{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;align-items:start}
+@media (min-width:920px){
+  .grid{grid-template-columns:352px minmax(0,1fr)}
+  .card-main{grid-column:2;grid-row:1 / span 2}
+}
+.card{border:1px solid var(--line);border-radius:var(--radius);background:var(--bg);padding:11px 12px 12px;box-shadow:var(--shadow);min-width:0}
+.card-head{display:flex;align-items:flex-start;gap:8px;margin-bottom:9px}
+.card-head h2{margin:0;font-size:12.5px;font-weight:700;letter-spacing:.2px}
+.card-head p{margin:1px 0 0;font-size:11px;color:var(--ink-soft)}
+.card-head .head-extra{margin-left:auto;display:flex;align-items:center;gap:6px;flex:0 0 auto}
+.badge{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:600;border:1px solid var(--line);background:var(--bg-soft);color:var(--ink-soft);white-space:nowrap}
+.badge.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,var(--line));background:color-mix(in srgb,var(--warn) 10%,var(--bg-soft))}
+.badge.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 35%,var(--line))}
+.badge.bad{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 35%,var(--line))}
+.badge.accent{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 40%,var(--line));background:var(--accent-soft)}
+.rows{display:flex;flex-direction:column;gap:2px}
+.row{display:flex;align-items:center;gap:10px;padding:7px 2px;border-bottom:1px dashed color-mix(in srgb,var(--line) 70%,transparent)}
+.row:last-child{border-bottom:0}
+.row-txt{min-width:0;flex:1 1 auto}
+.row-txt b{display:block;font-size:12px;font-weight:600}
+.row-txt small{display:block;font-size:10.5px;color:var(--ink-soft);margin-top:1px;line-height:1.35}
+.switch{
+  appearance:none;-webkit-appearance:none;flex:0 0 auto;position:relative;
+  width:38px;height:22px;border-radius:999px;border:1px solid var(--line);
+  background:color-mix(in srgb,var(--ink-soft) 22%,var(--bg-soft));cursor:pointer;transition:background .18s,border-color .18s;
+}
+.switch::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.3);transition:transform .18s}
+.switch:checked{background:var(--accent);border-color:var(--accent)}
+.switch:checked::after{transform:translateX(16px)}
+.switch:disabled{opacity:.5;cursor:not-allowed}
+.field-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:7px 2px;border-bottom:1px dashed color-mix(in srgb,var(--line) 70%,transparent)}
+.field{min-width:0}
+.field label{display:block;font-size:11px;font-weight:600;margin-bottom:3px}
+.field .hint{font-size:10px;color:var(--ink-soft)}
+.num,input[type="number"],select,textarea{
+  width:100%;border:1px solid var(--line);border-radius:7px;background:var(--bg-soft);
+  padding:6px 8px;font-size:12px;min-height:30px;
+}
+textarea{resize:vertical;min-height:56px;line-height:1.45}
+select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,var(--ink-soft) 50%),linear-gradient(135deg,var(--ink-soft) 50%,transparent 50%);background-position:calc(100% - 14px) 13px,calc(100% - 10px) 13px;background-size:4px 4px,4px 4px;background-repeat:no-repeat;padding-right:26px}
+input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
+.auto-warn{margin:2px 0 6px;padding:5px 8px;border-radius:7px;font-size:10.5px;color:var(--warn);background:color-mix(in srgb,var(--warn) 9%,transparent);border:1px solid color-mix(in srgb,var(--warn) 26%,transparent)}
+.thread-bar{display:flex;align-items:center;gap:6px;margin-bottom:8px}
+.thread-bar select{flex:1 1 auto;min-width:0}
+.thread-card{border:1px solid var(--line);border-radius:8px;background:var(--bg-soft);padding:8px 9px;margin-bottom:9px}
+.tc-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px}
+.tc-path{margin:0 0 6px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10.5px;color:var(--ink-soft);word-break:break-all}
+.tc-path a{color:var(--accent);text-decoration:none}
+.tc-grid{display:grid;grid-template-columns:1fr 1fr;gap:5px 10px;font-size:11px}
+.tc-grid dt{color:var(--ink-soft);font-size:10px;margin:0}
+.tc-grid dd{margin:0;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tc-grid dd.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-weight:500;font-size:10.5px}
+.relay-dd{display:flex;align-items:center;gap:4px;min-width:0}
+.relay-dd .btn{padding:1px 5px;font-size:9.5px;min-height:0;line-height:1.5;border-radius:5px}
+.progress{height:4px;border-radius:999px;background:color-mix(in srgb,var(--ink-soft) 18%,transparent);overflow:hidden;margin-top:2px}
+.progress > i{display:block;height:100%;background:var(--accent);border-radius:999px;transition:width .25s}
+.timeline-head{display:flex;align-items:center;gap:6px;margin:2px 0 6px;font-size:11px;color:var(--ink-soft)}
+.timeline-head b{color:var(--ink);font-size:11.5px}
+.msg-list{display:flex;flex-direction:column;gap:6px;max-height:430px;overflow:auto;padding:1px 2px 3px;scrollbar-width:thin}
+.msg{border:1px solid var(--line);border-left:3px solid var(--line);border-radius:8px;padding:6px 8px;background:var(--bg-soft);min-width:0}
+.msg.from-web{border-left-color:var(--accent)}
+.msg.from-agy{border-left-color:var(--ok)}
+.msg.pending{border-color:color-mix(in srgb,var(--warn) 30%,var(--line))}
+.msg-top{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-size:10px;color:var(--ink-soft)}
+.msg-badge{padding:1px 6px;border-radius:5px;font-size:10px;font-weight:700;background:var(--accent-soft);color:var(--accent)}
+.msg.from-agy .msg-badge{background:color-mix(in srgb,var(--ok) 14%,transparent);color:var(--ok)}
+.msg-top time{margin-left:auto;font-variant-numeric:tabular-nums}
+.msg-title{font-size:11.5px;font-weight:600;margin:3px 0 2px;overflow-wrap:anywhere}
+.msg-body{margin:0;font-size:11px;color:var(--ink-soft);white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden;font-family:inherit}
+.msg-body.open{-webkit-line-clamp:unset;display:block}
+.msg-payload{margin-top:4px;overflow:hidden}
+.msg-payload .path{display:inline-block;max-width:100%}
+.msg-foot{display:flex;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap}
+.state{font-size:10px;font-weight:600;padding:1px 6px;border-radius:999px;background:color-mix(in srgb,var(--ink-soft) 14%,transparent);color:var(--ink-soft)}
+.state.delivered{color:var(--ok);background:color-mix(in srgb,var(--ok) 12%,transparent)}
+.state.pending{color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent)}
+.state.failed{color:var(--bad);background:color-mix(in srgb,var(--bad) 12%,transparent)}
+.msg-foot .btn{margin-left:auto}
+.empty{padding:14px 8px;text-align:center;font-size:11px;color:var(--ink-soft);border:1px dashed var(--line);border-radius:8px}
+.quick{margin-top:8px;padding-top:8px;border-top:1px solid var(--line)}
+.quick-row{display:flex;gap:6px;align-items:flex-end}
+.quick-row textarea{flex:1 1 auto}
+.quick-row .btn{min-height:56px;padding:6px 12px}
+.quick-kind{width:92px;flex:0 0 auto}
+.quick-kind select{min-height:56px;padding:6px}
+.quick-hint{display:flex;justify-content:space-between;gap:8px;font-size:10px;color:var(--ink-soft);margin-top:3px}
+.lease-list{display:flex;flex-direction:column;gap:6px}
+.lease{border:1px solid var(--line);border-radius:8px;padding:7px 8px;background:var(--bg-soft);min-width:0}
+.lease-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.owner{font-size:10px;font-weight:700;padding:1px 6px;border-radius:5px;background:var(--accent-soft);color:var(--accent)}
+.owner.agy{background:color-mix(in srgb,var(--ok) 14%,transparent);color:var(--ok)}
+.lease-project{font-size:11.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:46%}
+.countdown{margin-left:auto;font-size:10.5px;font-variant-numeric:tabular-nums;color:var(--ink-soft)}
+.countdown.expired{color:var(--bad)}
+.paths{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px}
+.path{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10px;padding:1px 5px;border-radius:4px;background:color-mix(in srgb,var(--ink-soft) 10%,transparent);color:var(--ink-soft);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lease-foot{display:flex;align-items:center;gap:6px;margin-top:5px;font-size:10px;color:var(--ink-soft)}
+.lease-foot .btn{margin-left:auto}
+.foot{display:flex;flex-wrap:wrap;gap:4px 10px;font-size:10px;color:var(--ink-soft);padding:0 2px;font-variant-numeric:tabular-nums}
+.foot span:last-child{margin-left:auto}
+.banner{display:flex;align-items:center;gap:7px;padding:7px 10px;border-radius:8px;font-size:11px;border:1px solid color-mix(in srgb,var(--warn) 35%,var(--line));color:var(--warn);background:color-mix(in srgb,var(--warn) 9%,var(--bg))}
+.banner[hidden]{display:none}
+.banner .btn{margin-left:auto}
+.toast{
+  position:fixed;left:50%;bottom:14px;transform:translate(-50%,14px);z-index:60;
+  max-width:min(92vw,440px);padding:7px 12px;border-radius:8px;border:1px solid var(--line);
+  background:var(--ink);color:var(--bg);font-size:11.5px;box-shadow:0 8px 30px rgba(0,0,0,.28);
+  opacity:0;pointer-events:none;transition:opacity .18s,transform .18s;
+}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+.toast.err{background:var(--bad);color:#fff;border-color:transparent}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="banner" class="banner" hidden><span id="banner-text"></span><button id="banner-retry" class="btn btn-sm btn-ghost" type="button" hidden>重试连接</button></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">⇄</span>
+      <div class="brand-txt"><h1>Gemini Web Workflow</h1><p>Web Gemini ⇄ AGY 接力控制台</p></div>
+    </div>
+    <div class="pills" role="group" aria-label="服务状态">
+      <span class="pill muted" id="pill-hub" title="本地 Hub 服务">Hub 检测中</span>
+      <span class="pill muted" id="pill-bridge" title="浏览器扩展 Bridge">Bridge 检测中</span>
+      <span class="pill muted" id="pill-ls" title="Language Server 连接">LS 检测中</span>
+      <span class="pill muted" id="pill-surface" title="宿主视图">视图检测中</span>
+    </div>
+    <div class="top-actions">
+      <button id="btn-link" class="btn btn-primary" type="button" hidden title="把当前对话绑定到选中线程">联通当前对话</button>
+      <button id="btn-refresh" class="btn btn-ghost" type="button" title="立即拉取最新快照">刷新</button>
+    </div>
+  </header>
+
+  <div class="emergency" id="emergency-bar" aria-live="polite">
+    <div class="emergency-copy">
+      <span class="emergency-dot" aria-hidden="true"></span>
+      <div><b id="emergency-title">运行正常</b><small id="emergency-note">自动接力就绪 · 熔断会立即暂停全部自动动作</small></div>
+    </div>
+    <button id="btn-emergency" class="btn btn-danger" type="button">一键熔断</button>
+  </div>
+
+  <main class="grid">
+    <section class="card" id="sec-settings" aria-labelledby="h-settings">
+      <div class="card-head">
+        <div><h2 id="h-settings">护栏与默认设置</h2><p>自动接力的安全阀与默认模型</p></div>
+        <div class="head-extra"><span class="badge" id="settings-sync">待同步</span></div>
+      </div>
+      <div class="auto-warn" id="auto-warn" hidden>⚠ 全自动接力已开启：AGY 完成会自动回传并推进下一轮</div>
+      <div class="rows">
+        <div class="row">
+          <span class="row-txt"><b>全自动接力模式</b><small>Auto-Relay · AGY 完成后自动回传 Web</small></span>
+          <input class="switch" type="checkbox" id="sw-autorelay" role="switch" aria-label="全自动接力模式">
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label for="in-max">最大接棒轮次</label>
+            <input type="number" id="in-max" min="1" max="20" step="1" inputmode="numeric" aria-describedby="max-hint">
+            <span class="hint" id="max-hint">1–20，默认 6</span>
+          </div>
+          <div class="field">
+            <label for="in-cool">冷却秒数</label>
+            <input type="number" id="in-cool" min="5" max="120" step="1" inputmode="numeric" aria-describedby="cool-hint">
+            <span class="hint" id="cool-hint">5–120，默认 15</span>
+          </div>
+        </div>
+        <div class="row">
+          <span class="row-txt"><b>AUX_PANE 自动唤醒当前反重力窗口</b><small>autoWakeAgyPane · 仅侧边栏模式生效</small></span>
+          <input class="switch" type="checkbox" id="sw-wake" role="switch" aria-label="自动唤醒当前反重力窗口">
+        </div>
+        <div class="row">
+          <span class="row-txt"><b>默认 AGY 会话模型</b><small>新建会话时应用的模型</small></span>
+          <select id="sel-model" aria-label="默认反重力会话模型" style="width:112px;flex:0 0 auto">
+            <option value="pro">pro · 专业</option>
+            <option value="flash">flash · 快速</option>
+            <option value="flash_lite">flash_lite · 极速</option>
+          </select>
+        </div>
+        <div class="row">
+          <span class="row-txt"><b>同步交接锚点到 Bridge 记忆库</b><small>syncBridgeMemory · 跨会话保留交接上下文</small></span>
+          <input class="switch" type="checkbox" id="sw-sync" role="switch" aria-label="同步交接锚点到 Bridge 记忆库">
+        </div>
+      </div>
+    </section>
+
+    <section class="card card-main" id="sec-threads" aria-labelledby="h-threads">
+      <div class="card-head">
+        <div><h2 id="h-threads">联通线程与消息时间线</h2><p>Web ⇄ AGY 交接记录与手动投递</p></div>
+        <div class="head-extra"><span class="badge" id="thread-count">0 线程</span></div>
+      </div>
+      <div class="thread-bar">
+        <label class="sr" for="thread-select">选择线程</label>
+        <select id="thread-select"><option value="">正在读取线程…</option></select>
+        <span class="badge" id="thread-linked" hidden>已联通</span>
+      </div>
+      <div class="thread-card" id="thread-card">
+        <div class="tc-top">
+          <span class="badge accent" id="tc-project">—</span>
+          <span class="badge" id="tc-status">空闲</span>
+          <span class="badge" id="tc-role">角色待定</span>
+        </div>
+        <p class="tc-path" id="tc-path">webChatPath —</p>
+        <dl class="tc-grid">
+          <div><dt>AGY 会话</dt><dd class="mono" id="tc-conv">—</dd></div>
+          <div><dt>角色约定</dt><dd id="tc-agreement">—</dd></div>
+          <div><dt>自动接力</dt><dd class="relay-dd"><span id="tc-relay">0 / 6</span><button id="btn-reset-relay" class="btn btn-sm btn-ghost" type="button" title="重置该线程的自动接力轮数">重置轮数</button></dd></div>
+          <div><dt>更新时间</dt><dd id="tc-updated">—</dd></div>
+        </dl>
+        <div class="progress" aria-hidden="true"><i id="tc-progress" style="width:0%"></i></div>
+      </div>
+      <div class="timeline-head"><b>消息时间线</b><span id="msg-count">0 条</span><span class="badge warn" id="msg-pending" hidden>0 待投递</span></div>
+      <div class="msg-list" id="msg-list"><div class="empty">正在同步消息…</div></div>
+      <div class="quick">
+        <div class="quick-row">
+          <div class="quick-kind">
+            <label class="sr" for="quick-kind">消息类型</label>
+            <select id="quick-kind" aria-label="消息类型">
+              <option value="chat">对话</option>
+              <option value="question">提问</option>
+            </select>
+          </div>
+          <label class="sr" for="quick-input">发送到 Web Gemini 的便签</label>
+          <textarea id="quick-input" rows="2" placeholder="发送给 Web Gemini 的便签…（Ctrl/⌘+Enter 发送）" aria-describedby="quick-hint"></textarea>
+          <button id="btn-send-note" class="btn btn-primary" type="button">发送到 Web</button>
+        </div>
+        <div class="quick-hint"><span id="quick-hint">走 app_send_quick_note，不占用 AGY 对话轮次</span><span id="quick-target">未选择线程</span></div>
+      </div>
+    </section>
+
+    <section class="card" id="sec-leases" aria-labelledby="h-leases">
+      <div class="card-head">
+        <div><h2 id="h-leases">活跃软租约</h2><p>文件占用 · 到期自动释放</p></div>
+        <div class="head-extra"><span class="badge" id="lease-count">0</span></div>
+      </div>
+      <div class="lease-list" id="lease-list"><div class="empty">正在读取租约…</div></div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span>SEP-1865 · MCP Apps</span>
+    <span id="conn-state">○ 正在连接</span>
+    <span id="last-updated">尚未同步</span>
+    <span id="build-stamp">__BUILD_STAMP__</span>
+  </footer>
+</div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<script>__PANEL_SCRIPT__</script>
+</body>
+</html>

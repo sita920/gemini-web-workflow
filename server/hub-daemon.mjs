@@ -1,0 +1,660 @@
+import { createServer } from 'node:http';
+import { randomBytes, timingSafeEqual, createHash } from 'node:crypto';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { WorkflowStore, PLUGIN_ROOT, resolveDataDir, publicThread, atomicWriteFile } from './store.mjs';
+import { createAgyClient } from './agy-client.mjs';
+import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS } from './protocol.mjs';
+
+const VERSION = '0.2.0';
+const BRIDGE_RUNTIME = join(
+  process.env.LOCALAPPDATA || join(process.env.USERPROFILE || '', 'AppData', 'Local'),
+  'GeminiBridge',
+  'runtime.json',
+);
+
+function json(res, status, payload) {
+  if (res.headersSent) return;
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function cors(res, origin = '') {
+  res.setHeader('Vary', 'Origin');
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-Workflow-Token');
+  }
+}
+
+function validHost(value) {
+  return /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(String(value || ''));
+}
+
+function validOrigin(value) {
+  return /^chrome-extension:\/\/[a-z0-9_-]+$/i.test(value)
+    || /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(value);
+}
+
+function readBody(req, limit = 512 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(Object.assign(new Error('Request body too large'), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (!chunks.length) return resolve({});
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+        resolve(parsed && typeof parsed === 'object' ? parsed : {});
+      } catch {
+        reject(Object.assign(new Error('Invalid JSON body'), { status: 400 }));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function safeEqual(left, right) {
+  const a = Buffer.from(String(left || ''));
+  const b = Buffer.from(String(right || ''));
+  return a.length === b.length && a.length > 0 && timingSafeEqual(a, b);
+}
+
+function extractConversationId(data) {
+  if (!data || typeof data !== 'object') return '';
+  return data.conversationId
+    || data.conversation?.id
+    || data.conversation?.conversationId
+    || data.result?.conversationId
+    || data.result?.conversation?.id
+    || '';
+}
+
+function buildAgyPrompt({ task, thread }) {
+  const sections = [
+    '[GEMINI WEB WORKFLOW] You are the Antigravity execution side of a Web/Agy handoff.',
+    `Role charter: ${DEFAULT_ROLE_CHARTER}`,
+    `Task: ${task.title}`,
+    `Project: ${task.project}`,
+    `Goal:\n${task.goal}`,
+  ];
+  if (task.projectRoot) sections.push(`Project root: ${task.projectRoot}`);
+  if (task.ownedPaths?.length) sections.push(`Owned paths (soft lease):\n${task.ownedPaths.map((p) => `- ${p}`).join('\n')}`);
+  if (task.constraints) sections.push(`Constraints:\n${typeof task.constraints === 'string' ? task.constraints : JSON.stringify(task.constraints, null, 2)}`);
+  if (task.acceptance) sections.push(`Acceptance:\n${typeof task.acceptance === 'string' ? task.acceptance : JSON.stringify(task.acceptance, null, 2)}`);
+  sections.push(
+    'Workflow rules:',
+    '- Do not edit paths outside the owned paths. Claim a lease first with workflow_claim_lease if you need more scope.',
+    '- Report progress or questions to the Web panel with workflow_send_to_web.',
+    '- When finished, call workflow_complete_task with summary, filesChanged, diffStat, verification, openQuestions, and nextAction.',
+  );
+  if (thread?.id) sections.push(`Thread id: ${thread.id}`);
+  return sections.join('\n\n');
+}
+
+export function createHubServer(options = {}) {
+  const store = options.store || new WorkflowStore({ dataDir: options.dataDir, pluginRoot: options.pluginRoot });
+  let persistedToken = '';
+  try {
+    const rtPath = join(resolveDataDir(options.dataDir), 'hub-runtime.json');
+    if (existsSync(rtPath)) {
+      const existing = JSON.parse(readFileSync(rtPath, 'utf-8'));
+      if (typeof existing?.token === 'string' && /^[0-9a-f]{64}$/i.test(existing.token)) {
+        persistedToken = existing.token.toLowerCase();
+      }
+    }
+  } catch {
+    // ignore corrupt runtime file
+  }
+  const token = String(options.token || process.env.GEMINI_WEB_WORKFLOW_TOKEN || persistedToken || randomBytes(32).toString('hex'));
+  const startedAt = new Date().toISOString();
+  let runtimeCsrfToken = '';
+  const agyClient = options.agyClient || createAgyClient({
+    lsAddress: store.getLsRegistration()?.lsAddress,
+    getLsAddress: () => store.getLsRegistration()?.lsAddress || '',
+    getCsrfToken: () => runtimeCsrfToken,
+  });
+  let bridgeCache = { at: 0, value: { connected: false, error: 'not probed' } };
+
+  async function bridgeStatus(force = false) {
+    if (!force && Date.now() - bridgeCache.at < 5000) return bridgeCache.value;
+    let runtime = null;
+    try {
+      if (existsSync(BRIDGE_RUNTIME)) runtime = JSON.parse(readFileSync(BRIDGE_RUNTIME, 'utf-8'));
+    } catch {
+      runtime = null;
+    }
+    const address = String(runtime?.address || runtime?.url || 'http://127.0.0.1:47645').replace(/\/+$/, '');
+    const nonce = runtime?.nonce || runtime?.token || runtime?.csrfToken || '';
+    let value;
+    let bridgePort = 0;
+    try {
+      bridgePort = Number(new URL(address).port) || 0;
+    } catch {
+      bridgePort = 0;
+    }
+    try {
+      const headers = {};
+      if (nonce) {
+        headers['x-bridge-nonce'] = String(nonce);
+        headers['x-gemini-bridge-nonce'] = String(nonce);
+      }
+      const response = await fetch(`${address}/healthz`, {
+        headers,
+        signal: AbortSignal.timeout(900),
+      });
+      const data = await response.json().catch(() => ({}));
+      value = { connected: response.ok, online: response.ok, address, origin: address, port: bridgePort, status: response.status, data, noncePresent: Boolean(nonce) };
+    } catch (error) {
+      value = { connected: false, online: false, address, origin: address, port: bridgePort, error: String(error?.message || error), noncePresent: Boolean(nonce) };
+    }
+    bridgeCache = { at: Date.now(), value };
+    return value;
+  }
+
+  async function handle(req, res) {
+    const origin = String(req.headers.origin || '');
+    if (!validHost(req.headers.host)) {
+      cors(res, '');
+      json(res, 403, { ok: false, error: 'Forbidden host' });
+      return;
+    }
+    if (origin && !validOrigin(origin)) {
+      cors(res, '');
+      json(res, 403, { ok: false, error: 'Forbidden origin' });
+      return;
+    }
+    cors(res, origin);
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    const pathname = url.pathname;
+    if (!pathname.startsWith('/api/')) {
+      json(res, 404, { ok: false, error: 'Not found' });
+      return;
+    }
+    if (!(req.method === 'GET' && pathname === '/api/health')) {
+      const provided = req.headers['x-workflow-token'];
+      if (!safeEqual(provided, token)) {
+        json(res, 401, { ok: false, error: 'Unauthorized' });
+        return;
+      }
+    }
+
+    if (req.method === 'GET' && pathname === '/api/health') {
+      json(res, 200, { ok: true, name: 'gemini-web-workflow', version: VERSION, pid: process.pid, startedAt, emergencyStopped: Boolean(store.settings.emergencyStopped) });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/state') {
+      const snapshot = store.snapshot({
+        view: url.searchParams.get('view') || '',
+        to: url.searchParams.get('to') || 'agy',
+        threadId: url.searchParams.get('threadId') || undefined,
+        webChatPath: url.searchParams.get('webChatPath') || undefined,
+        limit: url.searchParams.get('limit') || undefined,
+        maxBodyChars: url.searchParams.get('maxBodyChars') || undefined,
+      });
+      snapshot.bridgeStatus = await bridgeStatus();
+      snapshot.hubOnline = true;
+      snapshot.hubPort = server.address()?.port || req.socket.localPort || 0;
+      snapshot.currentConversationId = null;
+      json(res, 200, { ok: true, ...snapshot });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/settings') {
+      const body = await readBody(req);
+      const settings = store.updateSettings(body);
+      json(res, 200, { ok: true, settings });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/emergency-stop') {
+      const body = await readBody(req);
+      const stopped = store.setEmergencyStop(body.stopped);
+      json(res, 200, { ok: true, stopped, emergencyStopped: stopped });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/agy/register-ls') {
+      const body = await readBody(req);
+      if (!body.lsAddress) {
+        json(res, 400, { ok: false, error: 'lsAddress is required' });
+        return;
+      }
+      runtimeCsrfToken = String(body.csrfToken || '');
+      const csrfHash = runtimeCsrfToken ? createHash('sha256').update(runtimeCsrfToken).digest('hex').slice(0, 16) : '';
+      const registration = store.registerLs({
+        lsAddress: body.lsAddress,
+        csrfHash,
+        hubPid: process.pid,
+        conversationId: body.conversationId,
+      });
+      json(res, 200, { ok: true, registration });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/threads/reset-relay') {
+      const body = await readBody(req);
+      const result = store.resetAutoRelay(body.threadId);
+      json(res, 200, result);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/threads/handshake') {
+      const body = await readBody(req);
+      if (!body.project || typeof body.project !== 'string') {
+        json(res, 400, { ok: false, error: 'project is required' });
+        return;
+      }
+      const result = store.upsertThread({
+        threadId: body.threadId,
+        project: body.project,
+        projectRoot: body.projectRoot,
+        webChatPath: body.webChatPath,
+        agyConversationId: body.agyConversationId,
+        proposal: body.proposal,
+        webScope: body.webScope,
+        agyScope: body.agyScope,
+      });
+      store.event('thread.handshake', { threadId: result.thread.id, from: body.from || 'web' });
+      json(res, result.created ? 201 : 200, { ok: true, thread: publicThread(result.thread), created: result.created, roleCharter: DEFAULT_ROLE_CHARTER, charterHash: CHARTER_HASH });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/threads/link-agy') {
+      const body = await readBody(req);
+      if (!body.agyConversationId) {
+        json(res, 400, { ok: false, error: 'agyConversationId is required' });
+        return;
+      }
+      const thread = store.linkThread({
+        threadId: body.threadId,
+        webChatPath: body.webChatPath,
+        project: body.project,
+        agyConversationId: body.agyConversationId,
+        agyMode: body.agyMode,
+      });
+      json(res, 200, { ok: true, thread: publicThread(thread), roleCharter: DEFAULT_ROLE_CHARTER, charterHash: CHARTER_HASH });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/threads') {
+      const threads = store.getThreads({
+        threadId: url.searchParams.get('threadId') || undefined,
+        webChatPath: url.searchParams.get('webChatPath') || undefined,
+        agyConversationId: url.searchParams.get('agyConversationId') || undefined,
+      });
+      json(res, 200, { ok: true, threads });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/messages/send') {
+      const body = await readBody(req);
+      if (store.settings.emergencyStopped) {
+        json(res, 423, { ok: false, error: 'Emergency stop is active' });
+        return;
+      }
+      const thread = store.findThread({ threadId: body.threadId });
+      if (!thread) {
+        json(res, 404, { ok: false, error: 'Thread not found' });
+        return;
+      }
+      const from = body.from === 'agy' ? 'agy' : body.from === 'web' ? 'web' : '';
+      const to = body.to === 'agy' ? 'agy' : body.to === 'web' ? 'web' : '';
+      if (!from || !to || from === to) {
+        json(res, 400, { ok: false, error: 'from/to must be web and agy (opposite sides)' });
+        return;
+      }
+      if (!body.body || typeof body.body !== 'string') {
+        json(res, 400, { ok: false, error: 'body is required' });
+        return;
+      }
+      if (Array.isArray(body.ownedPaths) && body.ownedPaths.length) {
+        const check = store.checkLeases({ owner: from, paths: body.ownedPaths, threadId: thread.id });
+        if (!check.ok) {
+          json(res, 409, { ok: false, error: 'Soft lease conflict', conflicts: check.conflicts });
+          return;
+        }
+      }
+      const message = store.sendMessage({
+        threadId: thread.id,
+        from,
+        to,
+        kind: body.kind,
+        title: body.title,
+        body: body.body,
+        payload: body.payload,
+        ownedPaths: body.ownedPaths,
+        needsReply: body.needsReply ?? body.needs_reply,
+      });
+      json(res, 201, { ok: true, message, threadId: thread.id });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/messages/inbox') {
+      const to = url.searchParams.get('to') === 'web' ? 'web' : 'agy';
+      const limit = Math.max(1, Math.min(50, Number(url.searchParams.get('limit')) || 5));
+      const maxBodyChars = Math.max(0, Math.min(MAX_MESSAGE_BODY_CHARS, Number(url.searchParams.get('maxBodyChars')) || 3000));
+      const allMessages = store.getInbox({
+        to,
+        threadId: url.searchParams.get('threadId') || undefined,
+        webChatPath: url.searchParams.get('webChatPath') || undefined,
+        agyConversationId: url.searchParams.get('agyConversationId') || undefined,
+        unreadOnly: ['1', 'true', 'yes'].includes(String(url.searchParams.get('unreadOnly') || '').toLowerCase()),
+      });
+      const messages = allMessages.slice(-limit).map((message) => {
+        const bodyLength = String(message.body || '').length;
+        const truncated = maxBodyChars > 0 && bodyLength > maxBodyChars;
+        return { ...message, body: truncated ? message.body.slice(0, maxBodyChars) : message.body, truncated, bodyLength };
+      });
+      json(res, 200, { ok: true, messages, count: messages.length, total: allMessages.length });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/messages/ack') {
+      const body = await readBody(req);
+      if (!Array.isArray(body.messageIds)) {
+        json(res, 400, { ok: false, error: 'messageIds must be an array' });
+        return;
+      }
+      const acked = store.ackMessages(body.messageIds, body.deliveryState || 'acknowledged');
+      let thread = null;
+      let relayThreadId = body.incrementAutoRelayThreadId;
+      if (relayThreadId === true) {
+        const first = store.state.messages.find((message) => message.id === body.messageIds[0]);
+        relayThreadId = first?.threadId || '';
+      }
+      if (relayThreadId) {
+        thread = store.incrementAutoRelay(relayThreadId);
+        if (!thread) {
+          json(res, 404, { ok: false, error: 'Thread not found for auto relay' });
+          return;
+        }
+      }
+      json(res, 200, { ok: true, acked, thread });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/tasks/dispatch-agy') {
+      const body = await readBody(req);
+      if (store.settings.emergencyStopped) {
+        json(res, 423, { ok: false, error: 'Emergency stop is active' });
+        return;
+      }
+      if (!body.project || !body.title || !body.goal) {
+        json(res, 400, { ok: false, error: 'project, title and goal are required' });
+        return;
+      }
+      const ownedPaths = Array.isArray(body.ownedPaths) ? body.ownedPaths.map(String).filter(Boolean) : [];
+      const requestedMode = ['auto', 'linked_window', 'dedicated_session'].includes(body.mode) ? body.mode : 'auto';
+      let existing = store.findThread({ threadId: body.threadId, webChatPath: body.webChatPath });
+      const resolvedMode = requestedMode === 'auto'
+        ? (existing?.agyConversationId ? 'linked_window' : 'dedicated_session')
+        : requestedMode;
+      if (ownedPaths.length) {
+        const check = store.checkLeases({ owner: 'agy', threadId: existing?.id, paths: ownedPaths, projectRoot: body.projectRoot });
+        if (!check.ok) {
+          json(res, 409, { ok: false, error: 'Soft lease conflict', conflicts: check.conflicts });
+          return;
+        }
+      }
+      const threadResult = store.upsertThread({
+        threadId: existing?.id || body.threadId,
+        project: body.project,
+        projectRoot: body.projectRoot,
+        webChatPath: body.webChatPath,
+        agyMode: resolvedMode,
+      });
+      const thread = threadResult.thread;
+      if (ownedPaths.length) {
+        const claim = store.claimLeases({ owner: 'agy', threadId: thread.id, paths: ownedPaths, projectRoot: body.projectRoot });
+        if (!claim.ok) {
+          json(res, 409, { ok: false, error: 'Soft lease conflict', conflicts: claim.conflicts });
+          return;
+        }
+      }
+      const model = body.model || store.settings.defaultAgyModel || 'pro';
+      const task = store.createTask({
+        threadId: thread.id,
+        project: body.project,
+        projectRoot: body.projectRoot,
+        title: body.title,
+        goal: body.goal,
+        mode: resolvedMode,
+        model,
+        ownedPaths,
+        constraints: body.constraints,
+        acceptance: body.acceptance,
+      });
+      let lsResult = { ok: false, error: 'linked window mode' };
+      let pending = true;
+      if (resolvedMode === 'dedicated_session') {
+        lsResult = await agyClient.createConversation({
+          title: body.title,
+          model,
+          tags: ['gemini-web-workflow', thread.id],
+          prompt: buildAgyPrompt({ task, thread }),
+          projectId: body.projectId || body.project,
+        });
+        if (lsResult.ok) {
+          const conversationId = extractConversationId(lsResult.data);
+          if (conversationId) {
+            task.agyConversationId = conversationId;
+            task.status = 'dispatched';
+            thread.agyConversationId = conversationId;
+            thread.linkedAt = new Date().toISOString();
+            store.updateTask(task.id, { agyConversationId: conversationId, status: 'dispatched' });
+            store.save();
+            pending = false;
+          }
+        } else {
+          task.status = 'pending_inbox';
+          task.dispatchError = lsResult.error;
+          store.updateTask(task.id, { status: 'pending_inbox', dispatchError: lsResult.error });
+        }
+      } else if (thread.agyConversationId) {
+        task.status = 'dispatched';
+        store.updateTask(task.id, { status: 'dispatched', agyConversationId: thread.agyConversationId });
+        pending = false;
+      }
+      const message = store.sendMessage({
+        threadId: thread.id,
+        from: 'web',
+        to: 'agy',
+        kind: 'task_dispatch',
+        title: body.title,
+        body: body.goal,
+        payload: { taskId: task.id, mode: resolvedMode, model, ownedPaths, constraints: body.constraints, acceptance: body.acceptance },
+      });
+      store.event('task.dispatched', { taskId: task.id, mode: resolvedMode, pending });
+      json(res, 200, {
+        ok: true,
+        task,
+        thread,
+        message,
+        mode: resolvedMode,
+        pending,
+        ls: lsResult.ok ? { ok: true } : { ok: false, error: lsResult.error },
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/tasks/complete') {
+      const body = await readBody(req);
+      if (store.settings.emergencyStopped) {
+        json(res, 423, { ok: false, error: 'Emergency stop is active' });
+        return;
+      }
+      if (!body.threadId || !body.summary) {
+        json(res, 400, { ok: false, error: 'threadId and summary are required' });
+        return;
+      }
+      const result = store.completeTask({
+        threadId: body.threadId,
+        taskId: body.taskId,
+        summary: body.summary,
+        filesChanged: body.filesChanged,
+        diffStat: body.diffStat,
+        verification: body.verification,
+        openQuestions: body.openQuestions,
+        nextAction: body.nextAction,
+        releaseLeases: body.releaseLeases !== false,
+        needsReply: body.needsReply ?? body.needs_reply,
+      });
+      if (!result.ok) {
+        json(res, 404, result);
+        return;
+      }
+      json(res, 200, result);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/leases/claim') {
+      const body = await readBody(req);
+      if (store.settings.emergencyStopped) {
+        json(res, 423, { ok: false, error: 'Emergency stop is active' });
+        return;
+      }
+      if (!Array.isArray(body.paths) || !body.paths.length) {
+        json(res, 400, { ok: false, error: 'paths must be a non-empty array' });
+        return;
+      }
+      const owner = body.owner === 'web' ? 'web' : 'agy';
+      const thread = body.threadId ? store.findThread({ threadId: body.threadId }) : null;
+      const result = store.claimLeases({
+        owner,
+        threadId: body.threadId,
+        paths: body.paths,
+        ttlMinutes: body.ttlMinutes,
+        excludeOwner: null,
+        projectRoot: body.projectRoot || thread?.projectRoot || '',
+      });
+      json(res, result.ok ? 200 : 409, result);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/leases/check') {
+      const body = await readBody(req);
+      const thread = body.threadId ? store.findThread({ threadId: body.threadId }) : null;
+      const result = store.checkLeases({
+        owner: body.owner === 'web' ? 'web' : 'agy',
+        threadId: body.threadId,
+        paths: body.paths,
+        excludeOwner: body.excludeOwner,
+        projectRoot: body.projectRoot || thread?.projectRoot || '',
+      });
+      json(res, 200, result);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/leases/release') {
+      const body = await readBody(req);
+      const thread = body.threadId ? store.findThread({ threadId: body.threadId }) : null;
+      const result = store.releaseLeases({
+        ids: body.ids || body.leaseIds,
+        leaseId: body.leaseId,
+        threadId: body.threadId,
+        owner: body.owner === 'web' ? 'web' : body.owner === 'agy' ? 'agy' : null,
+        path: body.path,
+        paths: body.paths,
+        projectRoot: body.projectRoot || thread?.projectRoot || '',
+      });
+      json(res, 200, result);
+      return;
+    }
+
+    json(res, 404, { ok: false, error: 'Not found' });
+  }
+
+  const server = createServer((req, res) => {
+    handle(req, res).catch((error) => {
+      json(res, Number(error?.status) || 500, { ok: false, error: String(error?.message || error) });
+    });
+  });
+  server.store = store;
+  server.token = token;
+  server.hubVersion = VERSION;
+  server.bridgeStatus = bridgeStatus;
+  return server;
+}
+
+export function writeRuntime(dataDir, details) {
+  const target = join(dataDir, 'hub-runtime.json');
+  atomicWriteFile(target, `${JSON.stringify(details, null, 2)}\n`);
+  return target;
+}
+
+export async function startHubServer(options = {}) {
+  const server = createHubServer(options);
+  const dataDir = resolveDataDir(options.dataDir);
+  const host = options.host || '127.0.0.1';
+  const port = options.port ?? Number(process.env.GEMINI_WEB_WORKFLOW_PORT || 47665);
+  await new Promise((resolvePromise, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, resolvePromise);
+  });
+  const address = server.address();
+  const runtime = {
+    host,
+    port: address.port,
+    token: server.token,
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+  };
+  writeRuntime(dataDir, runtime);
+  server.runtime = runtime;
+  server.removeRuntime = () => {
+    try {
+      const current = JSON.parse(readFileSync(join(dataDir, 'hub-runtime.json'), 'utf-8'));
+      if (current.token === runtime.token && current.pid === process.pid) {
+        writeRuntime(dataDir, { host: runtime.host, port: runtime.port, token: runtime.token });
+      }
+    } catch {
+      // best effort
+    }
+  };
+  return server;
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
+  const host = process.env.GEMINI_WEB_WORKFLOW_HOST || '127.0.0.1';
+  const port = Number(process.env.GEMINI_WEB_WORKFLOW_PORT || 47665);
+  startHubServer({ host, port, dataDir: process.env.GEMINI_WEB_WORKFLOW_DATA_DIR })
+    .then((server) => {
+      console.error(`[gemini-web-workflow] hub listening on http://${host}:${server.runtime.port}`);
+      const shutdown = () => {
+        server.removeRuntime();
+        server.close(() => process.exit(0));
+        setTimeout(() => process.exit(0), 500).unref();
+      };
+      process.once('SIGINT', shutdown);
+      process.once('SIGTERM', shutdown);
+    })
+    .catch((error) => {
+      console.error(`[gemini-web-workflow] hub failed: ${error?.message || error}`);
+      process.exit(1);
+    });
+}
+
+export default createHubServer;
