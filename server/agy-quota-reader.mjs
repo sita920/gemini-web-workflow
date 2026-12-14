@@ -1,0 +1,262 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+const CACHE_MS = 60_000;
+let cache = { at: 0, value: null };
+let inFlight = null;
+
+function round1(value) {
+  return Math.round(Number(value) * 10) / 10;
+}
+
+function toIsoReset(value) {
+  if (!value) return null;
+  if (typeof value === 'string') {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  }
+  if (typeof value === 'object') {
+    if (Number.isFinite(Number(value.seconds))) {
+      return new Date(Number(value.seconds) * 1000).toISOString();
+    }
+    if (Number.isFinite(Number(value.ms))) return new Date(Number(value.ms)).toISOString();
+  }
+  return null;
+}
+
+function fractionOf(bucket) {
+  const candidates = [
+    bucket?.remainingFraction,
+    bucket?.remaining?.remainingFraction,
+    bucket?.remaining?.case === 'remainingFraction' ? bucket?.remaining?.value : undefined,
+    typeof bucket?.remaining === 'number' ? bucket.remaining : undefined,
+  ];
+  for (const candidate of candidates) {
+    const value = Number(candidate);
+    if (Number.isFinite(value) && value >= 0 && value <= 1) return value;
+  }
+  return null;
+}
+
+function windowOf(bucket) {
+  const text = `${bucket?.window || ''} ${bucket?.bucketId || ''} ${bucket?.displayName || ''} ${bucket?.description || ''}`.toLowerCase();
+  if (/week|7d|7-day|weekly/.test(text)) return 'weekly';
+  if (/5h|5-hour|5 hour|five|session|short|rolling/.test(text)) return '5h';
+  return '';
+}
+
+export function normalizeReduxQuota(raw) {
+  if (raw && raw.ok === false) return { ok: false, reason: String(raw.reason || 'cold') };
+  const groups = Array.isArray(raw)
+    ? raw
+    : Array.isArray(raw?.groups)
+      ? raw.groups
+      : Array.isArray(raw?.data?.groups)
+        ? raw.data.groups
+        : [];
+  if (!groups.length) return { ok: false, reason: 'cold_or_empty' };
+  const windows = { '5h': null, weekly: null };
+  for (const group of groups) {
+    const buckets = Array.isArray(group?.buckets) ? group.buckets : [];
+    for (const bucket of buckets) {
+      if (!bucket || typeof bucket !== 'object') continue;
+      const window = windowOf(bucket);
+      if (!window) continue;
+      const fraction = fractionOf(bucket);
+      const resetTime = toIsoReset(bucket.resetTime ?? bucket.resetAt);
+      if (fraction === null) continue;
+      if (fraction === 0 && !resetTime) continue;
+      const pct = round1(fraction * 100);
+      const current = windows[window];
+      if (!current || pct < current.pct) windows[window] = { pct, resetTime };
+    }
+  }
+  if (windows['5h'] === null && windows.weekly === null) return { ok: false, reason: 'cold_or_empty' };
+  return {
+    ok: true,
+    pct5h: windows['5h']?.pct ?? null,
+    pctWeekly: windows.weekly?.pct ?? null,
+    reset5hAt: windows['5h']?.resetTime ?? null,
+    resetWeeklyAt: windows.weekly?.resetTime ?? null,
+    source: 'agy_redux',
+    observedAt: new Date().toISOString(),
+  };
+}
+
+function devToolsPortFromFile(filePath) {
+  try {
+    if (!existsSync(filePath)) return 0;
+    const first = readFileSync(filePath, 'utf-8').split(/\r?\n/)[0].trim();
+    const port = Number(first);
+    return Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function discoverCdpPort() {
+  const envPort = Number(process.env.GEMINI_WEB_WORKFLOW_CDP_PORT || process.env.AG_CDP_PORT || 0);
+  if (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535) return envPort;
+  const candidates = [];
+  if (process.platform === 'win32') {
+    if (process.env.APPDATA) candidates.push(join(process.env.APPDATA, 'Antigravity', 'DevToolsActivePort'));
+  } else if (process.platform === 'darwin') {
+    candidates.push(join(homedir(), 'Library', 'Application Support', 'Antigravity', 'DevToolsActivePort'));
+  } else {
+    candidates.push(join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'Antigravity', 'DevToolsActivePort'));
+  }
+  for (const candidate of candidates) {
+    const port = devToolsPortFromFile(candidate);
+    if (port) return port;
+  }
+  return 0;
+}
+
+const REDUX_QUOTA_EXPRESSION = `(() => {
+  const isStore = (st) => { try { const s = st && st.getState && st.getState(); return !!(s && s.modelQuotaApi && s.modelQuotaApi.queries && typeof s.modelQuotaApi.queries === 'object'); } catch { return false; } };
+  let store = null;
+  try {
+    const anchors = document.querySelectorAll('[data-testid="new-conversation-button"],[data-testid="home-greeting"],[data-testid="agent-input-box"],[data-testid="conversation-view"]');
+    for (const el of anchors) {
+      const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
+      let fiber = key ? el[key] : null;
+      for (let d = 0; fiber && d < 60; d += 1, fiber = fiber.return) {
+        const props = fiber.memoizedProps;
+        const candidate = props && (props.store || (props.value && props.value.store));
+        if (isStore(candidate)) { store = candidate; break; }
+      }
+      if (store) break;
+    }
+  } catch {}
+  if (!store) return { ok: false, reason: 'redux_store_not_found' };
+  try {
+    const state = store.getState();
+    const queries = state && state.modelQuotaApi && state.modelQuotaApi.queries;
+    if (!queries || typeof queries !== 'object') return { ok: false, reason: 'quota_query_missing' };
+    let groups = null;
+    let best = -1;
+    for (const key of Object.keys(queries)) {
+      const query = queries[key];
+      if (!query || query.status !== 'fulfilled' || !query.data || !Array.isArray(query.data.groups) || !query.data.groups.length) continue;
+      const exact = query.endpointName === 'getModelQuota' || /getModelQuota/i.test(key);
+      const score = (exact ? 1e15 : 0) + Number(query.fulfilledTimeStamp || 0);
+      if (score > best) { best = score; groups = query.data.groups; }
+    }
+    return groups ? { ok: true, groups } : { ok: false, reason: 'cold_or_empty' };
+  } catch { return { ok: false, reason: 'redux_read_failed' }; }
+})()`;
+
+function evaluateInTarget(wsUrl, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    let ws = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try { if (ws) ws.close(); } catch {}
+      resolve(value);
+    };
+    try {
+      ws = new WebSocket(wsUrl);
+      timer = setTimeout(() => finish({ ok: false, reason: 'evaluate_timeout' }), timeoutMs);
+      ws.addEventListener('open', () => {
+        try {
+          ws.send(JSON.stringify({
+            id: 1,
+            method: 'Runtime.evaluate',
+            params: { expression: REDUX_QUOTA_EXPRESSION, returnByValue: true, awaitPromise: false },
+          }));
+        } catch {
+          finish({ ok: false, reason: 'evaluate_send_failed' });
+        }
+      });
+      ws.addEventListener('message', (event) => {
+        try {
+          const message = JSON.parse(String(event.data));
+          if (message.id !== 1) return;
+          const value = message.result?.result?.value;
+          finish(value && typeof value === 'object' ? value : { ok: false, reason: 'empty_evaluate_result' });
+        } catch {
+          finish({ ok: false, reason: 'evaluate_parse_failed' });
+        }
+      });
+      ws.addEventListener('error', () => finish({ ok: false, reason: 'websocket_error' }));
+      ws.addEventListener('close', () => { if (!settled) finish({ ok: false, reason: 'websocket_closed' }); });
+    } catch {
+      finish({ ok: false, reason: 'websocket_unavailable' });
+    }
+  });
+}
+
+async function readUncached(options = {}) {
+  const timeoutMs = Math.max(100, Math.min(1500, Number(options.timeoutMs) || 1500));
+  const port = Number(options.port) || discoverCdpPort();
+  if (!port) return { ok: false, reason: 'cdp_port_not_found' };
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!response.ok) return { ok: false, reason: `cdp_http_${response.status}` };
+    const targets = await response.json();
+    const pages = Array.isArray(targets)
+      ? targets.filter((target) => target?.type === 'page' && target?.webSocketDebuggerUrl)
+      : [];
+    if (!pages.length) return { ok: false, reason: 'cdp_page_not_found' };
+    for (const target of pages) {
+      const raw = await evaluateInTarget(target.webSocketDebuggerUrl, timeoutMs);
+      if (raw?.ok === false && raw.reason === 'redux_store_not_found') continue;
+      const normalized = normalizeReduxQuota(raw);
+      if (normalized.ok) return normalized;
+      return normalized;
+    }
+    return { ok: false, reason: 'redux_store_not_found' };
+  } catch (error) {
+    return { ok: false, reason: error?.name === 'TimeoutError' ? 'cdp_timeout' : 'cdp_unreachable' };
+  }
+}
+
+export async function readAgyReduxQuota(options = {}) {
+  const now = Date.now();
+  if (cache.value && now - cache.at < CACHE_MS) return cache.value;
+  if (inFlight) return inFlight;
+  inFlight = readUncached(options)
+    .catch(() => ({ ok: false, reason: 'read_failed' }))
+    .then((value) => {
+      cache = { at: Date.now(), value };
+      inFlight = null;
+      return value;
+    });
+  return inFlight;
+}
+
+export function resetAgyQuotaReaderCache() {
+  cache = { at: 0, value: null };
+  inFlight = null;
+}
+
+export async function maybeSyncAgyReduxQuota(store, reader = readAgyReduxQuota, options = {}) {
+  try {
+    const result = await reader({ timeoutMs: 1500, ...options });
+    if (!result?.ok) return { synced: false, changed: false, reason: result?.reason || 'unavailable' };
+    const current = store?.state?.quota?.agy || {};
+    const next = {
+      pct5h: result.pct5h,
+      pctWeekly: result.pctWeekly,
+      reset5hAt: result.reset5hAt,
+      resetWeeklyAt: result.resetWeeklyAt,
+      source: result.source || 'agy_redux',
+    };
+    const changed = ['pct5h', 'pctWeekly', 'reset5hAt', 'resetWeeklyAt', 'source']
+      .some((key) => next[key] !== undefined && next[key] !== null && next[key] !== current[key]);
+    if (!changed) return { synced: true, changed: false };
+    const patch = { agy: { source: next.source } };
+    for (const key of ['pct5h', 'pctWeekly', 'reset5hAt', 'resetWeeklyAt']) {
+      if (next[key] !== undefined && next[key] !== null) patch.agy[key] = next[key];
+    }
+    store.calibrateQuota(patch);
+    return { synced: true, changed: true };
+  } catch {
+    return { synced: false, changed: false, reason: 'sync_failed' };
+  }
+}

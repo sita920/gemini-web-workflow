@@ -11,6 +11,7 @@ import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS } from '../s
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..');
 const TOKEN = 'c'.repeat(64);
+process.env.GEMINI_WEB_WORKFLOW_CDP_PORT = '1';
 const root = mkdtempSync(join(tmpdir(), 'gww-mcp-test-'));
 const dataDir = join(root, 'data');
 const TEST_CSRF = ['unit', 'test', 'csrf'].join('-');

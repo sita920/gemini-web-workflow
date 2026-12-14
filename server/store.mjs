@@ -854,6 +854,9 @@ export class WorkflowStore {
       for (const key of ['reset5hAt', 'resetWeeklyAt']) {
         if (values[key] !== undefined) target[key] = values[key] || null;
       }
+      if (values.source !== undefined && String(values.source || '').trim()) {
+        target.source = String(values.source).trim();
+      }
       target.calibratedAt = nowIso();
       target.burn5h = [];
       target.burnWeekly = [];

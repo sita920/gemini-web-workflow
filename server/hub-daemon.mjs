@@ -7,8 +7,9 @@ import { WorkflowStore, PLUGIN_ROOT, resolveDataDir, publicThread, atomicWriteFi
 import { createAgyClient } from './agy-client.mjs';
 import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, renderReceipt } from './protocol.mjs';
 import { isRateLimitText } from './quota.mjs';
+import { maybeSyncAgyReduxQuota } from './agy-quota-reader.mjs';
 
-const VERSION = '0.3.1';
+const VERSION = '0.3.2';
 const BRIDGE_RUNTIME = join(
   process.env.LOCALAPPDATA || join(process.env.USERPROFILE || '', 'AppData', 'Local'),
   'GeminiBridge',
@@ -211,6 +212,7 @@ export function createHubServer(options = {}) {
     }
 
     if (req.method === 'GET' && pathname === '/api/state') {
+      void maybeSyncAgyReduxQuota(store);
       const snapshot = store.snapshot({
         view: url.searchParams.get('view') || '',
         to: url.searchParams.get('to') || 'agy',
@@ -228,6 +230,7 @@ export function createHubServer(options = {}) {
     }
 
     if (req.method === 'GET' && pathname === '/api/quota') {
+      await maybeSyncAgyReduxQuota(store);
       json(res, 200, { ok: true, routing: store.getRouting(), quota: store.state.quota });
       return;
     }
@@ -274,6 +277,10 @@ export function createHubServer(options = {}) {
             return;
           }
           target[key] = raw[key] ? String(raw[key]) : null;
+          fieldCount += 1;
+        }
+        if (raw.source !== undefined && String(raw.source || '').trim()) {
+          target.source = String(raw.source).trim();
           fieldCount += 1;
         }
         patch[side] = target;

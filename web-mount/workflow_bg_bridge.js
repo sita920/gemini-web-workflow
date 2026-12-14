@@ -188,6 +188,29 @@ async function handleWorkflowMessage(message) {
         },
       });
     }
+    case "calibrate_quota": {
+      // Security: accept Web usage DOM calibration ONLY; any agy field is stripped.
+      const source = asObject(message.web ?? message.payload?.web);
+      const pctOf = (value) => {
+        if (value === null || value === undefined || value === "") return null;
+        const num = Number(value);
+        return Number.isFinite(num) && num >= 0 && num <= 100 ? num : null;
+      };
+      const web = {};
+      const pct5h = pctOf(source.pct5h);
+      const pctWeekly = pctOf(source.pctWeekly);
+      if (pct5h === null && pctWeekly === null) {
+        throw Object.assign(new Error("web.pct5h or web.pctWeekly (0..100) is required."), { code: "invalid_request" });
+      }
+      if (pct5h !== null) web.pct5h = pct5h;
+      if (pctWeekly !== null) web.pctWeekly = pctWeekly;
+      for (const key of ["reset5hAt", "resetWeeklyAt"]) {
+        const value = source[key];
+        if (typeof value === "string" && value.trim()) web[key] = value.trim();
+      }
+      web.source = "web_usage_dom";
+      return hubRequest("/api/quota/calibrate", { method: "POST", body: { web } });
+    }
     default:
       throw Object.assign(new Error(`Unsupported workflow op: ${op || "(empty)"}`), { code: "unsupported" });
   }

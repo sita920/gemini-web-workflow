@@ -1,4 +1,4 @@
-# Gemini Web Workflow (v0.3.0)
+# Gemini Web Workflow (v0.3.2)
 
 ## Overview
 
@@ -54,6 +54,12 @@ No manual quota forms, no fragile browser DOM scraping, and no direct Language S
 - `lsRegistration.csrfToken` stays in Hub memory only (never persisted to `workflow-state.json` or exposed via APIs).
 - `workflow_config.json` is excluded from `web_accessible_resources`; `host_permissions` is narrowed to the configured loopback port.
 - Emergency stop returns HTTP `423` on mutating endpoints while keeping status, ack, and lease release operational.
+
+## v0.3.2 Automatic Quota Collection
+
+- Read-only AGY Redux memory probe: `server/agy-quota-reader.mjs` inspects already-fulfilled `modelQuotaApi.queries` over a local CDP target with a 60s cache, single-flight dedupe, 1500ms hard timeout, and fail-silent behavior.
+- No upstream network calls, quota refresh calls, LS port access, Redux mutations, or personal paths. Quota sources are recorded as `manual`, `agy_redux`, or `web_usage_dom`.
+- `GET /api/quota` refreshes opportunistically; `GET /api/state` stays non-blocking. Manual calibration remains available via `POST /api/quota/calibrate` and `workflow_calibrate_quota`.
 
 ## Install, Verify, and Uninstall
 

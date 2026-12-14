@@ -12,6 +12,52 @@ const DEFAULT_SETTINGS = {
   leaseTtlMinutes: 30,
 };
 
+const USAGE_PATH_RE = /settings|usage|quota|plan|billing/i;
+const USAGE_KEYWORD_RE = /用量|额度|5\s*小时|每周|Usage|5[\s-]*hour|Weekly/i;
+const USAGE_SYNC_COOLDOWN_MS = 60000;
+
+function parseWebUsageText(text) {
+  const source = String(text || "");
+  if (!source.trim()) return null;
+  const segments = source.split(/[\n\r,，;；|]+/).map((part) => part.trim()).filter(Boolean);
+  const dateRe = /\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b/;
+  let pct5h = null;
+  let pctWeekly = null;
+  let reset5hAt = "";
+  let resetWeeklyAt = "";
+  for (const segment of segments) {
+    const lower = segment.toLowerCase();
+    let windowKind = null;
+    if (/(^|[^0-9])5\s*(?:小时|hours?|hrs?|h(?![a-z0-9]))/.test(lower) || /5[\s-]*hour/.test(lower)) windowKind = "h";
+    else if (/每周|每週|weekly|7\s*(?:天|days?)|week/.test(lower)) windowKind = "w";
+    if (!windowKind) continue;
+    const match = segment.match(/(\d{1,3}(?:\.\d+)?)\s*%/);
+    const dateMatch = segment.match(dateRe);
+    const resetAt = dateMatch && Number.isFinite(Date.parse(dateMatch[0])) ? dateMatch[0] : "";
+    if (windowKind === "h" && resetAt && !reset5hAt) reset5hAt = resetAt;
+    if (windowKind === "w" && resetAt && !resetWeeklyAt) resetWeeklyAt = resetAt;
+    if (!match) continue;
+    let pct = Number(match[1]);
+    if (!Number.isFinite(pct) || pct < 0 || pct > 100) continue;
+    const used = /(已用|已使用|使用率|used|consumed)/i.test(segment);
+    const remaining = /(剩余|可用|left|remaining|available)/i.test(segment);
+    if (used && !remaining) pct = 100 - pct;
+    pct = Math.round(Math.min(100, Math.max(0, pct)) * 10) / 10;
+    if (windowKind === "h") {
+      if (pct5h === null) pct5h = pct;
+    } else {
+      if (pctWeekly === null) pctWeekly = pct;
+    }
+  }
+  if (pct5h === null && pctWeekly === null) return null;
+  const result = { pct5h, pctWeekly };
+  if (reset5hAt) result.reset5hAt = reset5hAt;
+  if (resetWeeklyAt) result.resetWeeklyAt = resetWeeklyAt;
+  return result;
+}
+
+globalThis.parseWebUsageText = parseWebUsageText;
+
 if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
   globalThis.__GEMINI_WEB_WORKFLOW_RELAY__ = true;
   let mounted = false;
@@ -310,6 +356,8 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       webMountHash: "",
       loadedShellHash: "",
       briefedPaths: new Set(loadBriefedPaths()),
+      lastUsageSyncAt: 0,
+      lastUsageSig: "",
     };
 
     const esc = escapeHtml;
@@ -317,6 +365,44 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     const autoCountOf = (thread) => Number(thread?.autoRelayCount || 0);
     const autoMaxOf = () => Math.max(0, Number(state.settings.autoRelayMaxTurns || 0));
     const cooldownMs = () => Math.max(5, Number(state.settings.autoRelayCooldownSec || 15)) * 1000;
+
+    function usageSurfaceText() {
+      const path = `${location.pathname || ""}${location.hash || ""}`;
+      if (USAGE_PATH_RE.test(path)) {
+        return document.body ? (document.body.innerText || document.body.textContent || "") : "";
+      }
+      const candidates = document.querySelectorAll('[role="dialog"], mat-dialog-container, [aria-modal="true"]');
+      for (const element of candidates) {
+        if (!visible(element)) continue;
+        const text = element.innerText || element.textContent || "";
+        if (USAGE_KEYWORD_RE.test(text)) return text;
+      }
+      return "";
+    }
+
+    function maybeSyncWebUsage() {
+      try {
+        if (!state.connected) return;
+        const text = usageSurfaceText();
+        if (!text) return;
+        const parsed = parseWebUsageText(text);
+        if (!parsed) return;
+        const signature = `${parsed.pct5h}|${parsed.pctWeekly}|${parsed.reset5hAt || ""}|${parsed.resetWeeklyAt || ""}`;
+        if (signature === state.lastUsageSig) return;
+        const now = Date.now();
+        if (now - state.lastUsageSyncAt < USAGE_SYNC_COOLDOWN_MS) return;
+        state.lastUsageSyncAt = now;
+        state.lastUsageSig = signature;
+        const web = { source: "web_usage_dom" };
+        if (parsed.pct5h !== null) web.pct5h = parsed.pct5h;
+        if (parsed.pctWeekly !== null) web.pctWeekly = parsed.pctWeekly;
+        if (parsed.reset5hAt) web.reset5hAt = parsed.reset5hAt;
+        if (parsed.resetWeeklyAt) web.resetWeeklyAt = parsed.resetWeeklyAt;
+        runtimeSend({ channel: WORKFLOW_CHANNEL, op: "calibrate_quota", web }).catch(() => {});
+      } catch {
+        /* passive usage sync must never break the capsule */
+      }
+    }
     const idleMs = () => Math.max(1000, Number(state.relayPolicy?.idleMs || 2500));
 
     function briefKey() {
@@ -531,6 +617,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       } finally {
         state.polling = false;
         render();
+        maybeSyncWebUsage();
         maybeAutoRelay();
       }
     }

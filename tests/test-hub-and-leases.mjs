@@ -7,8 +7,10 @@ import { createHubServer } from '../server/hub-daemon.mjs';
 import { WorkflowStore, normalizePath, pathsOverlap, resolveLeasePath, atomicWriteFile } from '../server/store.mjs';
 import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, DEFAULT_WEB_SCOPE, DEFAULT_AGY_SCOPE, inferNeedsReply, buildRoleBrief, buildRelayPolicy } from '../server/protocol.mjs';
 import { evaluateRouting } from '../server/quota.mjs';
+import { normalizeReduxQuota, readAgyReduxQuota, resetAgyQuotaReaderCache, maybeSyncAgyReduxQuota } from '../server/agy-quota-reader.mjs';
 
 const TOKEN = 'a'.repeat(64);
+process.env.GEMINI_WEB_WORKFLOW_CDP_PORT = '1';
 const root = mkdtempSync(join(tmpdir(), 'gww-hub-test-'));
 const dataDir = join(root, 'data');
 const bridgeDir = join(root, 'bridge-memory');
@@ -25,6 +27,43 @@ assert.equal(inferNeedsReply('closed'), false);
 assert.equal(inferNeedsReply('question'), true);
 assert.equal(inferNeedsReply('question', false), false);
 assert.equal(inferNeedsReply('fyi', true), true);
+
+const redux = normalizeReduxQuota({ groups: [
+  { buckets: [
+    { window: '5h', remainingFraction: 0.7, resetTime: '2026-01-01T00:00:00.000Z' },
+    { window: 'weekly', remainingFraction: 0.8, resetTime: '2026-01-02T00:00:00.000Z' },
+  ] },
+  { buckets: [
+    { window: '5h', remainingFraction: 0.5, resetTime: '2026-01-03T00:00:00.000Z' },
+    { window: 'weekly', remainingFraction: 0.6, resetTime: '2026-01-04T00:00:00.000Z' },
+    { window: 'weekly', remainingFraction: 0, resetTime: null },
+  ] },
+] });
+assert.equal(redux.ok, true);
+assert.equal(redux.pct5h, 50);
+assert.equal(redux.pctWeekly, 60);
+assert.equal(redux.reset5hAt, '2026-01-03T00:00:00.000Z');
+assert.equal(redux.source, 'agy_redux');
+assert.equal(normalizeReduxQuota({ groups: [] }).ok, false);
+assert.equal(normalizeReduxQuota({ ok: false, reason: 'cold' }).ok, false);
+resetAgyQuotaReaderCache();
+const started = Date.now();
+const unreachable = await readAgyReduxQuota({ port: 1, timeoutMs: 300 });
+assert.equal(unreachable.ok, false);
+assert.ok(Date.now() - started < 1500);
+const readerDir = join(root, 'reader-data');
+const readerStore = new WorkflowStore({ dataDir: readerDir });
+let calibrateCalls = 0;
+const originalCalibrate = readerStore.calibrateQuota.bind(readerStore);
+readerStore.calibrateQuota = (patch, now) => { calibrateCalls += 1; return originalCalibrate(patch, now); };
+const fakeQuota = async () => ({ ok: true, pct5h: 33, pctWeekly: 57, reset5hAt: '2026-02-01T00:00:00.000Z', resetWeeklyAt: '2026-02-02T00:00:00.000Z', source: 'agy_redux' });
+const firstSync = await maybeSyncAgyReduxQuota(readerStore, fakeQuota);
+assert.deepEqual(firstSync, { synced: true, changed: true });
+assert.equal(readerStore.state.quota.agy.source, 'agy_redux');
+assert.equal(calibrateCalls, 1);
+const secondSync = await maybeSyncAgyReduxQuota(readerStore, fakeQuota);
+assert.deepEqual(secondSync, { synced: true, changed: false });
+assert.equal(calibrateCalls, 1);
 const quotaNow = Date.now();
 const calibratedAt = new Date(quotaNow).toISOString();
 const dual = evaluateRouting({

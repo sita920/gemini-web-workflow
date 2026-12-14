@@ -52,8 +52,8 @@ export function readAgyMonitorSnapshot(explicitPath = '', now = Date.now()) {
 
 export function defaultDualQuota() {
   return {
-    web: { pct5h: 100, pctWeekly: 100, calibratedAt: null, reset5hAt: null, resetWeeklyAt: null, burn5h: [], burnWeekly: [] },
-    agy: { pct5h: 100, pctWeekly: 100, calibratedAt: null, reset5hAt: null, resetWeeklyAt: null, burn5h: [], burnWeekly: [], lastSnapshotCostUsd: null, rateLimitedUntil: null },
+    web: { pct5h: 100, pctWeekly: 100, calibratedAt: null, reset5hAt: null, resetWeeklyAt: null, burn5h: [], burnWeekly: [], source: null },
+    agy: { pct5h: 100, pctWeekly: 100, calibratedAt: null, reset5hAt: null, resetWeeklyAt: null, burn5h: [], burnWeekly: [], lastSnapshotCostUsd: null, rateLimitedUntil: null, source: null },
   };
 }
 
@@ -181,6 +181,7 @@ function evaluateDualRouting(quotaState, now) {
       bottleneck: webBottleneck,
       reset5hAt: web5h.resetAt,
       resetWeeklyAt: webWeek.resetAt,
+      source: quota.web.source || null,
     },
     agy: {
       pct5h: agy5h.pct,
@@ -192,6 +193,7 @@ function evaluateDualRouting(quotaState, now) {
       rateLimited: agyRateLimited,
       reset5hAt: agy5h.resetAt,
       resetWeeklyAt: agyWeek.resetAt,
+      source: quota.agy.source || null,
     },
   };
 }
