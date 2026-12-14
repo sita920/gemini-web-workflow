@@ -5,9 +5,10 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { WorkflowStore, PLUGIN_ROOT, resolveDataDir, publicThread, atomicWriteFile } from './store.mjs';
 import { createAgyClient } from './agy-client.mjs';
-import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS } from './protocol.mjs';
+import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, renderReceipt } from './protocol.mjs';
+import { isRateLimitText } from './quota.mjs';
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const BRIDGE_RUNTIME = join(
   process.env.LOCALAPPDATA || join(process.env.USERPROFILE || '', 'AppData', 'Local'),
   'GeminiBridge',
@@ -85,7 +86,7 @@ function extractConversationId(data) {
     || '';
 }
 
-function buildAgyPrompt({ task, thread }) {
+function buildAgyPrompt({ task, thread, routing }) {
   const sections = [
     '[GEMINI WEB WORKFLOW] You are the Antigravity execution side of a Web/Agy handoff.',
     `Role charter: ${DEFAULT_ROLE_CHARTER}`,
@@ -93,6 +94,11 @@ function buildAgyPrompt({ task, thread }) {
     `Project: ${task.project}`,
     `Goal:\n${task.goal}`,
   ];
+  if (routing && (routing.mode !== 'balanced' || routing.highContextWarning)) {
+    const parts = [`[${routing.mode}] ${routing.hint}`];
+    if (routing.highContextWarning) parts.push(routing.highContextWarning);
+    sections.push(`Dynamic routing: ${parts.join(' | ')}`);
+  }
   if (task.projectRoot) sections.push(`Project root: ${task.projectRoot}`);
   if (task.ownedPaths?.length) sections.push(`Owned paths (soft lease):\n${task.ownedPaths.map((p) => `- ${p}`).join('\n')}`);
   if (task.constraints) sections.push(`Constraints:\n${typeof task.constraints === 'string' ? task.constraints : JSON.stringify(task.constraints, null, 2)}`);
@@ -218,6 +224,24 @@ export function createHubServer(options = {}) {
       snapshot.hubPort = server.address()?.port || req.socket.localPort || 0;
       snapshot.currentConversationId = null;
       json(res, 200, { ok: true, ...snapshot });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/quota') {
+      json(res, 200, { ok: true, routing: store.getRouting(), quota: store.state.quota });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/quota/signal') {
+      const body = await readBody(req);
+      const kind = String(body.kind || 'rate_limit').toLowerCase();
+      const cleared = kind === 'clear' || body.cleared === true;
+      const routing = store.recordAgyRateLimit({
+        retryAfterSec: body.retryAfterSec,
+        reason: body.reason || kind,
+        cleared,
+      });
+      json(res, 200, { ok: true, routing });
       return;
     }
 
@@ -365,7 +389,13 @@ export function createHubServer(options = {}) {
       const messages = allMessages.slice(-limit).map((message) => {
         const bodyLength = String(message.body || '').length;
         const truncated = maxBodyChars > 0 && bodyLength > maxBodyChars;
-        return { ...message, body: truncated ? message.body.slice(0, maxBodyChars) : message.body, truncated, bodyLength };
+        return {
+          ...message,
+          body: truncated ? message.body.slice(0, maxBodyChars) : message.body,
+          truncated,
+          bodyLength,
+          ...(to === 'web' ? { renderedReceipt: renderReceipt(message) } : {}),
+        };
       });
       json(res, 200, { ok: true, messages, count: messages.length, total: allMessages.length });
       return;
@@ -433,7 +463,11 @@ export function createHubServer(options = {}) {
           return;
         }
       }
-      const model = body.model || store.settings.defaultAgyModel || 'pro';
+      const routing = store.getRouting();
+      const adaptiveModel = ['web_heavy', 'conserve'].includes(routing.mode)
+        ? (routing.recommendedAgyModel || 'flash')
+        : (store.settings.defaultAgyModel || 'pro');
+      const model = body.model || adaptiveModel;
       const task = store.createTask({
         threadId: thread.id,
         project: body.project,
@@ -453,7 +487,7 @@ export function createHubServer(options = {}) {
           title: body.title,
           model,
           tags: ['gemini-web-workflow', thread.id],
-          prompt: buildAgyPrompt({ task, thread }),
+          prompt: buildAgyPrompt({ task, thread, routing }),
           projectId: body.projectId || body.project,
         });
         if (lsResult.ok) {
@@ -471,6 +505,9 @@ export function createHubServer(options = {}) {
           task.status = 'pending_inbox';
           task.dispatchError = lsResult.error;
           store.updateTask(task.id, { status: 'pending_inbox', dispatchError: lsResult.error });
+          if (isRateLimitText(lsResult.error)) {
+            store.recordAgyRateLimit({ reason: lsResult.error });
+          }
         }
       } else if (thread.agyConversationId) {
         task.status = 'dispatched';

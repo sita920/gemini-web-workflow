@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_ROLE_CHARTER, CHARTER_HASH } from '../server/protocol.mjs';
+import { readAgyMonitorSnapshot, evaluateRouting } from '../server/quota.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..');
@@ -90,9 +91,17 @@ async function main(input) {
   if (!thread) return output({});
 
   const briefState = readBriefState();
-  const needsCharter = briefState[conversationId] !== CHARTER_HASH;
-  if (needsCharter) {
-    briefState[conversationId] = CHARTER_HASH;
+  const prevEntry = briefState[conversationId];
+  const prevCharter = typeof prevEntry === 'string' ? prevEntry : prevEntry?.charter || '';
+  const prevRouting = typeof prevEntry === 'object' && prevEntry ? String(prevEntry.routing || 'balanced') : 'balanced';
+  const routing = evaluateRouting({
+    quotaState: state.quota || {},
+    snapshot: readAgyMonitorSnapshot(),
+  });
+  const needsCharter = prevCharter !== CHARTER_HASH;
+  const routingChanged = routing.mode !== prevRouting && routing.mode !== 'balanced';
+  if (needsCharter || routingChanged || (prevRouting !== 'balanced' && routing.mode === 'balanced')) {
+    briefState[conversationId] = { charter: CHARTER_HASH, routing: routing.mode };
     saveBriefState(briefState);
   }
 
@@ -108,10 +117,16 @@ async function main(input) {
     && new Date(lease.expiresAt).getTime() > now
   ));
 
-  if (!unread.length && !webLeases.length && !needsCharter) return output({});
+  if (!unread.length && !webLeases.length && !needsCharter && !routingChanged) return output({});
 
   const parts = [];
   if (needsCharter) parts.push(`[WEB-WORKFLOW CHARTER] ${DEFAULT_ROLE_CHARTER}`);
+  if (routingChanged || (routing.mode !== 'balanced' && unread.length)) {
+    parts.push(`[WEB-WORKFLOW ROUTING] [${routing.mode}] ${routing.hint}`);
+  }
+  if (routing.highContextWarning && (unread.length || routingChanged)) {
+    parts.push(`[WEB-WORKFLOW CONTEXT] ${routing.highContextWarning}`);
+  }
   if (unread.length || webLeases.length) parts.push('[WEB-WORKFLOW] A linked Web panel has pending work for this conversation.');
   if (unread.length) {
     const samples = unread.slice(-3).map((message) => `- ${message.kind}: ${message.title || String(message.body || '').slice(0, 100)}`);

@@ -71,6 +71,27 @@ interface BridgeStatus {
   origin?: string;
 }
 
+interface RoutingInfo {
+  mode?: string;
+  label?: string;
+  hint?: string;
+  reason?: string;
+  recommendedAgyModel?: string;
+  highContextWarning?: string | boolean;
+  agy?: {
+    usedPct?: number | null;
+    rateLimited?: boolean;
+    available?: boolean;
+    runningCount?: number;
+  };
+  web?: {
+    burn3h?: number;
+    burn24h?: number;
+    heavyBurn?: boolean;
+  };
+  updatedAt?: string;
+}
+
 interface Snapshot {
   ok: boolean;
   hubOnline: boolean;
@@ -84,6 +105,7 @@ interface Snapshot {
   recentMessages: MessageInfo[];
   currentConversationId: string | null;
   view?: string;
+  routing?: RoutingInfo;
 }
 
 type ToolResult = { ok?: boolean; error?: string; settings?: Partial<Settings> } & Record<string, unknown>;
@@ -306,6 +328,7 @@ function renderHeader(): void {
   );
   const surfaceLabel = state.surface === "aux_pane" ? "AUX_PANE" : "GLOBAL";
   setPill($("pill-surface"), "muted", surfaceLabel, surfaceLabel === "GLOBAL" ? "全局视图：仅保留手动控制" : "侧边栏视图：可联通当前对话");
+  renderRoutingBadge();
 
   const link = $("btn-link");
   const canLink = state.connected && state.surface === "aux_pane" && !!hostCaps()?.serverTools;
@@ -314,6 +337,32 @@ function renderHeader(): void {
   link.title = !snap?.hubOnline ? "Hub 离线，无法联通" : "把当前对话绑定到选中线程";
 
   $("conn-state").textContent = state.connected ? "● 已连接宿主" : state.preview ? "○ 静态预览" : "○ 正在连接";
+}
+
+function renderRoutingBadge(): void {
+  const node = $("pill-routing");
+  const routing = state.snapshot?.routing;
+  if (!routing) {
+    node.className = "pill routing muted";
+    node.textContent = state.snapshot ? "路由 —" : "路由检测中";
+    node.title = "暂无路由信息（/api/state 未返回 routing）";
+    return;
+  }
+  const label = routing.label || routing.mode || "未知";
+  const pct = routing.agy?.usedPct;
+  const agyText = typeof pct === "number" && Number.isFinite(pct) ? `AGY ${Math.round(pct)}%` : "AGY —";
+  const warningText = typeof routing.highContextWarning === "string" ? routing.highContextWarning : "";
+  const warn = Boolean(routing.highContextWarning);
+  node.className = `pill routing ${warn ? "warn" : "on"}`;
+  node.innerHTML = `<span class="route-label">${esc(label)}</span><span class="route-sep">·</span><span class="route-agy">${esc(agyText)}</span>${warn ? '<span class="route-warn">高上下文</span>' : ""}`;
+  node.title = [
+    `模式：${routing.mode || "—"}`,
+    `标签：${label}`,
+    `理由：${routing.reason || routing.hint || "—"}`,
+    warningText ? `警告：${warningText}` : "",
+    `推荐模型：${routing.recommendedAgyModel || "—"}`,
+    `AGY 运行中：${routing.agy?.runningCount ?? 0}${routing.agy?.rateLimited ? " · 限流中" : ""}`,
+  ].filter(Boolean).join("\n");
 }
 
 function renderEmergency(): void {
@@ -730,6 +779,37 @@ function normalizeSnapshot(raw: unknown): Snapshot | null {
     recentMessages,
     currentConversationId,
     view: typeof data.view === "string" ? data.view : undefined,
+    routing: normalizeRouting(data.routing),
+  };
+}
+
+function normalizeRouting(raw: unknown): RoutingInfo | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const routing = raw as Record<string, unknown>;
+  const agy = (routing.agy && typeof routing.agy === "object" ? routing.agy : {}) as Record<string, unknown>;
+  const web = (routing.web && typeof routing.web === "object" ? routing.web : {}) as Record<string, unknown>;
+  const pctRaw = agy.usedPct ?? routing.agyUsedPct;
+  const pct = pctRaw === null || pctRaw === undefined || pctRaw === "" ? null : Number(pctRaw);
+  const warningRaw = routing.highContextWarning ?? agy.highContextWarning;
+  return {
+    mode: text(routing.mode),
+    label: text(routing.label),
+    hint: text(routing.hint),
+    reason: text(routing.reason || routing.hint),
+    recommendedAgyModel: text(routing.recommendedAgyModel),
+    highContextWarning: typeof warningRaw === "boolean" ? warningRaw : text(warningRaw),
+    agy: {
+      usedPct: pct !== null && Number.isFinite(pct) ? pct : null,
+      rateLimited: Boolean(agy.rateLimited),
+      available: Boolean(agy.available),
+      runningCount: Number(agy.runningCount) || 0,
+    },
+    web: {
+      burn3h: Number(web.burn3h) || 0,
+      burn24h: Number(web.burn24h) || 0,
+      heavyBurn: Boolean(web.heavyBurn),
+    },
+    updatedAt: text(routing.updatedAt),
   };
 }
 
@@ -1189,6 +1269,16 @@ function demoSnapshot(): Snapshot {
     bridgeStatus: { online: true, port: 8790, origin: "chrome-extension://demo" },
     currentConversationId: "conv_demo_agy",
     view: "aux_pane",
+    routing: {
+      mode: "web_heavy",
+      label: "Web主力",
+      hint: "AGY近期触发限流：Web主动承接更多顺手编码与重构，AGY仅做构建/受限目录并降档flash",
+      reason: "AGY近期触发限流：Web主动承接更多顺手编码与重构，AGY仅做构建/受限目录并降档flash",
+      recommendedAgyModel: "flash",
+      highContextWarning: "当前AGY窗口上下文已达82%，重型任务建议新开dedicated_session或先/compact",
+      agy: { usedPct: 82, rateLimited: false, available: true, runningCount: 1 },
+      web: { burn3h: 9, burn24h: 31, heavyBurn: false },
+    },
     threads: [
       {
         threadId: "th_8f2c41",

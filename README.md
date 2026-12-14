@@ -1,82 +1,71 @@
-# Gemini Web Workflow
+# Gemini Web Workflow (v0.3.0)
 
 ## Overview
 
-Gemini Web Workflow links a Gemini Web conversation with a local Antigravity AGY window as two halves of one auditable workflow. Web plans, reviews, and makes light edits; AGY executes heavy work and orchestrates. Every handoff, message, lease, and reply gate is stored locally and exposed through MCP tools.
+Gemini Web Workflow links a Gemini Web conversation with a local Antigravity AGY window as one auditable bilateral workflow. Every handoff, soft lease, reply gate, and dynamic routing signal runs locally with zero external npm runtime dependencies.
 
 ## Architecture
 
 | Layer | Responsibility |
 | --- | --- |
-| Hub daemon | Loopback REST API on port 47665 with token authentication, state, messages, tasks, leases, settings, and emergency stop. |
-| MCP server | Stdio JSON-RPC tools plus the Web Workflow panel resource; starts the Hub when needed. |
-| Bridge plugin | `agy_workflow_*` MCP tools for handshake, dispatch, messaging, status, and lease checks. |
-| Web mount | MV3 background relay and Shadow-DOM drawer inside `https://gemini.google.com`. |
-| AGY client | Dispatches work to linked-window or dedicated-session Antigravity targets. |
-| Hooks | Injects workflow hints only into conversations with unread handoffs or active Web leases. |
-| State | Atomic JSON state and append-only audit events under `.data/`; override with `GEMINI_WEB_WORKFLOW_DATA_DIR`. |
+| Hub daemon (`server/hub-daemon.mjs`) | Loopback REST API on `127.0.0.1:47665` with token auth, Host/Origin guards, state, messages, tasks, leases, quota/load routing, and emergency stop. |
+| Protocol & Quota (`server/protocol.mjs`, `server/quota.mjs`) | Single source of truth for the capability-driven role charter, server-side receipt rendering (`renderedReceipt`), thin-shell `relayPolicy`, and zero-manual-input load/quota routing. |
+| MCP server (`server/mcp-server.mjs`) | Stdio JSON-RPC tools + `ui://gemini-web-workflow/panel.html` MCP App panel; auto-spawns the Hub. |
+| Bridge plugin (`bridge-plugin/`) | `agy_workflow_*` MCP tools for handshake, dispatch, messaging, status, and soft-lease checks. |
+| Thin-shell Web mount (`web-mount/`) | MV3 background proxy + Shadow-DOM drawer inside `https://gemini.google.com` that consumes live Hub policies without requiring extension reloads on rule/backend updates. |
+| Hooks (`hooks/pre-invocation.mjs`) | Zero-overhead on unlinked chats; injects charter once on new linked windows and concise `[WEB-WORKFLOW ROUTING]` hints when dynamic routing shifts. |
 
-## Default Division-of-Labor Charter & Cross-Window Auto-Sync
+## Capability-Driven Division of Labor (~90% Web / ~10% Redundancy)
 
-Web owns planning, review, and light edits. AGY owns heavy execution and orchestration. The Hub may publish a window-specific `roleCharter`; the Bridge plugin prefers it and otherwise falls back to the default charter:
+Instead of artificial file-count or line-count caps, tasks are divided by natural capability fit with ~10% headroom reserved on Web:
 
-> Web plans, reviews, and makes light edits; AGY executes heavy work and orchestrates. Keep normal replies <=500 chars and review replies <=1500 chars. Set needs_reply=false only for terminal/no-reply notices; otherwise wait for a reply before continuing.
+- **Gemini Web (Architect + Primary Developer)**: Planning, research, code review, acceptance, and full-strength coding/refactoring/tests for work that is clean and controllable via Bridge tools — stopping at a clean checkpoint with ~10% headroom before hitting tool-call, context, or pipeline-time limits. Always checks and claims soft leases before editing.
+- **Antigravity AGY (Specialist Executor)**: Handles work structurally inconvenient or out of reach for Web — multi-round iterative debugging, dependency installation, heavy builds/full regressions, parallel multi-node orchestration (Neon-HY / Swarm / DSH), and IDE/restricted local directories.
 
-Both `agy_workflow_handshake` and `agy_workflow_status` return `roleCharter`, so every Web/Antigravity window receives the same division of labor after refresh or reconnection. No personal path or token is embedded in the charter.
+## Zero-Manual-Input Dynamic Quota & Load Routing
 
-## Compact Messaging Limits
+No manual quota forms, no fragile browser DOM scraping, and no direct Language Server quota polling:
 
-- Status reads use `GET /api/state?view=compact&to=web&limit=5&maxBodyChars=800`.
-- Normal chat replies should stay within 500 characters.
-- Review replies may use up to 1500 characters.
-- Large request bodies are rejected with HTTP 400; oversized handoffs must be summarized or split.
-- Compact status never exposes `csrfToken` or `lsRegistration` to MCP clients.
+- **AGY signals**: Passively reads local `agy-monitor` `cli-status-snapshot.json` (context `usedPct`, concurrency `runningCount`, anomalies) and auto-records HTTP `429 / RESOURCE_EXHAUSTED` hits (via Hub dispatch errors or `workflow_report_rate_limit`) with automatic cooldown recovery.
+- **Web signals**: Tracks rolling 3h / 24h Web collaborative activity automatically inside the Hub.
+- **Dynamic `routingMode`**:
+  - `balanced` — Default capability-driven split.
+  - `web_heavy` — AGY rate-limited or busy: Web absorbs more coding/refactoring; AGY minimizes turns and defaults to `flash` / external `dsh`.
+  - `agy_heavy` — Heavy Web burn while AGY is idle: Web bundles instructions per turn and offloads batch coding/tests to AGY.
+  - `conserve` — Both sides under pressure: P0 fixes only, batched handoffs, low-cost models.
+  - High-context warning (`usedPct >= 75%`) automatically advises a fresh `dedicated_session` or `/compact`.
 
-## Reply vs No-Reply Gate
+## Thin-Shell No-Reload Web Extension
 
-| Situation | `needs_reply` | Expected behavior |
-| --- | --- | --- |
-| Normal question, update, or review request | `true` (default) | Wait for the counterpart's reply before continuing. |
-| Review requiring detail | `true` | Reply with a concise review, at most 1500 characters. |
-| Terminal notice, acknowledgement, or FYI | `false` | Continue without waiting; no reply is expected. |
+- `workflow_relay.js` is a thin shell: charter text, `renderedReceipt`, character caps, `noReplyKinds`, idle delay, and routing labels all stream live from Hub `/api/state?view=compact` & `/api/messages/inbox`.
+- `workflow_bg_bridge.js` clears cached config and retries automatically on HTTP `401`.
+- `scripts/install-bridge-integration.ps1` compares SHA-256 hashes and skips untouched shell files (`Extension shell unchanged: NO browser extension reload needed`).
+- When the shell itself genuinely changes, the capsule compares its in-memory `loadedShellHash` against Hub `webMountHash` and reveals a one-click **「更新壳·重载扩展」** button — no manual trips to `chrome://extensions`.
 
-Use `agy_workflow_send(..., needs_reply=False)` for terminal or no-reply notices. Omitting the parameter preserves the normal reply gate.
+## Compact Messaging & Reply Gate
+
+- Hard message limit: `8000` chars (HTTP 400 on overflow); soft guidance: normal replies `<=500` chars, reviews/reports `<=1500` chars, logs by path only.
+- Compact status defaults to `limit=5, maxBodyChars=800`; Web receipts cap at `2400` chars.
+- `needsReply` (`true` by default for `question`/`review`/`task_dispatch`/`task_report`; `false` for `fyi`/`ack`/`progress`/`closed` or explicit override) hard-blocks auto-relay/auto-wake on terminal notices to prevent ping-pong loops.
 
 ## Security Highlights
 
-- Hub binds only to `127.0.0.1` and requires `X-Workflow-Token` for all API routes except health.
-- Health responses do not emit wildcard CORS headers; foreign origins receive HTTP 403.
-- Runtime credentials live only in local state and are never written into documentation, manifests, or logs.
-- `workflow_config.json` is not exposed through `web_accessible_resources`; only the relay script is.
-- Extension host permissions are narrowed to the configured loopback port.
-- Soft file leases prevent Web and AGY from editing overlapping paths.
-- Emergency stop rejects new dispatch work with HTTP 423 while preserving status and lease release.
+- Loopback-only Hub (`127.0.0.1`) with CSPRNG `X-Workflow-Token`, Host allowlist (`127.0.0.1`/`localhost`/`[::1]`), strict Origin check (403 on foreign origins, no wildcard CORS).
+- `lsRegistration.csrfToken` stays in Hub memory only (never persisted to `workflow-state.json` or exposed via APIs).
+- `workflow_config.json` is excluded from `web_accessible_resources`; `host_permissions` is narrowed to the configured loopback port.
+- Emergency stop returns HTTP `423` on mutating endpoints while keeping status, ack, and lease release operational.
 
-## Installation, Verification, and Uninstall
-
-Run from the plugin directory:
+## Install, Verify, and Uninstall
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install-bridge-integration.ps1
-```
-
-The installer configures the Hub runtime, installs the editable Bridge plugin, restarts Gemini Bridge, restores permission grants, and copies the Web relay into the extension. Reload the browser extension and the Gemini page after installation.
-
-Verification:
-
-```powershell
-node --check .\server\hub-daemon.mjs
 node .\tests\test-hub-and-leases.mjs
 node .\tests\test-mcp-and-hook.mjs
 python -m unittest .\tests\test_bridge_plugin.py
 ```
-
-Check that Hub health returns HTTP 200, foreign-origin health returns HTTP 403, and the extension manifest contains only `workflow_relay.js` in `web_accessible_resources`.
 
 Uninstall:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install-bridge-integration.ps1 -Uninstall
 ```
-
-The uninstall path removes marked extension hooks, restores manifest entries, removes copied relay files, removes the `agy_workflow` grant, and uninstalls the plugin package. Reload the extension afterward.

@@ -10,7 +10,7 @@ const DATA_DIR = resolve(process.env.GEMINI_WEB_WORKFLOW_DATA_DIR || join(PLUGIN
 const RUNTIME_FILE = join(DATA_DIR, 'hub-runtime.json');
 const HUB_PORT = Number(process.env.GEMINI_WEB_WORKFLOW_PORT || 47665);
 const RESOURCE_URI = 'ui://gemini-web-workflow/panel.html';
-const SERVER_INFO = { name: 'gemini-web-workflow', version: '0.2.0' };
+const SERVER_INFO = { name: 'gemini-web-workflow', version: '0.3.0' };
 
 const FALLBACK_PANEL = `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -162,12 +162,13 @@ const tools = [
         emergencyStopped: state.emergencyStopped,
         lsConnected: state.lsConnected,
         bridgeStatus: state.bridgeStatus,
+        routing: state.routing,
         threads: state.threads,
         activeLeases: state.activeLeases,
         unreadForAgy: unread,
         inbox: state.inbox,
       }, {
-        text: `Workflow: ${state.threads?.length || 0} thread(s), ${unread} unread for AGY, ${state.activeLeases?.length || 0} active lease(s).`,
+        text: `Workflow: ${state.threads?.length || 0} thread(s), ${unread} unread for AGY, ${state.activeLeases?.length || 0} lease(s), routing=${state.routing?.mode || 'balanced'}.`,
       });
     },
   },
@@ -306,6 +307,32 @@ const tools = [
     handler: async (args) => {
       const data = await hubFetch('/api/tasks/complete', { method: 'POST', body: args });
       return toolResult(data, { text: `Task complete; report queued to Web${data.mirror?.ok ? ' and Bridge memory synced' : ''}.` });
+    },
+  },
+  {
+    name: 'workflow_report_rate_limit',
+    description: 'Report an AGY 429/quota rate-limit hit (or clear it) so the Hub automatically shifts work toward Web.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        retryAfterSec: { type: 'number' },
+        reason: { type: 'string' },
+        cleared: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const data = await hubFetch('/api/quota/signal', {
+        method: 'POST',
+        body: {
+          side: 'agy',
+          kind: args.cleared ? 'clear' : 'rate_limit',
+          retryAfterSec: args.retryAfterSec,
+          reason: args.reason,
+          cleared: Boolean(args.cleared),
+        },
+      });
+      return toolResult(data, { text: `Routing updated: ${data.routing?.mode || 'balanced'}.` });
     },
   },
   {

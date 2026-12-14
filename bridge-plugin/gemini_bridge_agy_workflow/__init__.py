@@ -23,9 +23,9 @@ TOOLS = {
     "agy_workflow_claim_lease",
 }
 DEFAULT_ROLE_CHARTER = (
-    "Web plans, reviews, and makes light edits; AGY executes heavy work and orchestrates. "
-    "Keep normal replies <=500 chars and review replies <=1500 chars. Set needs_reply=false "
-    "only for terminal/no-reply notices; otherwise wait for a reply before continuing."
+    "Web leads planning/review/coding (no rigid cap, keep ~10% headroom; lease first). "
+    "AGY handles iterative debug, heavy builds/tests, parallel work & restricted dirs. "
+    "Follow Hub routing (balanced/web_heavy/agy_heavy/conserve). Normal <=500, reports <=1500; needs_reply=false for notices."
 )
 
 
@@ -214,6 +214,8 @@ def _status(ctx, project, thread_id, chat_path, include_inbox):
         query["webChatPath"] = chat_path
     state = _sanitize(_request("/api/state", query=query))
     result = {"project": name, "state": state, "roleCharter": _role_charter(state)}
+    if isinstance(state, dict) and isinstance(state.get("routing"), dict):
+        result["routing"] = state["routing"]
     if include_inbox and not (isinstance(state, dict) and "inbox" in state):
         result["inbox"] = _request(
             "/api/messages/inbox",

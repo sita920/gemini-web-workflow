@@ -4,6 +4,28 @@ const WORKFLOW_ORIGIN = "https://gemini.google.com";
 const ext = globalThis.browser ?? globalThis.chrome;
 
 let configPromise = null;
+let shellHashPromise = null;
+
+async function loadedShellHash() {
+  if (!shellHashPromise) {
+    shellHashPromise = (async () => {
+      try {
+        const [r1, r2] = await Promise.all([
+          fetch(ext.runtime.getURL("workflow_relay.js"), { cache: "no-store" }),
+          fetch(ext.runtime.getURL("workflow_bg_bridge.js"), { cache: "no-store" }),
+        ]);
+        if (!r1.ok || !r2.ok) return "";
+        const norm = (s) => String(s || "").replace(/\r\n/g, "\n");
+        const combined = `${norm(await r1.text())}\n${norm(await r2.text())}`;
+        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(combined));
+        return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 12);
+      } catch {
+        return "";
+      }
+    })();
+  }
+  return shellHashPromise;
+}
 
 function allowedSender(sender) {
   try {
@@ -36,7 +58,7 @@ async function workflowConfig() {
   return configPromise;
 }
 
-async function hubRequest(path, { method = "GET", body } = {}) {
+async function hubRequest(path, { method = "GET", body, _retried = false } = {}) {
   const config = await workflowConfig();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 7000);
@@ -52,6 +74,10 @@ async function hubRequest(path, { method = "GET", body } = {}) {
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
+    if (response.status === 401 && !_retried) {
+      configPromise = null;
+      return hubRequest(path, { method, body, _retried: true });
+    }
     const text = await response.text();
     let data = {};
     if (text) {
@@ -109,7 +135,17 @@ async function handleWorkflowMessage(message) {
         limit: compact ? (message.limit ?? 5) : message.limit,
         maxBodyChars: compact ? (message.maxBodyChars ?? 800) : message.maxBodyChars,
       });
-      return hubRequest(`/api/state${query}`);
+      const [data, shellHash] = await Promise.all([hubRequest(`/api/state${query}`), loadedShellHash()]);
+      if (data && typeof data === "object" && !Array.isArray(data) && shellHash) {
+        return { ...data, loadedShellHash: shellHash };
+      }
+      return data;
+    }
+    case "reload_extension": {
+      setTimeout(() => {
+        try { ext?.runtime?.reload?.(); } catch { /* ignore */ }
+      }, 120);
+      return { ok: true, reloading: true };
     }
     case "ack": {
       const ids = Array.isArray(message.messageIds)

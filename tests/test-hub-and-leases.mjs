@@ -34,7 +34,7 @@ for (const bad of ['', '.', '..', '/', 'c:', 'c:/']) {
 }
 assert.equal(resolveLeasePath('src/App', 'C:\\Repo'), 'c:/repo/src/app');
 
-const store = new WorkflowStore({ dataDir, bridgeMemoryDir: bridgeDir });
+const store = new WorkflowStore({ dataDir, bridgeMemoryDir: bridgeDir, agySnapshotPath: join(root, 'no-agy-snapshot.json') });
 const server = createHubServer({ store, token: TOKEN });
 await new Promise((resolvePromise, reject) => {
   server.once('error', reject);
@@ -337,6 +337,12 @@ try {
   assert.equal(compact.json.tasks, undefined);
   assert.equal(compact.json.roleCharter, DEFAULT_ROLE_CHARTER);
   assert.equal(compact.json.charterHash, CHARTER_HASH);
+  assert.equal(typeof compact.json.webMountHash, 'string');
+  assert.equal(compact.json.webMountHash.length, 12);
+  assert.equal(compact.json.relayPolicy.charterHash, CHARTER_HASH);
+  assert.ok(Array.isArray(compact.json.relayPolicy.noReplyKinds));
+  assert.equal(compact.json.relayPolicy.idleMs, 2500);
+  assert.equal(compact.json.routing.mode, 'balanced');
   assert.equal(JSON.stringify(compact.json).includes('csrfToken'), false);
   assert.equal(compact.json.threads[0].proposal, undefined);
   assert.equal(compact.json.threads[0].charterHash, CHARTER_HASH);
@@ -347,6 +353,51 @@ try {
   assert.ok(bigInboxItem);
   assert.equal(bigInboxItem.truncated, true);
   assert.ok(bigInboxItem.body.length <= 800);
+  assert.equal(typeof bigInboxItem.renderedReceipt, 'string');
+  assert.ok(bigInboxItem.renderedReceipt.length <= 2400);
+  assert.match(bigInboxItem.renderedReceipt, /\[Antigravity 回执\]/);
+
+  const quotaInitial = await api('/api/quota');
+  assert.equal(quotaInitial.status, 200);
+  assert.equal(quotaInitial.json.routing.mode, 'balanced');
+  const rateLimited = await api('/api/quota/signal', {
+    method: 'POST',
+    body: { side: 'agy', kind: 'rate_limit', retryAfterSec: 300, reason: 'HTTP 429 RESOURCE_EXHAUSTED' },
+  });
+  assert.equal(rateLimited.status, 200);
+  assert.equal(rateLimited.json.routing.mode, 'web_heavy');
+  assert.equal(rateLimited.json.routing.recommendedAgyModel, 'flash');
+  const clearedLimit = await api('/api/quota/signal', {
+    method: 'POST',
+    body: { side: 'agy', kind: 'clear', cleared: true },
+  });
+  assert.equal(clearedLimit.status, 200);
+  assert.equal(clearedLimit.json.routing.mode, 'balanced');
+
+  const snapPath = join(root, 'agy-snapshot.json');
+  writeFileSync(snapPath, JSON.stringify({
+    updatedAtMs: Date.now(),
+    runningCount: 0,
+    activeConversation: { cascadeId: 'c1', usedPct: 82.5, sessionCostUsd: 4.2, sessionAnomalyCount: 1 },
+  }));
+  const quotaStore = new WorkflowStore({
+    dataDir: join(root, 'quota-data'),
+    agySnapshotPath: snapPath,
+    routingThresholds: { web3hLimit: 2, web24hLimit: 10, agyHighContextPct: 75 },
+  });
+  const highCtxRouting = quotaStore.getRouting();
+  assert.equal(highCtxRouting.agy.usedPct, 82.5);
+  assert.match(highCtxRouting.highContextWarning, /82\.5%/);
+  writeFileSync(snapPath, JSON.stringify({
+    updatedAtMs: Date.now(),
+    runningCount: 0,
+    activeConversation: { cascadeId: 'c1', usedPct: 30, sessionCostUsd: 1.0, sessionAnomalyCount: 0 },
+  }));
+  quotaStore.recordWebActivity();
+  quotaStore.recordWebActivity();
+  assert.equal(quotaStore.getRouting().mode, 'agy_heavy');
+  quotaStore.recordAgyRateLimit({ retryAfterSec: 600, reason: '429' });
+  assert.equal(quotaStore.getRouting().mode, 'conserve');
 
   const linkedHandshake = await api('/api/threads/handshake', {
     method: 'POST',

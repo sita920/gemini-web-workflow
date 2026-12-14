@@ -10,7 +10,15 @@ import {
   CHARTER_HASH,
   inferNeedsReply,
   buildRoleBrief,
+  renderReceipt,
+  buildRelayPolicy,
 } from './protocol.mjs';
+import {
+  readAgyMonitorSnapshot,
+  pruneBurnTimestamps,
+  evaluateRouting,
+  computeWebMountHash,
+} from './quota.mjs';
 
 export const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_DATA_DIR = join(PLUGIN_ROOT, '.data');
@@ -70,6 +78,11 @@ function freshState() {
     tasks: [],
     leases: [],
     lsRegistration: null,
+    quota: {
+      agyRateLimitedUntil: null,
+      agyRateLimitReason: '',
+      webBurnTimestamps: [],
+    },
     createdAt: nowIso(),
     updatedAt: nowIso(),
   };
@@ -165,6 +178,8 @@ export class WorkflowStore {
     this.stateFile = join(this.dataDir, 'workflow-state.json');
     this.eventsFile = join(this.dataDir, 'events.jsonl');
     this.bridgeMemoryDir = options.bridgeMemoryDir || process.env.GEMINI_WEB_WORKFLOW_BRIDGE_MEMORY_DIR || DEFAULT_BRIDGE_MEMORY_DIR;
+    this.agySnapshotPath = options.agySnapshotPath || '';
+    this.routingThresholds = options.routingThresholds || null;
     this.state = this.load();
   }
 
@@ -214,6 +229,11 @@ export class WorkflowStore {
       tasks: asArray(parsed?.tasks),
       leases: asArray(parsed?.leases),
       lsRegistration,
+      quota: {
+        agyRateLimitedUntil: parsed?.quota?.agyRateLimitedUntil || null,
+        agyRateLimitReason: String(parsed?.quota?.agyRateLimitReason || ''),
+        webBurnTimestamps: pruneBurnTimestamps(parsed?.quota?.webBurnTimestamps),
+      },
     };
   }
 
@@ -461,6 +481,7 @@ export class WorkflowStore {
         thread.lastAutoRelayAt = null;
       }
     }
+    if (message.from === 'web') this.recordWebActivity(Date.now(), false);
     this.save();
     this.event('message.sent', { messageId: message.id, threadId: message.threadId, from: message.from, to: message.to, kind: message.kind });
     return message;
@@ -564,6 +585,7 @@ export class WorkflowStore {
       expiresAt,
     };
     this.state.leases.push(lease);
+    if (lease.owner === 'web') this.recordWebActivity(Date.now(), false);
     this.save();
     this.event('lease.claimed', { leaseId: lease.id, owner: lease.owner, threadId: lease.threadId, paths: wanted });
     return { ok: true, conflicts: [], lease: { ...clone(lease), leaseId: lease.id }, leases: [{ ...clone(lease), leaseId: lease.id }] };
@@ -737,8 +759,55 @@ export class WorkflowStore {
     };
   }
 
+  recordWebActivity(now = Date.now(), persist = true) {
+    if (!this.state.quota) {
+      this.state.quota = { agyRateLimitedUntil: null, agyRateLimitReason: '', webBurnTimestamps: [] };
+    }
+    const list = pruneBurnTimestamps(this.state.quota.webBurnTimestamps, now);
+    list.push(now);
+    this.state.quota.webBurnTimestamps = pruneBurnTimestamps(list, now);
+    if (persist) this.save();
+  }
+
+  recordAgyRateLimit({ retryAfterSec = 1800, reason = 'rate_limit', cleared = false } = {}, now = Date.now()) {
+    if (!this.state.quota) {
+      this.state.quota = { agyRateLimitedUntil: null, agyRateLimitReason: '', webBurnTimestamps: [] };
+    }
+    if (cleared) {
+      this.state.quota.agyRateLimitedUntil = null;
+      this.state.quota.agyRateLimitReason = '';
+    } else {
+      const sec = Math.min(7200, Math.max(60, Number(retryAfterSec) || 1800));
+      this.state.quota.agyRateLimitedUntil = new Date(now + sec * 1000).toISOString();
+      this.state.quota.agyRateLimitReason = String(reason || 'rate_limit').slice(0, 200);
+    }
+    this.save();
+    this.event('quota.agy_rate_limit', {
+      cleared: Boolean(cleared),
+      until: this.state.quota.agyRateLimitedUntil,
+      reason: this.state.quota.agyRateLimitReason,
+    });
+    return this.getRouting(now);
+  }
+
+  getRouting(now = Date.now()) {
+    if (!this.state.quota) {
+      this.state.quota = { agyRateLimitedUntil: null, agyRateLimitReason: '', webBurnTimestamps: [] };
+    }
+    const snapshot = readAgyMonitorSnapshot(this.agySnapshotPath, now);
+    return evaluateRouting({
+      quotaState: this.state.quota,
+      snapshot,
+      now,
+      thresholds: this.routingThresholds,
+    });
+  }
+
   snapshot(options = {}) {
     const activeLeases = this.activeLeases();
+    const routing = this.getRouting();
+    const relayPolicy = buildRelayPolicy(routing);
+    const webMountHash = computeWebMountHash(this.pluginRoot);
     const registration = this.state.lsRegistration ? {
       lsAddress: this.state.lsRegistration.lsAddress || '',
       csrfHash: this.state.lsRegistration.csrfHash || '',
@@ -753,6 +822,9 @@ export class WorkflowStore {
       hubOnline: true,
       roleCharter: DEFAULT_ROLE_CHARTER,
       charterHash: CHARTER_HASH,
+      routing,
+      relayPolicy,
+      webMountHash,
       lsConnected: Boolean(this.state.lsRegistration?.lsAddress),
       lsRegistration: registration,
       threads: options.view === 'compact' ? this.state.threads.map((thread) => this.compactThread(thread)) : this.state.threads.map(publicThread),
@@ -773,7 +845,13 @@ export class WorkflowStore {
       result.inbox = allUnread.slice(-limit).map((message) => {
         const bodyLength = String(message.body || '').length;
         const truncated = maxBodyChars > 0 && bodyLength > maxBodyChars;
-        return { ...message, body: truncated ? message.body.slice(0, maxBodyChars) : message.body, truncated, bodyLength };
+        return {
+          ...message,
+          body: truncated ? message.body.slice(0, maxBodyChars) : message.body,
+          truncated,
+          bodyLength,
+          ...(inboxFilter.to === 'web' ? { renderedReceipt: renderReceipt(message) } : {}),
+        };
       });
     } else {
       result.recentMessages = this.recentMessages(50);

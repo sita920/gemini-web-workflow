@@ -170,10 +170,14 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
 
   const BRIEFED_PATHS_KEY = "gww_briefed_paths_v1";
   const NO_REPLY_KINDS = new Set(["fyi", "ack", "progress", "closed"]);
-  const CHARTER_LINE = "[分工与回传规则] Web:架构/审阅+快修(<=3文件<=150行,改前租约); AGY:重度开发/构建测试。正文<=500字(报告<=1500字); 终态/needsReply=false/纯收到禁往返。";
+  const CHARTER_LINE = "[分工与路由] Web主力开发不设死板行数(留~10%冗余,改前租约); AGY专攻排障/构建/并行/受限目录; 随额度/负载动态倾斜。正文≤500字(报告≤1500字); 终态/needsReply=false/礼貌应答禁往返。";
 
-  function isNoReply(message) {
-    return message?.needsReply === false || NO_REPLY_KINDS.has(String(message?.kind || "").toLowerCase());
+  function isNoReply(message, policy = null) {
+    if (message?.needsReply === false) return true;
+    const kinds = Array.isArray(policy?.noReplyKinds) && policy.noReplyKinds.length
+      ? policy.noReplyKinds
+      : [...NO_REPLY_KINDS];
+    return kinds.includes(String(message?.kind || "").toLowerCase());
   }
 
   function loadBriefedPaths() {
@@ -277,6 +281,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
             <button class="primary" data-action="send">填入并发送</button>
             <button data-action="auto">全自动接力：关</button>
             <button class="danger" data-action="stop">熔断</button>
+            <button data-action="reload" id="btn-reload" style="display:none">更新壳·重载扩展</button>
           </div>
           <div class="err" id="error"></div>
         </div>
@@ -300,6 +305,10 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       dispatchedIds: new Set(),
       autoSending: false,
       polling: false,
+      relayPolicy: null,
+      routing: null,
+      webMountHash: "",
+      loadedShellHash: "",
       briefedPaths: new Set(loadBriefedPaths()),
     };
 
@@ -308,16 +317,28 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     const autoCountOf = (thread) => Number(thread?.autoRelayCount || 0);
     const autoMaxOf = () => Math.max(0, Number(state.settings.autoRelayMaxTurns || 0));
     const cooldownMs = () => Math.max(5, Number(state.settings.autoRelayCooldownSec || 15)) * 1000;
+    const idleMs = () => Math.max(1000, Number(state.relayPolicy?.idleMs || 2500));
+
+    function briefKey() {
+      const path = location.pathname || "/";
+      const hash = String(state.relayPolicy?.charterHash || "default");
+      return `${path}@${hash}`;
+    }
 
     function briefPrefix() {
-      const path = location.pathname || "/";
-      return state.briefedPaths.has(path) ? "" : `${CHARTER_LINE}\n`;
+      const line = String(state.relayPolicy?.charterLine || CHARTER_LINE).trim();
+      if (!line) return "";
+      const key = briefKey();
+      return state.briefedPaths.has(key) ? "" : `${line}\n`;
     }
 
     function markBriefed() {
-      const path = location.pathname || "/";
-      if (state.briefedPaths.has(path)) return;
-      state.briefedPaths.add(path);
+      const key = briefKey();
+      if (state.briefedPaths.has(key)) return;
+      state.briefedPaths.add(key);
+      if (state.briefedPaths.size > 60) {
+        state.briefedPaths = new Set([...state.briefedPaths].slice(-30));
+      }
       saveBriefedPaths(state.briefedPaths);
     }
 
@@ -345,6 +366,11 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     }
 
     function receiptText(message) {
+      const maxChars = Math.max(200, Number(state.relayPolicy?.receiptMaxChars || 2400));
+      const serverRendered = typeof message?.renderedReceipt === "string" ? message.renderedReceipt.trim() : "";
+      if (serverRendered) {
+        return capReceipt(`${briefPrefix()}${serverRendered}`, maxChars);
+      }
       const title = String(message?.title || message?.kind || "Antigravity 回执");
       const body = textOf(message) || "(无正文)";
       const lines = [`[Antigravity 回执] ${title}`, body];
@@ -365,7 +391,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
           lines.push(`${label}：${rendered}`);
         }
       }
-      return capReceipt(`${briefPrefix()}${lines.join("\n")}`, 2400);
+      return capReceipt(`${briefPrefix()}${lines.join("\n")}`, maxChars);
     }
 
     function fingerprint(message) {
@@ -390,10 +416,15 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         : "尚未握手：请在 Bridge 面板创建/连接工作流线程";
       const count = autoCountOf(state.thread);
       const max = autoMaxOf();
+      const routingLabel = state.relayPolicy?.routingLabel || state.routing?.label || "";
+      const agyPct = state.routing?.agy?.available && state.routing?.agy?.usedPct !== null
+        ? ` · AGY ${state.routing.agy.usedPct}%`
+        : "";
       $("meta").innerHTML = `
         <span>自动接力：${state.settings.autoRelayEnabled ? "开" : "关"}</span>
         <span>轮次：${count}/${max || 0}</span>
-        <span>冷却：${Math.max(5, Number(state.settings.autoRelayCooldownSec || 15))}s</span>`;
+        <span>冷却：${Math.max(5, Number(state.settings.autoRelayCooldownSec || 15))}s</span>
+        ${routingLabel ? `<span>路由：${esc(routingLabel)}${esc(agyPct)}</span>` : ""}`;
       const leases = state.leases.slice(0, 6);
       $("leases").innerHTML = leases.length
         ? `<div class="muted">活跃文件租约</div>${leases.map((lease) => {
@@ -407,7 +438,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       if (latest) {
         const kind = String(latest.kind || latest.title || "回执");
         const unread = latest.unread !== false;
-        const noReply = isNoReply(latest);
+        const noReply = isNoReply(latest, state.relayPolicy);
         $("card").innerHTML = `
           <div class="card">
             <h4>${esc(kind)}${noReply ? '<span class="no-reply">无需回复</span>' : ""}${unread ? " · 待处理" : ""}</h4>
@@ -422,6 +453,11 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       if (autoButton) {
         autoButton.textContent = `全自动接力：${state.settings.autoRelayEnabled ? "开" : "关"}`;
         autoButton.classList.toggle("active", Boolean(state.settings.autoRelayEnabled));
+      }
+      const reloadBtn = $("btn-reload");
+      if (reloadBtn) {
+        const shellOutdated = Boolean(state.loadedShellHash && state.webMountHash && state.loadedShellHash !== state.webMountHash);
+        reloadBtn.style.display = shellOutdated ? "" : "none";
       }
       wrap.classList.toggle("open", Boolean(state.open));
       const stopButton = shadow.querySelector('button[data-action="stop"]');
@@ -460,6 +496,10 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         const snapshot = stateReply?.state ?? stateReply?.data ?? stateReply ?? {};
         state.stateData = snapshot;
         state.settings = { ...DEFAULT_SETTINGS, ...(snapshot.settings || stateReply?.settings || {}) };
+        state.relayPolicy = snapshot.relayPolicy || null;
+        state.routing = snapshot.routing || null;
+        state.webMountHash = String(snapshot.webMountHash || "");
+        if (stateReply?.loadedShellHash) state.loadedShellHash = String(stateReply.loadedShellHash);
         const thread = chooseThread(snapshot);
         state.thread = thread;
         state.threadId = threadIdOf(thread) || state.threadId;
@@ -539,7 +579,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       if (!state.connected || !state.threadId) return;
       if (!state.settings.autoRelayEnabled || state.settings.emergencyStopped) return;
       if (state.autoSending) return;
-      const autoLatest = [...state.inbox].reverse().find((item) => !isNoReply(item)) || null;
+      const autoLatest = [...state.inbox].reverse().find((item) => !isNoReply(item, state.relayPolicy)) || null;
       if (!autoLatest) return;
       const max = autoMaxOf();
       if (max <= 0 || autoCountOf(state.thread) >= max) return;
@@ -548,7 +588,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         return;
       }
       if (!state.idleSince) state.idleSince = Date.now();
-      if (Date.now() - state.idleSince < 2500) return;
+      if (Date.now() - state.idleSince < idleMs()) return;
       if (Date.now() - state.lastAutoSendAt < cooldownMs()) return;
       const latest = autoLatest;
       const messageId = String(latest?.id || "");
@@ -632,6 +672,12 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       if (action === "send") fillAndMaybeSend(true);
       if (action === "auto") setAutoRelay(!state.settings.autoRelayEnabled);
       if (action === "stop") emergencyStop();
+      if (action === "reload") {
+        runtimeSend({ channel: WORKFLOW_CHANNEL, op: "reload_extension" }).catch((error) => {
+          state.error = error?.message || String(error);
+          render();
+        });
+      }
       if (action === "ack") ack(target.getAttribute("data-id"), false).catch((error) => {
         state.error = error?.message || String(error);
         render();

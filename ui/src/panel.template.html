@@ -69,6 +69,12 @@ button{cursor:pointer}
 .pill.off{color:var(--bad)}
 .pill.off::before{background:var(--bad)}
 .pill.muted::before{background:var(--warn)}
+.pill.routing{gap:4px}
+.pill.routing::before{display:none}
+.pill.routing.on{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 30%,var(--line));background:color-mix(in srgb,var(--ok) 7%,var(--bg-soft))}
+.pill.routing.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 45%,var(--line));background:color-mix(in srgb,var(--warn) 10%,var(--bg-soft))}
+.route-sep{opacity:.45}
+.route-warn{margin-left:2px;padding:0 5px;border-radius:6px;background:color-mix(in srgb,var(--bad) 15%,transparent);color:var(--bad);font-size:10px;font-weight:800}
 .top-actions{display:flex;gap:6px;flex:0 0 auto}
 .btn{
   display:inline-flex;align-items:center;justify-content:center;gap:5px;
@@ -229,6 +235,7 @@ input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
       <span class="pill muted" id="pill-bridge" title="浏览器扩展 Bridge">Bridge 检测中</span>
       <span class="pill muted" id="pill-ls" title="Language Server 连接">LS 检测中</span>
       <span class="pill muted" id="pill-surface" title="宿主视图">视图检测中</span>
+      <span class="pill routing muted" id="pill-routing" title="智能路由状态">路由检测中</span>
     </div>
     <div class="top-actions">
       <button id="btn-link" class="btn btn-primary" type="button" hidden title="把当前对话绑定到选中线程">联通当前对话</button>
@@ -341,7 +348,7 @@ input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
   </main>
 
   <footer class="foot">
-    <span>SEP-1865 · MCP Apps</span>
+    <span>SEP-1865 · MCP Apps · panel v0.3.0</span>
     <span id="conn-state">○ 正在连接</span>
     <span id="last-updated">尚未同步</span>
     <span id="build-stamp">__BUILD_STAMP__</span>

@@ -14,6 +14,7 @@ const TOKEN = 'c'.repeat(64);
 const root = mkdtempSync(join(tmpdir(), 'gww-mcp-test-'));
 const dataDir = join(root, 'data');
 const TEST_CSRF = ['unit', 'test', 'csrf'].join('-');
+process.env.GEMINI_WEB_WORKFLOW_AGY_SNAPSHOT = join(root, 'no-agy-snapshot.json');
 mkdirSync(dataDir, { recursive: true });
 
 const server = createHubServer({ dataDir, token: TOKEN });
@@ -252,7 +253,8 @@ try {
   assert.match(linkedHook.injectSteps[0].systemMessage.systemMessage, /soft lease/i);
   assert.equal(linkedHook.terminationBehavior, '');
   const briefFile = join(dataDir, '.hook-brief-state.json');
-  assert.equal(JSON.parse(readFileSync(briefFile, 'utf-8'))['conv-hook-1'], CHARTER_HASH);
+  const briefEntry = JSON.parse(readFileSync(briefFile, 'utf-8'))['conv-hook-1'];
+  assert.equal(typeof briefEntry === 'string' ? briefEntry : briefEntry?.charter, CHARTER_HASH);
   const linkedSecond = await runHook({ conversationId: 'conv-hook-1', artifactDirectoryPath: root });
   assert.doesNotMatch(linkedSecond.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW CHARTER/);
   assert.deepEqual(await runPortableHook({ conversationId: 'conv-unlinked', artifactDirectoryPath: root }), {});
@@ -277,6 +279,7 @@ try {
     'workflow_claim_lease',
     'workflow_release_lease',
     'workflow_complete_task',
+    'workflow_report_rate_limit',
     'app_get_snapshot',
     'app_update_settings',
     'app_toggle_emergency_stop',
@@ -325,10 +328,22 @@ try {
   assert.ok(Array.isArray(status.content));
   assert.equal(status.content[0].type, 'text');
   assert.equal(status.structuredContent.ok, true);
+  assert.equal(status.structuredContent.routing.mode, 'balanced');
   assert.ok(status.structuredContent.threads.some((thread) => thread.id === threadId));
   assert.equal(status.structuredContent.recentMessages, undefined);
   assert.equal(status.structuredContent.tasks, undefined);
   assert.ok('inbox' in status.structuredContent);
+
+  const reported429 = await rpc.request('tools/call', {
+    name: 'workflow_report_rate_limit',
+    arguments: { retryAfterSec: 180, reason: '429 test' },
+  });
+  assert.equal(reported429.structuredContent.routing.mode, 'web_heavy');
+  const cleared429 = await rpc.request('tools/call', {
+    name: 'workflow_report_rate_limit',
+    arguments: { cleared: true },
+  });
+  assert.equal(cleared429.structuredContent.routing.mode, 'balanced');
 
   const bigBody = 'b'.repeat(5000);
   const bigSent = await api('/api/messages/send', {
@@ -377,6 +392,12 @@ try {
   const reinjected = await runHook({ conversationId: 'conv-hook-1', artifactDirectoryPath: root });
   assert.match(reinjected.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW CHARTER/);
   assert.deepEqual(await runHook({ conversationId: 'conv-hook-1', artifactDirectoryPath: root }), {});
+  await api('/api/quota/signal', { method: 'POST', body: { side: 'agy', kind: 'rate_limit', retryAfterSec: 300, reason: '429 hook test' } });
+  const routingHook = await runHook({ conversationId: 'conv-hook-1', artifactDirectoryPath: root });
+  assert.match(routingHook.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW ROUTING/);
+  assert.match(routingHook.injectSteps[0].systemMessage.systemMessage, /web_heavy/);
+  assert.deepEqual(await runHook({ conversationId: 'conv-hook-1', artifactDirectoryPath: root }), {});
+  await api('/api/quota/signal', { method: 'POST', body: { side: 'agy', kind: 'clear', cleared: true } });
 
   console.log('test-mcp-and-hook: PASS');
 } finally {

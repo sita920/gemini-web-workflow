@@ -311,14 +311,44 @@ function Remove-MarkerLine([string]$Path, [string]$Marker) {
     [System.IO.File]::WriteAllText($Path, ($lines -join "`r`n").TrimEnd() + "`r`n", $Utf8)
 }
 
+function Test-FileContentSame([string]$PathA, [string]$PathB) {
+    if (-not (Test-Path -LiteralPath $PathA) -or -not (Test-Path -LiteralPath $PathB)) { return $false }
+    return (Get-FileHash -LiteralPath $PathA -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $PathB -Algorithm SHA256).Hash
+}
+
 function Install-WebMount($runtime) {
     if (-not (Test-Path -LiteralPath $ExtensionDir)) { throw "Gemini Bridge extension dir not found: $ExtensionDir" }
-    Copy-Item -LiteralPath (Join-Path $WebMountDir "workflow_relay.js") -Destination (Join-Path $ExtensionDir "workflow_relay.js") -Force
-    Copy-Item -LiteralPath (Join-Path $WebMountDir "workflow_bg_bridge.js") -Destination (Join-Path $ExtensionDir "workflow_bg_bridge.js") -Force
-    Write-JsonFile (Join-Path $ExtensionDir "workflow_config.json") ([ordered]@{ port = [int]$runtime.port; token = [string]$runtime.token })
+    $shellChanged = $false
+    foreach ($name in "workflow_relay.js", "workflow_bg_bridge.js") {
+        $src = Join-Path $WebMountDir $name
+        $dst = Join-Path $ExtensionDir $name
+        if (-not (Test-FileContentSame $src $dst)) {
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+            $shellChanged = $true
+        }
+    }
+    $cfgPath = Join-Path $ExtensionDir "workflow_config.json"
+    $cfgObj = [ordered]@{ port = [int]$runtime.port; token = [string]$runtime.token }
+    $cfgText = ($cfgObj | ConvertTo-Json -Depth 10) + [Environment]::NewLine
+    $existingCfg = if (Test-Path -LiteralPath $cfgPath) { [System.IO.File]::ReadAllText($cfgPath) } else { "" }
+    if ($existingCfg -ne $cfgText) {
+        [System.IO.File]::WriteAllText($cfgPath, $cfgText, $Utf8)
+    }
+    $manifestPath = Join-Path $ExtensionDir "manifest.json"
+    $manifestBefore = if (Test-Path -LiteralPath $manifestPath) { (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash } else { "" }
     Update-Manifest -Port ([int]$runtime.port)
-    Add-MarkerLine (Join-Path $ExtensionDir "background.js") $ImportMarker $ImportLine
-    Add-MarkerLine (Join-Path $ExtensionDir "content_boot.js") $RelayMarker $RelayLine -Append
+    $manifestAfter = if (Test-Path -LiteralPath $manifestPath) { (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash } else { "" }
+    if ($manifestBefore -ne $manifestAfter) { $shellChanged = $true }
+    $bgPath = Join-Path $ExtensionDir "background.js"
+    $bootPath = Join-Path $ExtensionDir "content_boot.js"
+    $bgBefore = if (Test-Path -LiteralPath $bgPath) { [System.IO.File]::ReadAllText($bgPath) } else { "" }
+    $bootBefore = if (Test-Path -LiteralPath $bootPath) { [System.IO.File]::ReadAllText($bootPath) } else { "" }
+    Add-MarkerLine $bgPath $ImportMarker $ImportLine
+    Add-MarkerLine $bootPath $RelayMarker $RelayLine -Append
+    if ($bgBefore -ne [System.IO.File]::ReadAllText($bgPath) -or $bootBefore -ne [System.IO.File]::ReadAllText($bootPath)) {
+        $shellChanged = $true
+    }
+    return $shellChanged
 }
 
 function Uninstall-WebMount {
@@ -362,8 +392,12 @@ Start-BridgeDetached
 Restore-PolicyGrants
 
 Write-Host "[4/5] Installing extension relay and config..."
-Install-WebMount $runtime
+$shellChanged = Install-WebMount $runtime
 
 Write-Host "[5/5] Completed."
-Write-Host "Reload the Gemini Bridge extension (chrome://extensions), then reload Gemini Web."
+if ($shellChanged) {
+    Write-Host "Extension shell updated: click '更新壳·重载扩展' in the Gemini Web capsule (or reload at chrome://extensions)."
+} else {
+    Write-Host "Extension shell unchanged: NO browser extension reload needed."
+}
 Write-Host "Hub: http://$($runtime.host):$($runtime.port)  Bridge: http://127.0.0.1:$BridgePort"
