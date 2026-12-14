@@ -44,6 +44,18 @@ assert.equal(redux.pct5h, 50);
 assert.equal(redux.pctWeekly, 60);
 assert.equal(redux.reset5hAt, '2026-01-03T00:00:00.000Z');
 assert.equal(redux.source, 'agy_redux');
+const geminiPool = normalizeReduxQuota({ groups: [
+  { displayName: 'Gemini Models', buckets: [
+    { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.5691807, resetTime: '2026-01-05T00:00:00.000Z' },
+    { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.63254213, resetTime: '2026-01-06T00:00:00.000Z' },
+  ] },
+  { displayName: 'Claude and GPT models', buckets: [
+    { bucketId: '3p-5h', window: '5h', remainingFraction: 1, resetTime: null },
+    { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 0, resetTime: '2026-01-07T00:00:00.000Z' },
+  ] },
+] });
+assert.equal(geminiPool.pct5h, 56.9);
+assert.equal(geminiPool.pctWeekly, 63.3);
 assert.equal(normalizeReduxQuota({ groups: [] }).ok, false);
 assert.equal(normalizeReduxQuota({ ok: false, reason: 'cold' }).ok, false);
 resetAgyQuotaReaderCache();
@@ -506,6 +518,20 @@ try {
   assert.equal(quotaStore.getRouting().mode, 'agy_heavy');
   quotaStore.recordAgyRateLimit({ retryAfterSec: 600, reason: '429' });
   assert.equal(quotaStore.getRouting().mode, 'conserve');
+
+  const costSnap = join(root, 'agy-cost-snapshot.json');
+  const costStore = new WorkflowStore({ dataDir: join(root, 'cost-data'), agySnapshotPath: costSnap });
+  costStore.calibrateQuota({ agy: { pct5h: 67, pctWeekly: 67, source: 'manual' } });
+  assert.equal(costStore.state.quota.agy.lastSnapshotCostUsd, null);
+  writeFileSync(costSnap, JSON.stringify({ updatedAtMs: Date.now(), activeConversation: { sessionCostUsd: 50 } }));
+  const firstCost = costStore.getRouting();
+  assert.equal(firstCost.agy.effectivePct, 67);
+  assert.equal(costStore.state.quota.agy.burn5h.length, 0);
+  writeFileSync(costSnap, JSON.stringify({ updatedAtMs: Date.now(), activeConversation: { sessionCostUsd: 52 } }));
+  const secondCost = costStore.getRouting();
+  assert.equal(secondCost.agy.pct5h, 67);
+  assert.equal(secondCost.agy.pctWeekly, 67);
+  assert.equal(secondCost.agy.effectivePct, 62);
 
   const linkedHandshake = await api('/api/threads/handshake', {
     method: 'POST',

@@ -56,8 +56,13 @@ export function normalizeReduxQuota(raw) {
         ? raw.data.groups
         : [];
   if (!groups.length) return { ok: false, reason: 'cold_or_empty' };
+  const groupText = (group) => `${group?.displayName || ''} ${group?.description || ''} ${(Array.isArray(group?.buckets) ? group.buckets : []).map((b) => `${b?.bucketId || ''} ${b?.displayName || ''} ${b?.description || ''}`).join(' ')}`.toLowerCase();
+  const isThirdParty = (group) => /claude|gpt|openai|anthropic|(?:^|[^a-z0-9])3p(?:[^a-z0-9]|$)/i.test(groupText(group));
+  const isGemini = (group) => /gemini|neon|carbon|hydrogen|orchestrator|argon/i.test(groupText(group)) && !isThirdParty(group);
+  const geminiGroups = groups.filter(isGemini);
+  const selectedGroups = geminiGroups.length ? geminiGroups : groups;
   const windows = { '5h': null, weekly: null };
-  for (const group of groups) {
+  for (const group of selectedGroups) {
     const buckets = Array.isArray(group?.buckets) ? group.buckets : [];
     for (const bucket of buckets) {
       if (!bucket || typeof bucket !== 'object') continue;
@@ -115,20 +120,69 @@ export function discoverCdpPort() {
 
 const REDUX_QUOTA_EXPRESSION = `(() => {
   const isStore = (st) => { try { const s = st && st.getState && st.getState(); return !!(s && s.modelQuotaApi && s.modelQuotaApi.queries && typeof s.modelQuotaApi.queries === 'object'); } catch { return false; } };
+  const storeFromProps = (props) => {
+    if (!props || typeof props !== 'object') return null;
+    const candidates = [props.store, props.value && props.value.store, props.stateNode && props.stateNode.store];
+    for (const candidate of candidates) if (isStore(candidate)) return candidate;
+    return null;
+  };
+  const storeFromFiber = (fiber) => {
+    if (!fiber) return null;
+    let hit = storeFromProps(fiber.memoizedProps) || storeFromProps(fiber.pendingProps);
+    if (hit) return hit;
+    try {
+      for (let d = fiber.dependencies && fiber.dependencies.firstContext; d; d = d.next) {
+        hit = storeFromProps(d.memoizedValue);
+        if (hit) return hit;
+      }
+    } catch {}
+    return null;
+  };
   let store = null;
   try {
-    const anchors = document.querySelectorAll('[data-testid="new-conversation-button"],[data-testid="home-greeting"],[data-testid="agent-input-box"],[data-testid="conversation-view"]');
+    const anchors = document.querySelectorAll('[data-testid="new-conversation-button"],[data-testid="home-greeting"],[data-testid="agent-input-box"],[data-testid="conversation-view"],[data-testid="conversation-row-sidebar"]');
     for (const el of anchors) {
       const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
       let fiber = key ? el[key] : null;
-      for (let d = 0; fiber && d < 60; d += 1, fiber = fiber.return) {
-        const props = fiber.memoizedProps;
-        const candidate = props && (props.store || (props.value && props.value.store));
-        if (isStore(candidate)) { store = candidate; break; }
+      for (let depth = 0; fiber && depth < 60; depth += 1, fiber = fiber.return) {
+        store = storeFromFiber(fiber);
+        if (store) break;
       }
       if (store) break;
     }
   } catch {}
+  if (!store) {
+    const roots = [];
+    try { roots.push(document.getElementById('root'), document.querySelector('[data-reactroot]'), document.body, document.documentElement); } catch {}
+    for (const root of roots) {
+      if (!root || typeof root !== 'object') continue;
+      for (const key of Object.keys(root)) {
+        if (!key.startsWith('__reactFiber$') && !key.startsWith('__reactContainer$')) continue;
+        const value = root[key];
+        roots.push(value && value.current ? value.current : value);
+      }
+    }
+    const queue = roots.filter(Boolean);
+    const seen = new Set();
+    let visited = 0;
+    while (queue.length && visited < 800) {
+      const fiber = queue.shift();
+      if (!fiber || typeof fiber !== 'object' || seen.has(fiber)) continue;
+      seen.add(fiber);
+      visited += 1;
+      store = storeFromFiber(fiber);
+      if (store) break;
+      try {
+        if (fiber.child) queue.push(fiber.child);
+        if (fiber.sibling) queue.push(fiber.sibling);
+      } catch {}
+    }
+  }
+  if (!store) {
+    for (const name of ['__REDUX_STORE__', '__AG_STORE__', '__antigravityStore__', 'store']) {
+      try { if (isStore(window[name])) { store = window[name]; break; } } catch {}
+    }
+  }
   if (!store) return { ok: false, reason: 'redux_store_not_found' };
   try {
     const state = store.getState();
@@ -143,7 +197,26 @@ const REDUX_QUOTA_EXPRESSION = `(() => {
       const score = (exact ? 1e15 : 0) + Number(query.fulfilledTimeStamp || 0);
       if (score > best) { best = score; groups = query.data.groups; }
     }
-    return groups ? { ok: true, groups } : { ok: false, reason: 'cold_or_empty' };
+    if (!groups) return { ok: false, reason: 'cold_or_empty' };
+    const prim = (v) => typeof v === 'bigint' ? String(v) : typeof v === 'number' ? (Number.isFinite(v) ? v : null) : typeof v === 'string' ? v : null;
+    const iso = (v) => {
+      if (typeof v === 'string') return v;
+      if (v && typeof v === 'object' && Number.isFinite(Number(v.seconds))) return new Date(Number(v.seconds) * 1000).toISOString();
+      return null;
+    };
+    const projected = groups.slice(0, 32).map((group) => ({
+      displayName: typeof group?.displayName === 'string' ? group.displayName : '',
+      description: typeof group?.description === 'string' ? group.description : '',
+      buckets: Array.isArray(group?.buckets) ? group.buckets.slice(0, 32).map((bucket) => ({
+        window: typeof bucket?.window === 'string' ? bucket.window : '',
+        bucketId: typeof bucket?.bucketId === 'string' ? bucket.bucketId : '',
+        displayName: typeof bucket?.displayName === 'string' ? bucket.displayName : '',
+        description: typeof bucket?.description === 'string' ? bucket.description : '',
+        remainingFraction: prim(bucket?.remainingFraction ?? bucket?.remaining?.remainingFraction ?? (bucket?.remaining?.case === 'remainingFraction' ? bucket?.remaining?.value : undefined)),
+        resetTime: iso(bucket?.resetTime ?? bucket?.resetAt),
+      })) : [],
+    }));
+    return { ok: true, groups: projected };
   } catch { return { ok: false, reason: 'redux_read_failed' }; }
 })()`;
 
@@ -200,7 +273,10 @@ async function readUncached(options = {}) {
     if (!response.ok) return { ok: false, reason: `cdp_http_${response.status}` };
     const targets = await response.json();
     const pages = Array.isArray(targets)
-      ? targets.filter((target) => target?.type === 'page' && target?.webSocketDebuggerUrl)
+      ? [
+        ...targets.filter((target) => target?.type === 'page' && target?.webSocketDebuggerUrl),
+        ...targets.filter((target) => (target?.type === 'iframe' || target?.type === 'webview') && target?.webSocketDebuggerUrl),
+      ]
       : [];
     if (!pages.length) return { ok: false, reason: 'cdp_page_not_found' };
     for (const target of pages) {

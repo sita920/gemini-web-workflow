@@ -857,6 +857,7 @@ export class WorkflowStore {
       if (values.source !== undefined && String(values.source || '').trim()) {
         target.source = String(values.source).trim();
       }
+      if (side === 'agy') target.lastSnapshotCostUsd = null;
       target.calibratedAt = nowIso();
       target.burn5h = [];
       target.burnWeekly = [];

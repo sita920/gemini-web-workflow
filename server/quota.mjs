@@ -285,7 +285,9 @@ export function applyAgySnapshotCost(quota, snapshot, now = Date.now()) {
   const current = Number(snapshot.sessionCostUsd);
   const last = quota.agy.lastSnapshotCostUsd;
   const lastNumber = last === null || last === undefined ? null : Number(last);
-  const delta = lastNumber === null ? current : current >= lastNumber ? current - lastNumber : current;
+  // First observation or a reset baseline anchors cost with zero burn. A lower
+  // cumulative cost means a new session; re-anchor without charging history.
+  const delta = lastNumber === null ? 0 : current >= lastNumber ? current - lastNumber : 0;
   if (delta > 0) {
     recordQuotaBurn(quota, 'agy', '5h', delta * (Number(process.env.GWW_AGY_COST_BURN_5H_PCT) || 2.5), now);
     recordQuotaBurn(quota, 'agy', 'weekly', delta * (Number(process.env.GWW_AGY_COST_BURN_WEEKLY_PCT) || 0.5), now);
