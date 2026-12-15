@@ -96,14 +96,23 @@ async function main(input) {
   const prevEntry = briefState[conversationId];
   const prevCharter = typeof prevEntry === 'string' ? prevEntry : prevEntry?.charter || '';
   const prevRouting = typeof prevEntry === 'object' && prevEntry ? String(prevEntry.routing || 'balanced') : 'balanced';
+  const prevThreadId = typeof prevEntry === 'object' && prevEntry ? String(prevEntry.threadId || '') : '';
+  const prevWebPath = typeof prevEntry === 'object' && prevEntry ? String(prevEntry.webChatPath || '') : '';
+  const currentWebPath = String(thread.webChatPath || '').trim();
   const routing = evaluateRouting({
     quotaState: state.quota || {},
     snapshot: readAgyMonitorSnapshot(),
   });
-  const needsCharter = prevCharter !== CHARTER_HASH;
+  const pairingChanged = Boolean(currentWebPath) && (prevThreadId !== thread.id || prevWebPath !== currentWebPath);
+  const needsCharter = prevCharter !== CHARTER_HASH || pairingChanged;
   const routingChanged = routing.mode !== prevRouting && routing.mode !== 'balanced';
   if (needsCharter || routingChanged || (prevRouting !== 'balanced' && routing.mode === 'balanced')) {
-    briefState[conversationId] = { charter: CHARTER_HASH, routing: routing.mode };
+    briefState[conversationId] = {
+      charter: CHARTER_HASH,
+      routing: routing.mode,
+      threadId: thread.id,
+      webChatPath: currentWebPath,
+    };
     saveBriefState(briefState);
   }
 
@@ -122,7 +131,12 @@ async function main(input) {
   if (!unread.length && !webLeases.length && !needsCharter && !routingChanged) return output({});
 
   const parts = [];
-  if (needsCharter) parts.push(`[WEB-WORKFLOW CHARTER] ${DEFAULT_ROLE_CHARTER}`);
+  if (needsCharter) {
+    parts.push(`[WEB-WORKFLOW CHARTER] ${DEFAULT_ROLE_CHARTER}`);
+    if (currentWebPath) {
+      parts.push(`[WEB-WORKFLOW PAIRED] This window is linked to Gemini Web (${currentWebPath}, thread ${thread.id}). Report completed work via workflow_complete_task or workflow_send_to_web (plain chat text is NOT auto-relayed to Web).`);
+    }
+  }
   if (routingChanged || (routing.mode !== 'balanced' && unread.length)) {
     parts.push(`[WEB-WORKFLOW ROUTING] [${routing.mode}] ${routing.hint}`);
   }

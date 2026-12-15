@@ -414,4 +414,12 @@ assert.equal(conflictRes.conflict, true);
 assert.equal(conflictRes.conflictSide, "web");
 assert.equal(conflictRes.existingThreadId, "th-existing");
 
+assert.equal(typeof relayContext.shouldAutoRelay, "function", "shouldAutoRelay must be exposed for tests");
+assert.equal(relayContext.shouldAutoRelay({ kind: "task_report", needsReply: false }), true, "task_report must still auto-relay when needsReply=false");
+assert.equal(relayContext.shouldAutoRelay({ kind: "task_report", needsReply: true }), true);
+assert.equal(relayContext.shouldAutoRelay({ kind: "fyi", needsReply: false }), false);
+assert.equal(relayContext.shouldAutoRelay({ kind: "progress" }), false);
+assert.equal(relayContext.shouldAutoRelay({ kind: "chat", needsReply: false }), false);
+assert.equal(relayContext.shouldAutoRelay({ kind: "question", needsReply: true }), true);
+
 console.log("✔ test-web-usage-sync: all assertions passed");

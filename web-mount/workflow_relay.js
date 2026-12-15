@@ -350,6 +350,15 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     return kinds.includes(String(message?.kind || "").toLowerCase());
   }
 
+  function shouldAutoRelay(message, policy = null) {
+    if (!message || typeof message !== "object") return false;
+    const kind = String(message.kind || "").toLowerCase();
+    // Task completion reports are AGY's deliverables to Web: always auto-relay even when
+    // needsReply=false (which only tells Web not to bounce a reply back to AGY).
+    if (kind === "task_report") return true;
+    return !isNoReply(message, policy);
+  }
+
   function loadBriefedPaths() {
     try {
       const raw = sessionStorage.getItem(BRIEFED_PATHS_KEY);
@@ -529,6 +538,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       lastAutoSendAt: 0,
       lastDispatchedHash: "",
       dispatchedIds: new Set(),
+      pendingAutoSend: null,
       autoSending: false,
       polling: false,
       relayPolicy: null,
@@ -625,8 +635,9 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       saveBriefedPaths(state.briefedPaths);
     }
 
-    function insertReceipt(message) {
-      const inserted = insertComposer(receiptText(message));
+    function insertReceipt(message, prebuiltText = "") {
+      const content = prebuiltText || receiptText(message);
+      const inserted = insertComposer(content);
       if (inserted) markBriefed();
       return inserted;
     }
@@ -650,9 +661,14 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
 
     function receiptText(message) {
       const maxChars = Math.max(200, Number(state.relayPolicy?.receiptMaxChars || 2400));
+      const terminalReport = String(message?.kind || "").toLowerCase() === "task_report" && message?.needsReply === false;
+      const withTerminalNote = (raw) => {
+        if (!terminalReport || /无需回复|原地闭环|无需往返/.test(raw)) return raw;
+        return `${raw}\n[终态回执：验收 PASS 请原地闭环，无需再向 AGY 往返回复]`;
+      };
       const serverRendered = typeof message?.renderedReceipt === "string" ? message.renderedReceipt.trim() : "";
       if (serverRendered) {
-        return capReceipt(`${briefPrefix()}${serverRendered}`, maxChars);
+        return capReceipt(`${briefPrefix()}${withTerminalNote(serverRendered)}`, maxChars);
       }
       const title = String(message?.title || message?.kind || "Antigravity 回执");
       const body = textOf(message) || "(无正文)";
@@ -674,7 +690,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
           lines.push(`${label}：${rendered}`);
         }
       }
-      return capReceipt(`${briefPrefix()}${lines.join("\n")}`, maxChars);
+      return capReceipt(`${briefPrefix()}${withTerminalNote(lines.join("\n"))}`, maxChars);
     }
 
     function fingerprint(message) {
@@ -1093,6 +1109,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       state.deleting = false;
       state.dispatchedIds.clear();
       state.lastDispatchedHash = "";
+      state.pendingAutoSend = null;
       return true;
     }
 
@@ -1227,8 +1244,11 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       if (normalizePath(state.thread.webChatPath) !== normalizePath(location.pathname)) return;
       if (!state.settings.autoRelayEnabled || state.settings.emergencyStopped) return;
       if (state.autoSending) return;
-      const autoLatest = [...state.inbox].reverse().find((item) => !isNoReply(item, state.relayPolicy)) || null;
-      if (!autoLatest) return;
+      const autoLatest = [...state.inbox].reverse().find((item) => shouldAutoRelay(item, state.relayPolicy)) || null;
+      if (!autoLatest) {
+        state.pendingAutoSend = null;
+        return;
+      }
       const max = autoMaxOf();
       if (max <= 0 || autoCountOf(state.thread) >= max) return;
       if (!isGeminiIdle()) {
@@ -1243,36 +1263,58 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       const hash = fingerprint(latest);
       if (messageId && state.dispatchedIds.has(messageId)) return;
       if (hash === state.lastDispatchedHash) return;
-      // Never overwrite a draft the user is typing.
-      if (!composerIsEmpty()) return;
+
+      const composer = findComposer();
+      if (!composer) return;
+      const currentComposerText = composerText(composer).trim();
+      const reusingPending = Boolean(
+        state.pendingAutoSend
+        && state.pendingAutoSend.id === messageId
+        && currentComposerText
+        && currentComposerText === state.pendingAutoSend.text.trim(),
+      );
+      // Never overwrite a draft the user is typing, but allow retrying our own pending auto-filled receipt.
+      if (!reusingPending && currentComposerText.length > 0) return;
+
       state.autoSending = true;
       try {
-        if (!insertReceipt(latest)) {
+        const payloadText = reusingPending ? state.pendingAutoSend.text : receiptText(latest);
+        if (!reusingPending && !insertReceipt(latest, payloadText)) {
           state.autoSending = false;
           return;
         }
-        state.lastAutoSendAt = Date.now();
-        state.lastDispatchedHash = hash;
-        if (messageId) state.dispatchedIds.add(messageId);
-        if (state.dispatchedIds.size > 200) {
-          state.dispatchedIds = new Set([...state.dispatchedIds].slice(-100));
-        }
-        setTimeout(() => {
-          if (!clickSend()) {
-            state.lastDispatchedHash = "";
-            if (messageId) state.dispatchedIds.delete(messageId);
-            state.autoSending = false;
+        state.pendingAutoSend = { id: messageId, hash, text: payloadText, ts: Date.now() };
+        const tryClickSend = (attempt) => {
+          if (clickSend()) {
+            state.pendingAutoSend = null;
+            state.lastAutoSendAt = Date.now();
+            state.lastDispatchedHash = hash;
+            if (messageId) state.dispatchedIds.add(messageId);
+            if (state.dispatchedIds.size > 200) {
+              state.dispatchedIds = new Set([...state.dispatchedIds].slice(-100));
+            }
+            ack(latest.id, true)
+              .catch((error) => {
+                state.error = error?.message || String(error);
+                render();
+              })
+              .finally(() => {
+                state.autoSending = false;
+              });
             return;
           }
-          ack(latest.id, true)
-            .catch((error) => {
-              state.error = error?.message || String(error);
-              render();
-            })
-            .finally(() => {
-              state.autoSending = false;
-            });
-        }, 220);
+          if (attempt < 7) {
+            const activeComposer = findComposer();
+            if (activeComposer && attempt === 1) {
+              activeComposer.dispatchEvent(new Event("input", { bubbles: true }));
+            }
+            setTimeout(() => tryClickSend(attempt + 1), 250);
+            return;
+          }
+          // Keep pendingAutoSend so the next poll or tab focus retries Send without composerIsEmpty deadlock.
+          state.autoSending = false;
+        };
+        setTimeout(() => tryClickSend(0), 220);
       } catch (error) {
         state.autoSending = false;
         state.error = error?.message || String(error);
@@ -1383,7 +1425,13 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         schedule();
       }, document.hidden ? 10000 : 3000);
     }
-    document.addEventListener("visibilitychange", schedule);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        poll().finally(schedule);
+      } else {
+        schedule();
+      }
+    });
     window.setInterval(() => {
       if (resetForPathChange()) {
         render();
@@ -1404,6 +1452,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
 
   mountWorkflowRelay();
   globalThis.mountWorkflowRelay = mountWorkflowRelay;
+  globalThis.shouldAutoRelay = shouldAutoRelay;
 }
 
 export { };

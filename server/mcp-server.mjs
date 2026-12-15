@@ -410,7 +410,7 @@ const tools = [
   },
   {
     name: 'workflow_complete_task',
-    description: 'Mark the current AGY task complete and deliver summary, diff, and verification to Web.',
+    description: 'Mark the current AGY task complete and auto-relay summary, diff, and verification to Web (task_report is always auto-relayed even when needsReply=false).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -423,7 +423,7 @@ const tools = [
         openQuestions: { type: 'string' },
         nextAction: { type: 'string' },
         releaseLeases: { type: 'boolean' },
-        needsReply: { type: 'boolean' },
+        needsReply: { type: 'boolean', description: 'Whether Web should reply back to AGY after reviewing (false still auto-relays the completion report to Web).' },
       },
       required: ['threadId', 'summary'],
       additionalProperties: false,

@@ -253,6 +253,7 @@ try {
   assert.ok(Array.isArray(linkedHook.injectSteps));
   assert.equal(linkedHook.injectSteps.length, 1);
   assert.match(linkedHook.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW CHARTER/);
+  assert.match(linkedHook.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW PAIRED/);
   assert.match(linkedHook.injectSteps[0].systemMessage.systemMessage, /Unread handoff/);
   assert.match(linkedHook.injectSteps[0].systemMessage.systemMessage, /soft lease/i);
   assert.equal(linkedHook.terminationBehavior, '');
@@ -261,6 +262,14 @@ try {
   assert.equal(typeof briefEntry === 'string' ? briefEntry : briefEntry?.charter, CHARTER_HASH);
   const linkedSecond = await runHook({ conversationId: 'conv-hook-1', artifactDirectoryPath: root });
   assert.doesNotMatch(linkedSecond.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW CHARTER/);
+  await api('/api/threads/bind-web', {
+    method: 'POST',
+    body: { threadId, webChatPath: '/app/repaired-web-tab', force: true },
+  });
+  const linkedAfterRebind = await runHook({ conversationId: 'conv-hook-1', artifactDirectoryPath: root });
+  assert.match(linkedAfterRebind.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW CHARTER/);
+  assert.match(linkedAfterRebind.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW PAIRED/);
+  assert.match(linkedAfterRebind.injectSteps[0].systemMessage.systemMessage, /\/app\/repaired-web-tab/);
   assert.deepEqual(await runPortableHook({ conversationId: 'conv-unlinked', artifactDirectoryPath: root }), {});
 
   rpc = startRpcClient({ ANTIGRAVITY_CONVERSATION_ID: 'conv-host-mcp' });
