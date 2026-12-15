@@ -23,9 +23,9 @@ TOOLS = {
     "agy_workflow_claim_lease",
 }
 DEFAULT_ROLE_CHARTER = (
-    "Web: plan/review/code in ~90% capability zone (no small/doc/light tasks to AGY; keep ~10% headroom; lease first). "
-    "AGY: iterative debug, heavy builds/tests, parallel & restricted dirs. "
-    "Follow Hub routing. <=500/<=1500 chars; needs_reply=false for notices."
+    "Web: plan/review & self-close in ~90% capability zone (docs/code/tests/routine git; no small tasks to AGY; ~10% headroom; lease first). "
+    "AGY: multi-round build/debug, parallel/heavy regressions, service restarts & restricted envs (may reject small tasks). "
+    "<=500/<=1500; no terminal ping-pong."
 )
 
 

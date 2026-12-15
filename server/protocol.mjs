@@ -3,10 +3,10 @@ import { createHash } from 'node:crypto';
 export const MAX_MESSAGE_BODY_CHARS = 8000;
 export const RECEIPT_MAX_CHARS = 2400;
 export const DEFAULT_IDLE_MS = 2500;
-export const DEFAULT_WEB_SCOPE = '架构/调研/审阅 + 自估能力90%安全区内自闭环改码与小活推库(严禁派小活，留~10%余量，改前check+claim_lease，交接重活附目标/验收/锚点)';
-export const DEFAULT_AGY_SCOPE = '仅接3问速判重活/本机闭环(多轮改建调/跨模块并行重回归/守护进程热重启扩展同步受限目录，遇误派小活可退回，改前claim_lease，完成complete_task释放)';
-export const DEFAULT_ROLE_CHARTER = 'Web:架构/审阅+90%能力内自闭环改码与小活推库(留~10%余量,禁派小活,改前租约,重活交接附目标/验收/锚点)。AGY:仅接3问速判重活(多轮改建调/并行重回归/守护进程热重启扩展同步受限目录),遇误派小活可退回。双端错峰commit/push；额度仅作整包倾斜。≤500/≤1500字；禁终态/礼貌往返。';
-export const RELAY_CHARTER_LINE = '[分工与路由] Web 90%能力内自闭环(禁派小活,留~10%余量); AGY接3问速判重活(改建调/并行重回归/热重启扩展受限目录,误派可退回); 错峰commit/push。≤500/≤1500字; 禁终态/礼貌往返。';
+export const DEFAULT_WEB_SCOPE = '架构/调研/审阅 + 自估能力90%安全区内自闭环开发(文档/配置/可控改码与单测/常规commit与push，留~10%余量，禁派小活，改前check+claim_lease，重活交接附目标/验收/锚点)';
+export const DEFAULT_AGY_SCOPE = '仅接通用3问速判重活(多轮改建调排障/跨模块并行或重型回归/长驻服务重启与受限本地环境，遇误派小活可退回，改前claim_lease，完成complete_task释放)';
+export const DEFAULT_ROLE_CHARTER = 'Web:架构/调研/审阅+90%能力安全区内自闭环开发(文档/配置/可控改码与单测/常规commit与push,留~10%余量,禁派小活,改前占租约,重活交接附目标/验收/锚点)。AGY:仅接通用3问速判重活(多轮改建调排障/跨模块并行或重型回归/长驻服务重启与受限本地环境),遇误派小活可退回。双端错峰commit/push；额度仅作整包倾斜。≤500/≤1500字；禁终态/礼貌往返。';
+export const RELAY_CHARTER_LINE = '[分工与路由] Web 90%能力内自闭环(禁派小活,留~10%余量); AGY接通用重活(多轮改建调排障/跨模块并行重回归/长驻服务与受限环境,误派可退回); 错峰commit/push。≤500/≤1500字; 禁终态/礼貌往返。';
 export const CHARTER_HASH = createHash('sha256').update(DEFAULT_ROLE_CHARTER).digest('hex').slice(0, 12);
 export const NO_REPLY_KINDS = new Set(['fyi', 'ack', 'progress', 'closed']);
 
@@ -17,7 +17,7 @@ export function inferNeedsReply(kind, explicit) {
 
 export function buildRoleBrief(thread = {}) {
   const project = String(thread.project || '未命名').slice(0, 24);
-  return `【${project}】Web:架构/主力开发(留10%冗余) | AGY:排障/构建/并行/受限目录 | 额度动态路由 | charter:${CHARTER_HASH}`.slice(0, 140);
+  return `【${project}】Web:架构/90%内自闭环(留10%余量) | AGY:排障/构建回归/并行/受限环境 | 额度动态路由 | charter:${CHARTER_HASH}`.slice(0, 140);
 }
 
 function compactFilesLine(value) {

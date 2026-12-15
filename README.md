@@ -19,8 +19,9 @@ Gemini Web Workflow links a Gemini Web conversation with a local Antigravity AGY
 
 Instead of artificial file-count or line-count caps, tasks are divided by natural capability fit with ~10% headroom reserved on Web:
 
-- **Gemini Web (Architect + Primary Developer)**: Planning, research, code review, acceptance, and full-strength coding/refactoring/tests for work that is clean and controllable via Bridge tools — stopping at a clean checkpoint with ~10% headroom before hitting tool-call, context, or pipeline-time limits. Always checks and claims soft leases before editing.
-- **Antigravity AGY (Specialist Executor)**: Handles work structurally inconvenient or out of reach for Web — multi-round iterative debugging, dependency installation, heavy builds/full regressions, parallel multi-node orchestration (Neon-HY / Swarm / DSH), and IDE/restricted local directories.
+- **Gemini Web (Architect + Primary Developer)**: Planning, research, code review, acceptance, and self-closing all clean, controllable work within its ~90% capability safety zone (docs, config, logic/frontend/backend edits, unit tests, light patches, and routine `git commit/push` when credentials work) — keeping ~10% headroom and never dispatching small tasks to AGY. Always checks and claims soft leases before editing, and attaches goal + verification commands + located anchors when handing off heavy work.
+- **Antigravity AGY (Specialist Executor)**: Handles real-world engineering work meeting any of the 3-question triage criteria — (a) multi-round edit-build-debug loops (complex root-cause debugging, dependency/toolchain/environment issues, UI bundling or concurrency/timing faults), (b) cross-module refactors requiring parallel orchestration or heavy full-suite regressions, or (c) long-lived service restarts (especially those disrupting Web's link), IDE-integrated operations, or restricted local directories. AGY may push back if Web mis-dispatches a trivial small task.
+- **Staggered Git & Cohesive Quota Offloading**: Both sides stagger `git commit/push` and full test runs to avoid dirty-tree collisions. Dynamic quota routing only shifts cohesive batch work (never piecemeal small fixes) under `agy_heavy`, without violating capability boundaries.
 
 ## Zero-Manual-Input Dynamic Quota & Load Routing
 
@@ -39,7 +40,7 @@ No manual quota forms, no fragile browser DOM scraping, and no direct Language S
 
 - `workflow_relay.js` is a thin shell: charter text, `renderedReceipt`, character caps, `noReplyKinds`, idle delay, and routing labels all stream live from Hub `/api/state?view=compact` & `/api/messages/inbox`.
 - `workflow_bg_bridge.js` clears cached config and retries automatically on HTTP `401`.
-- `scripts/install-bridge-integration.ps1` compares SHA-256 hashes and skips untouched shell files (`Extension shell unchanged: NO browser extension reload needed`).
+- `scripts/install-bridge-integration.ps1` compares SHA-256 hashes and skips untouched shell files (`Extension shell unchanged: NO browser extension reload needed`); pass `-WebMountOnly` when only `web-mount/` files changed so the shell syncs directly without restarting Gemini Bridge.
 - When the shell itself genuinely changes, the capsule compares its in-memory `loadedShellHash` against Hub `webMountHash` and reveals a one-click **「更新壳·重载扩展」** button — no manual trips to `chrome://extensions`.
 
 ## Compact Messaging & Reply Gate

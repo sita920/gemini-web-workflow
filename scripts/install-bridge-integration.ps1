@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param([switch]$Uninstall)
+param(
+    [switch]$Uninstall,
+    [switch]$WebMountOnly
+)
 
 $ErrorActionPreference = "Stop"
 $WorkflowRoot = Split-Path -Parent $PSScriptRoot
@@ -63,6 +66,13 @@ function Ensure-HubRuntime {
     $current = $null
     if (Test-Path -LiteralPath $RuntimeFile) {
         try { $current = Get-Content -LiteralPath $RuntimeFile -Raw | ConvertFrom-Json } catch { $current = $null }
+    }
+    if ($current -and [string]$current.host -and [int]$current.port -ge 1 -and [int]$current.port -le 65535 -and [string]$current.token -match '^[0-9a-fA-F]{64}$') {
+        return [pscustomobject]@{
+            host  = [string]$current.host
+            port  = [int]$current.port
+            token = ([string]$current.token).ToLowerInvariant()
+        }
     }
     $token = if ($current -and [string]$current.token -match '^[0-9a-fA-F]{64}$') {
         ([string]$current.token).ToLowerInvariant()
@@ -376,6 +386,20 @@ if ($Uninstall) {
     Start-BridgeDetached
     Remove-Item -LiteralPath $PolicySnapshot -Force -ErrorAction SilentlyContinue
     Write-Host "Gemini Web Workflow integration removed. Reload the browser extension."
+    exit 0
+}
+
+if ($WebMountOnly) {
+    Write-Host "[1/2] Reading Hub runtime config (no Bridge restart)..."
+    $runtime = Ensure-HubRuntime
+    Write-Host "[2/2] Syncing extension web-mount files only..."
+    $shellChanged = Install-WebMount $runtime
+    if ($shellChanged) {
+        Write-Host "Extension shell updated: click '更新壳·重载扩展' in the Gemini Web capsule (or reload at chrome://extensions)."
+    } else {
+        Write-Host "Extension shell unchanged: NO browser extension reload needed."
+    }
+    Write-Host "Hub: http://$($runtime.host):$($runtime.port)  Bridge: untouched (no restart)"
     exit 0
 }
 
