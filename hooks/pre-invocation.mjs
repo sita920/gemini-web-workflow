@@ -98,6 +98,9 @@ async function main(input) {
   const prevRouting = typeof prevEntry === 'object' && prevEntry ? String(prevEntry.routing || 'balanced') : 'balanced';
   const prevThreadId = typeof prevEntry === 'object' && prevEntry ? String(prevEntry.threadId || '') : '';
   const prevWebPath = typeof prevEntry === 'object' && prevEntry ? String(prevEntry.webChatPath || '') : '';
+  const prevUnreadSig = typeof prevEntry === 'object' && prevEntry ? String(prevEntry.unreadSig || '') : '';
+  const prevLeaseSig = typeof prevEntry === 'object' && prevEntry ? String(prevEntry.leaseSig || '') : '';
+  const prevEmergencySig = typeof prevEntry === 'object' && prevEntry ? String(prevEntry.emergencySig || '0') : '0';
   const currentWebPath = String(thread.webChatPath || '').trim();
   const routing = evaluateRouting({
     quotaState: state.quota || {},
@@ -106,15 +109,6 @@ async function main(input) {
   const pairingChanged = Boolean(currentWebPath) && (prevThreadId !== thread.id || prevWebPath !== currentWebPath);
   const needsCharter = prevCharter !== CHARTER_HASH || pairingChanged;
   const routingChanged = routing.mode !== prevRouting && routing.mode !== 'balanced';
-  if (needsCharter || routingChanged || (prevRouting !== 'balanced' && routing.mode === 'balanced')) {
-    briefState[conversationId] = {
-      charter: CHARTER_HASH,
-      routing: routing.mode,
-      threadId: thread.id,
-      webChatPath: currentWebPath,
-    };
-    saveBriefState(briefState);
-  }
 
   const unread = (state.messages || []).filter((message) => (
     message.threadId === thread.id
@@ -128,7 +122,38 @@ async function main(input) {
     && new Date(lease.expiresAt).getTime() > now
   ));
 
-  if (!unread.length && !webLeases.length && !needsCharter && !routingChanged) return output({});
+  const unreadSig = unread.map((m) => String(m.id || '')).sort().join(',');
+  const leaseSig = webLeases
+    .map((l) => `${String(l.id || '')}:${[...new Set(l.paths || [])].sort().join(',')}`)
+    .sort()
+    .join('|');
+  const emergencySig = state.settings?.emergencyStopped ? '1' : '0';
+
+  const unreadChanged = Boolean(unreadSig) && unreadSig !== prevUnreadSig;
+  const leaseChanged = Boolean(leaseSig) && leaseSig !== prevLeaseSig;
+  const emergencyChanged = emergencySig === '1' && emergencySig !== prevEmergencySig;
+
+  const stateMutated = needsCharter
+    || routingChanged
+    || (prevRouting !== 'balanced' && routing.mode === 'balanced')
+    || unreadSig !== prevUnreadSig
+    || leaseSig !== prevLeaseSig
+    || emergencySig !== prevEmergencySig;
+
+  if (stateMutated) {
+    briefState[conversationId] = {
+      charter: CHARTER_HASH,
+      routing: routing.mode,
+      threadId: thread.id,
+      webChatPath: currentWebPath,
+      unreadSig,
+      leaseSig,
+      emergencySig,
+    };
+    saveBriefState(briefState);
+  }
+
+  if (!needsCharter && !routingChanged && !unreadChanged && !leaseChanged && !emergencyChanged) return output({});
 
   const parts = [];
   if (needsCharter) {
@@ -137,22 +162,22 @@ async function main(input) {
       parts.push(`[WEB-WORKFLOW PAIRED] This window is linked to Gemini Web (${currentWebPath}, thread ${thread.id}). Report completed work via workflow_complete_task or workflow_send_to_web (plain chat text is NOT auto-relayed to Web).`);
     }
   }
-  if (routingChanged || (routing.mode !== 'balanced' && unread.length)) {
+  if (routingChanged || (routing.mode !== 'balanced' && unreadChanged)) {
     parts.push(`[WEB-WORKFLOW ROUTING] [${routing.mode}] ${routing.hint}`);
   }
-  if (routing.highContextWarning && (unread.length || routingChanged)) {
+  if (routing.highContextWarning && (unreadChanged || routingChanged)) {
     parts.push(`[WEB-WORKFLOW CONTEXT] ${routing.highContextWarning}`);
   }
-  if (unread.length || webLeases.length) parts.push('[WEB-WORKFLOW] A linked Web panel has pending work for this conversation.');
-  if (unread.length) {
+  if (unreadChanged || leaseChanged) parts.push('[WEB-WORKFLOW] A linked Web panel has pending work for this conversation.');
+  if (unreadChanged) {
     const samples = unread.slice(-3).map((message) => `- [${String(message.id || '').slice(0, 8)}] ${message.kind}: ${message.title || String(message.body || '').slice(0, 100)}`);
     parts.push(`Unread handoff(s): ${unread.length}`, ...samples, 'Call workflow_get_inbox (use autoAck: true to read & ack in one step) or workflow_ack_messages.');
   }
-  if (webLeases.length) {
+  if (leaseChanged) {
     const paths = [...new Set(webLeases.flatMap((lease) => lease.paths || []))].slice(0, 8);
     parts.push(`Active Web soft lease(s) on: ${paths.join(', ')}. Do not edit these paths unless the lease is released or explicitly handed off.`);
   }
-  if (state.settings?.emergencyStopped) {
+  if (emergencyChanged) {
     parts.push('Emergency stop is active. Do not start new edits.');
   }
   parts.push(`Thread: ${thread.id}`);

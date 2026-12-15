@@ -261,7 +261,18 @@ try {
   const briefEntry = JSON.parse(readFileSync(briefFile, 'utf-8'))['conv-hook-1'];
   assert.equal(typeof briefEntry === 'string' ? briefEntry : briefEntry?.charter, CHARTER_HASH);
   const linkedSecond = await runHook({ conversationId: 'conv-hook-1', artifactDirectoryPath: root });
-  assert.doesNotMatch(linkedSecond.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW CHARTER/);
+  assert.deepEqual(linkedSecond, {}, 'unchanged unread/lease signatures must not re-inject on subsequent turns');
+  const secondMsgRes = await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId, from: 'web', to: 'agy', kind: 'chat', title: 'Delta update', body: 'New delta message.' },
+  });
+  assert.equal(secondMsgRes.status, 201);
+  const secondMsgId = secondMsgRes.json.message.id;
+  const linkedDelta = await runHook({ conversationId: 'conv-hook-1', artifactDirectoryPath: root });
+  assert.doesNotMatch(linkedDelta.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW CHARTER/);
+  assert.match(linkedDelta.injectSteps[0].systemMessage.systemMessage, /Delta update/);
+  assert.doesNotMatch(linkedDelta.injectSteps[0].systemMessage.systemMessage, /soft lease/i);
+  await api('/api/messages/ack', { method: 'POST', body: { messageIds: [secondMsgId] } });
   await api('/api/threads/bind-web', {
     method: 'POST',
     body: { threadId, webChatPath: '/app/repaired-web-tab', force: true },
