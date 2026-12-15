@@ -785,11 +785,21 @@ function renderPairing(): void {
 
   const foreign = $("foreign-banner");
   const selected = selectedThread();
+  const exactId = exactConversationId();
   const currentId = currentConversationId();
-  const foreignLink = Boolean(selected && (
-    (linked && selected.threadId !== linked.threadId)
-    || (!linked && currentId && selected.agyConversationId && text(selected.agyConversationId) !== currentId)
-  ));
+  const selectedConvId = text(selected?.agyConversationId).trim();
+  const boundToCurrentSelection = Boolean(
+    selected
+    && ((exactId && selectedConvId === exactId)
+      || (linked && selected.threadId === linked.threadId)
+      || (!exactId && !linked && currentId && selectedConvId === currentId)),
+  );
+  const foreignLink = Boolean(
+    selected
+    && !boundToCurrentSelection
+    && ((linked && selected.threadId !== linked.threadId)
+      || (exactId && selectedConvId && selectedConvId !== exactId)),
+  );
   foreign.hidden = !foreignLink;
   if (selected && foreignLink) {
     foreign.innerHTML = `<span>⚠️ 当前查看的是其他对话的链接「${esc(displayNameOf(selected))}」</span><button class="btn btn-sm" type="button" data-foreign-action="${linked ? "switch" : "relink"}">${linked ? "切回本对话" : "改绑到本对话"}</button>`;
