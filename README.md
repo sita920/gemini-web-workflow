@@ -61,7 +61,21 @@ No manual quota forms, no fragile browser DOM scraping, and no direct Language S
 - No upstream network calls, quota refresh calls, LS port access, Redux mutations, or personal paths. Quota sources are recorded as `manual`, `agy_redux`, or `web_usage_dom`.
 - `GET /api/quota` refreshes opportunistically; `GET /api/state` stays non-blocking. Manual calibration remains available via `POST /api/quota/calibrate` and `workflow_calibrate_quota`.
 
+## Prerequisites & Borrowed Integrations
+
+Before installing or running `gemini-web-workflow` on a machine, note what is required upfront versus what is optionally borrowed when present:
+
+- **Required prerequisites**:
+  1. **Gemini Bridge (local service + Chrome extension)**: Must be installed and set up first. `gemini-web-workflow` mounts its background relay (`workflow_bg_bridge.js`), content drawer (`workflow_relay.js`), config (`workflow_config.json`), and MCP tools onto Gemini Bridge rather than running as a standalone browser extension.
+  2. **Antigravity + Node.js (and Python for plugin/unittest checks)**: Required to run the local Hub daemon (`127.0.0.1:47665`), hooks, and MCP App panel.
+- **Optional borrowed integrations (graceful fallback when absent)**:
+  - **AGY Monitor (`cli-status-snapshot.json`)**: When present locally, the Hub passively reads context utilization (`usedPct`), concurrency (`runningCount`), anomaly counts, and session cost deltas without making extra requests; missing or stale snapshots fall back cleanly.
+  - **Local CDP / Renderer Quota Cache**: When a local Antigravity CDP target exposes already-fulfilled `getModelQuota` state, `server/agy-quota-reader.mjs` reads it in read-only mode without modifying third-party plugins or calling upstream quota endpoints; unavailable CDP or cold cache falls back silently.
+
 ## Install, Verify, and Uninstall
+
+1. Install **Gemini Bridge** (and load its Chrome extension), ensure **Antigravity** and **Node.js** are installed, then clone this repository into your Gemini plugins directory.
+2. Run the integration script and verification suites:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install-bridge-integration.ps1
