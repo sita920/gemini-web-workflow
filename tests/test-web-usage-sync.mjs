@@ -77,6 +77,9 @@ async function fetchMock(input, init = {}) {
   if (url === "http://127.0.0.1:9999/api/quota/calibrate") {
     return { ok: true, status: 200, json: async () => ({ ok: true }), text: async () => JSON.stringify({ ok: true }) };
   }
+  if (url === "http://127.0.0.1:9999/api/messages/send") {
+    return { ok: true, status: 201, json: async () => ({ ok: true, message: { id: "m-1" } }), text: async () => JSON.stringify({ ok: true, message: { id: "m-1" } }) };
+  }
   throw new Error(`unexpected fetch: ${url}`);
 }
 
@@ -146,5 +149,21 @@ const weeklyOnly = await invoke({
 assert.equal(weeklyOnly.ok, true);
 const weeklyPosted = JSON.parse(fetchCalls.filter((call) => call.url.endsWith("/api/quota/calibrate")).at(-1).init.body);
 assert.deepEqual(weeklyPosted, { web: { pctWeekly: 80, source: "web_usage_dom" } });
+
+const sendRes = await invoke({
+  channel: "gemini-web-workflow-v1",
+  op: "send",
+  threadId: "thread-1",
+  kind: "fyi",
+  title: "Notice",
+  body: "No reply needed",
+  needsReply: false,
+  dedupeKey: "notice-1",
+});
+assert.equal(sendRes.ok, true);
+const sendPosted = JSON.parse(fetchCalls.filter((call) => call.url.endsWith("/api/messages/send")).at(-1).init.body);
+assert.equal(sendPosted.needsReply, false);
+assert.equal(sendPosted.dedupeKey, "notice-1");
+assert.equal(sendPosted.title, "Notice");
 
 console.log("✔ test-web-usage-sync: all assertions passed");

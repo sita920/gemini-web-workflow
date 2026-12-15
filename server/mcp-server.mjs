@@ -195,7 +195,7 @@ const tools = [
   },
   {
     name: 'workflow_get_inbox',
-    description: 'Read handoff messages sent from the Web panel to AGY.',
+    description: 'Read handoff messages sent from the Web panel to AGY. Supports afterId cursor and autoAck to read and acknowledge in one call.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -203,6 +203,8 @@ const tools = [
         webChatPath: { type: 'string' },
         agyConversationId: { type: 'string' },
         unreadOnly: { type: 'boolean' },
+        afterId: { type: 'string' },
+        autoAck: { type: 'boolean' },
         limit: { type: 'number' },
         maxBodyChars: { type: 'number' },
       },
@@ -210,14 +212,39 @@ const tools = [
     },
     handler: async (args) => {
       const params = new URLSearchParams({ to: 'agy' });
-      for (const key of ['threadId', 'webChatPath', 'agyConversationId']) {
+      for (const key of ['threadId', 'webChatPath', 'agyConversationId', 'afterId']) {
         if (args[key]) params.set(key, args[key]);
       }
       if (args.unreadOnly !== false) params.set('unreadOnly', 'true');
+      if (args.autoAck === true) params.set('autoAck', 'true');
       params.set('limit', String(args.limit ?? 5));
       params.set('maxBodyChars', String(args.maxBodyChars ?? 3000));
       const data = await hubFetch(`/api/messages/inbox?${params}`);
-      return toolResult(data, { text: `${data.count || 0} inbox message(s) for AGY.` });
+      const ackNote = Array.isArray(data.ackedIds) && data.ackedIds.length ? ` (auto-acked ${data.ackedIds.length})` : '';
+      return toolResult(data, { text: `${data.count || 0} inbox message(s) for AGY${ackNote}.` });
+    },
+  },
+  {
+    name: 'workflow_ack_messages',
+    description: 'Acknowledge one or more handled AGY inbox messages by id.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        messageIds: { type: 'array', items: { type: 'string' } },
+        deliveryState: { type: 'string' },
+      },
+      required: ['messageIds'],
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const data = await hubFetch('/api/messages/ack', {
+        method: 'POST',
+        body: {
+          messageIds: args.messageIds,
+          ...(args.deliveryState ? { deliveryState: args.deliveryState } : {}),
+        },
+      });
+      return toolResult(data, { text: `Acknowledged ${data.acked?.length || 0} message(s).` });
     },
   },
   {
@@ -232,6 +259,7 @@ const tools = [
         body: { type: 'string' },
         payloadJson: { type: 'string', description: 'Optional JSON object string for metadata' },
         ownedPaths: { type: 'array', items: { type: 'string' } },
+        dedupeKey: { type: 'string' },
         needsReply: { type: 'boolean' },
       },
       required: ['threadId', 'body'],

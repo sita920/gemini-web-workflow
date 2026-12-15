@@ -314,6 +314,25 @@ class BridgePluginTests(unittest.TestCase):
         )
         self.assertEqual(handshake["roleCharter"], self.server.role_charter)
 
+    def test_dispatch_default_auto_model_and_send_metadata(self):
+        dispatch = self.call(
+            "agy_workflow_dispatch", project="antigravity", title="Adaptive", goal="Use Hub routing model",
+        )
+        self.assertTrue(dispatch["ok"])
+        dispatch_record = next(r for r in self.server.records if r["path"] == "/api/tasks/dispatch-agy")
+        self.assertEqual(dispatch_record["body"]["model"], "auto")
+
+        sent = self.call(
+            "agy_workflow_send", project="antigravity", thread_id="thread-1",
+            message="Idempotent update", kind="fyi", needs_reply=False,
+            title="Status", dedupe_key="sync-001",
+        )
+        self.assertTrue(sent["ok"])
+        send_record = next(r for r in self.server.records if r["path"] == "/api/messages/send")
+        self.assertEqual(send_record["body"]["title"], "Status")
+        self.assertEqual(send_record["body"]["dedupeKey"], "sync-001")
+        self.assertIs(send_record["body"]["needsReply"], False)
+
     def test_offline_hub_returns_clear_error(self):
         os.environ["GEMINI_WEB_WORKFLOW_DATA_DIR"] = str(self.data / "missing")
         result = self.call("agy_workflow_status", project="antigravity")

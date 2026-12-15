@@ -276,6 +276,7 @@ try {
     'workflow_status',
     'workflow_link_session',
     'workflow_get_inbox',
+    'workflow_ack_messages',
     'workflow_send_to_web',
     'workflow_claim_lease',
     'workflow_release_lease',
@@ -389,6 +390,27 @@ try {
   assert.equal(inboxTool.structuredContent.messages[0].truncated, true);
   assert.equal(inboxTool.structuredContent.messages[0].bodyLength, 5000);
   assert.equal(inboxTool.structuredContent.messages[0].body.length, 2);
+
+  const cursorMsg1 = await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId, from: 'web', to: 'agy', body: 'cursor-1', kind: 'chat' },
+  });
+  const cursorMsg2 = await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId, from: 'web', to: 'agy', body: 'cursor-2', kind: 'chat' },
+  });
+  const autoAckInbox = await rpc.request('tools/call', {
+    name: 'workflow_get_inbox',
+    arguments: { threadId, afterId: cursorMsg1.json.message.id, autoAck: true, limit: 5 },
+  });
+  assert.equal(autoAckInbox.structuredContent.count, 1);
+  assert.equal(autoAckInbox.structuredContent.messages[0].id, cursorMsg2.json.message.id);
+  assert.deepEqual(autoAckInbox.structuredContent.ackedIds, [cursorMsg2.json.message.id]);
+  const modelAck = await rpc.request('tools/call', {
+    name: 'workflow_ack_messages',
+    arguments: { messageIds: [cursorMsg1.json.message.id] },
+  });
+  assert.deepEqual(modelAck.structuredContent.acked, [cursorMsg1.json.message.id]);
 
   const payloadSent = await rpc.request('tools/call', {
     name: 'workflow_send_to_web',

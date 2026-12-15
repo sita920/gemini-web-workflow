@@ -23,9 +23,9 @@ TOOLS = {
     "agy_workflow_claim_lease",
 }
 DEFAULT_ROLE_CHARTER = (
-    "Web leads planning/review/coding (no rigid cap, keep ~10% headroom; lease first). "
-    "AGY handles iterative debug, heavy builds/tests, parallel work & restricted dirs. "
-    "Follow Hub routing (balanced/web_heavy/agy_heavy/conserve). Normal <=500, reports <=1500; needs_reply=false for notices."
+    "Web: plan/review/code in ~90% capability zone (no small/doc/light tasks to AGY; keep ~10% headroom; lease first). "
+    "AGY: iterative debug, heavy builds/tests, parallel & restricted dirs. "
+    "Follow Hub routing. <=500/<=1500 chars; needs_reply=false for notices."
 )
 
 
@@ -173,13 +173,23 @@ def _dispatch(ctx, project, title, goal, mode, model, owned_paths, constraints, 
         raise ValueError("goal is required.")
     body = _payload(
         threadId=thread_id, project=name, projectRoot=root, webChatPath=chat_path,
-        title=title, goal=goal, mode=mode or "auto", model=model or "pro",
+        title=title, goal=goal, mode=mode or "auto", model=model or "auto",
         ownedPaths=_paths(owned_paths), constraints=constraints, acceptance=acceptance,
     )
     return _request("/api/tasks/dispatch-agy", method="POST", payload=body)
 
 
-def _send(ctx, project, thread_id, message, kind, owned_paths, needs_reply: Optional[bool] = None):
+def _send(
+    ctx,
+    project,
+    thread_id,
+    message,
+    kind,
+    owned_paths,
+    needs_reply: Optional[bool] = None,
+    title: str = "",
+    dedupe_key: str = "",
+):
     name, _ = _project(ctx, project)
     if not isinstance(thread_id, str) or not thread_id.strip():
         raise ValueError("thread_id is required.")
@@ -187,8 +197,8 @@ def _send(ctx, project, thread_id, message, kind, owned_paths, needs_reply: Opti
         raise ValueError("message is required.")
     body = _payload(
         threadId=thread_id, project=name, **{"from": "web", "to": "agy"},
-        kind=kind or "chat", body=message, ownedPaths=_paths(owned_paths),
-        needsReply=needs_reply,
+        kind=kind or "chat", title=title, body=message, ownedPaths=_paths(owned_paths),
+        dedupeKey=dedupe_key, needsReply=needs_reply,
     )
     return _request("/api/messages/send", method="POST", payload=body)
 
@@ -279,7 +289,7 @@ class AgyWorkflowPlugin:
 
         @mcp.tool()
         def agy_workflow_dispatch(project: str, title: str, goal: str, mode: str = "auto",
-                                  model: str = "pro", owned_paths: list[str] | None = None,
+                                  model: str = "auto", owned_paths: list[str] | None = None,
                                   constraints: list[str] | None = None,
                                   acceptance: list[str] | None = None, chat_path: str = "",
                                   thread_id: str = "") -> str:
@@ -292,9 +302,13 @@ class AgyWorkflowPlugin:
         @mcp.tool()
         def agy_workflow_send(project: str, thread_id: str, message: str, kind: str = "chat",
                               owned_paths: list[str] | None = None,
-                              needs_reply: Optional[bool] = None) -> str:
+                              needs_reply: Optional[bool] = None,
+                              title: str = "",
+                              dedupe_key: str = "") -> str:
             """Send a workflow message; normal replies <=500 chars, review <=1500; set needs_reply=False for terminal/no-reply notices."""
-            return _run(lambda: _send(ctx, project, thread_id, message, kind, owned_paths, needs_reply))
+            return _run(lambda: _send(
+                ctx, project, thread_id, message, kind, owned_paths, needs_reply, title, dedupe_key,
+            ))
 
         @mcp.tool()
         def agy_workflow_status(project: str, thread_id: str = "", chat_path: str = "",

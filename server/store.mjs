@@ -461,17 +461,39 @@ export class WorkflowStore {
   sendMessage(input = {}) {
     const body = String(input.body || '');
     if (body.length > MAX_MESSAGE_BODY_CHARS) throw { status: 400, message: `Message body exceeds ${MAX_MESSAGE_BODY_CHARS} characters` };
+    const threadId = String(input.threadId || '');
+    const from = input.from === 'agy' ? 'agy' : 'web';
+    const to = input.to === 'web' ? 'web' : 'agy';
+    const kind = String(input.kind || 'note');
+    const title = String(input.title || '');
+    const dedupeKey = typeof input.dedupeKey === 'string' ? input.dedupeKey.trim().slice(0, 128) : '';
+    const now = Date.now();
+    for (let index = this.state.messages.length - 1; index >= 0; index -= 1) {
+      const existing = this.state.messages[index];
+      if (existing.threadId !== threadId || existing.from !== from || existing.to !== to) continue;
+      if (dedupeKey && existing.dedupeKey === dedupeKey) {
+        return Object.assign(clone(existing), { deduplicated: true });
+      }
+      if (!dedupeKey) {
+        const ageMs = now - Date.parse(existing.createdAt || '');
+        if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= 5000
+          && existing.kind === kind && existing.title === title && existing.body === body) {
+          return Object.assign(clone(existing), { deduplicated: true });
+        }
+      }
+    }
     const message = {
       id: input.messageId || randomUUID(),
-      threadId: String(input.threadId || ''),
-      from: input.from === 'agy' ? 'agy' : 'web',
-      to: input.to === 'web' ? 'web' : 'agy',
-      kind: String(input.kind || 'note'),
-      title: String(input.title || ''),
+      threadId,
+      from,
+      to,
+      kind,
+      title,
       body,
       payload: input.payload ?? null,
-      needsReply: inferNeedsReply(input.kind, input.needsReply),
+      needsReply: inferNeedsReply(kind, input.needsReply),
       ownedPaths: Array.isArray(input.ownedPaths) ? input.ownedPaths.map(String) : [],
+      ...(dedupeKey ? { dedupeKey } : {}),
       unread: input.unread !== false,
       deliveryState: input.deliveryState || 'pending',
       createdAt: nowIso(),
@@ -488,43 +510,57 @@ export class WorkflowStore {
       }
     }
     if (message.from === 'web') {
-      this.recordWebActivity(Date.now(), false);
-      this.recordWebBurn(Date.now(), false);
+      this.recordWebActivity(now, false);
+      this.recordWebBurn(now, false);
     }
-    if (message.from === 'agy') this.recordAgyTaskBurn(Date.now(), false);
+    if (message.from === 'agy') this.recordAgyTaskBurn(now, false);
     this.save();
     this.event('message.sent', { messageId: message.id, threadId: message.threadId, from: message.from, to: message.to, kind: message.kind });
     return message;
   }
 
-  getInbox({ to = 'agy', threadId, webChatPath, agyConversationId, unreadOnly = false } = {}) {
+  getInboxPage({ to = 'agy', threadId, webChatPath, agyConversationId, unreadOnly = false, afterId = '', limit = 0 } = {}) {
     let threadIds = null;
     if (threadId || webChatPath || agyConversationId) {
       threadIds = new Set(this.getThreads({ threadId, webChatPath, agyConversationId }).map((thread) => thread.id));
     }
-    return this.state.messages
+    let filtered = this.state.messages
       .filter((message) => message.to === to)
-      .filter((message) => !threadIds || threadIds.has(message.threadId))
-      .filter((message) => !unreadOnly || message.unread)
-      .map(clone);
+      .filter((message) => !threadIds || threadIds.has(message.threadId));
+    const cursor = typeof afterId === 'string' ? afterId.trim() : '';
+    if (cursor) {
+      const cursorIndex = filtered.findIndex((message) => message.id === cursor);
+      if (cursorIndex >= 0) filtered = filtered.slice(cursorIndex + 1);
+    }
+    if (unreadOnly) filtered = filtered.filter((message) => message.unread);
+    const total = filtered.length;
+    const sliced = limit > 0 ? filtered.slice(-limit) : filtered;
+    return { messages: sliced.map(clone), total };
   }
 
-  ackMessages(messageIds, deliveryState = 'acknowledged') {
+  getInbox(options = {}) {
+    return this.getInboxPage(options).messages;
+  }
+
+  ackMessages(messageIds, deliveryState = 'acknowledged', { persist = true } = {}) {
     const ids = new Set(asArray(messageIds).map(String));
     const acked = [];
     for (const message of this.state.messages) {
       if (!ids.has(message.id)) continue;
+      if (message.unread === false && message.deliveryState === deliveryState) continue;
       message.unread = false;
       message.deliveryState = deliveryState;
       message.ackAt = nowIso();
       acked.push(message.id);
     }
-    this.save();
-    if (acked.length) this.event('message.acked', { messageIds: acked });
+    if (acked.length) {
+      if (persist) this.save();
+      this.event('message.acked', { messageIds: acked });
+    }
     return acked;
   }
 
-  incrementAutoRelay(threadId) {
+  incrementAutoRelay(threadId, { persist = true } = {}) {
     const thread = this.state.threads.find((item) => item.id === threadId);
     if (!thread) return null;
     const max = Math.max(1, Number(this.state.settings.autoRelayMaxTurns) || 6);
@@ -532,7 +568,7 @@ export class WorkflowStore {
     thread.lastAutoRelayAt = nowIso();
     thread.autoRelayLimitReached = thread.autoRelayCount >= max;
     thread.updatedAt = nowIso();
-    this.save();
+    if (persist) this.save();
     this.event('thread.auto_relay', { threadId, count: thread.autoRelayCount, limitReached: thread.autoRelayLimitReached });
     return publicThread(thread);
   }
@@ -901,11 +937,11 @@ export class WorkflowStore {
         webChatPath: options.webChatPath,
         unreadOnly: true,
       };
-      const allUnread = this.getInbox(inboxFilter);
       const limit = Math.max(1, Math.min(50, Number(options.limit) || 5));
       const maxBodyChars = Math.max(0, Math.min(MAX_MESSAGE_BODY_CHARS, Number(options.maxBodyChars) || 800));
-      result.unreadCount = allUnread.length;
-      result.inbox = allUnread.slice(-limit).map((message) => {
+      const page = this.getInboxPage({ ...inboxFilter, limit });
+      result.unreadCount = page.total;
+      result.inbox = page.messages.map((message) => {
         const bodyLength = String(message.body || '').length;
         const truncated = maxBodyChars > 0 && bodyLength > maxBodyChars;
         return {

@@ -578,7 +578,17 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       state.polling = true;
       try {
         const webChatPath = location.pathname || "";
-        const stateReply = await runtimeSend({ channel: WORKFLOW_CHANNEL, op: "state", compact: true });
+        const requestedThreadId = state.threadId || undefined;
+        const stateReply = await runtimeSend({
+          channel: WORKFLOW_CHANNEL,
+          op: "state",
+          compact: true,
+          to: "web",
+          threadId: requestedThreadId,
+          webChatPath,
+          limit: 10,
+          maxBodyChars: 2400,
+        });
         const snapshot = stateReply?.state ?? stateReply?.data ?? stateReply ?? {};
         state.stateData = snapshot;
         state.settings = { ...DEFAULT_SETTINGS, ...(snapshot.settings || stateReply?.settings || {}) };
@@ -588,18 +598,23 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         if (stateReply?.loadedShellHash) state.loadedShellHash = String(stateReply.loadedShellHash);
         const thread = chooseThread(snapshot);
         state.thread = thread;
-        state.threadId = threadIdOf(thread) || state.threadId;
+        const resolvedThreadId = threadIdOf(thread) || state.threadId;
+        state.threadId = resolvedThreadId;
         const leases = normalize(snapshot?.leases ?? snapshot?.fileLeases, ["leases", "fileLeases", "items"]);
         state.leases = leases.filter((lease) =>
           lease && lease.active !== false && ["web", "agy"].includes(String(lease.owner || "web").toLowerCase()));
         try {
-          state.inboxData = await runtimeSend({
-            channel: WORKFLOW_CHANNEL,
-            op: "inbox",
-            threadId: state.threadId || undefined,
-            webChatPath,
-            unreadOnly: true,
-          });
+          const canReuseCompactInbox = Array.isArray(snapshot.inbox)
+            && (!resolvedThreadId || resolvedThreadId === requestedThreadId || Boolean(thread?.webChatPath && normalizePath(thread.webChatPath) === normalizePath(webChatPath)));
+          state.inboxData = canReuseCompactInbox
+            ? { ok: true, messages: snapshot.inbox, count: snapshot.inbox.length, total: Number(snapshot.unreadCount ?? snapshot.inbox.length) }
+            : await runtimeSend({
+              channel: WORKFLOW_CHANNEL,
+              op: "inbox",
+              threadId: state.threadId || undefined,
+              webChatPath,
+              unreadOnly: true,
+            });
           state.inbox = chooseInbox();
           const priority = ["task_report", "handoff", "question", "review", "note"];
           state.latest = priority

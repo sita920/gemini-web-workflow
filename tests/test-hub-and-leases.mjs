@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHubServer } from '../server/hub-daemon.mjs';
 import { WorkflowStore, normalizePath, pathsOverlap, resolveLeasePath, atomicWriteFile } from '../server/store.mjs';
-import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, DEFAULT_WEB_SCOPE, DEFAULT_AGY_SCOPE, inferNeedsReply, buildRoleBrief, buildRelayPolicy } from '../server/protocol.mjs';
+import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, DEFAULT_WEB_SCOPE, DEFAULT_AGY_SCOPE, inferNeedsReply, buildRoleBrief, buildRelayPolicy, renderReceipt } from '../server/protocol.mjs';
 import { evaluateRouting } from '../server/quota.mjs';
 import { normalizeReduxQuota, readAgyReduxQuota, resetAgyQuotaReaderCache, maybeSyncAgyReduxQuota } from '../server/agy-quota-reader.mjs';
 
@@ -545,6 +545,90 @@ try {
   assert.equal(linkedDispatch.status, 200);
   assert.equal(linkedDispatch.json.mode, 'linked_window');
   assert.equal(linkedDispatch.json.pending, false);
+
+  // Messaging optimizations: receipt overlap dedupe + field cap, send idempotency, inbox afterId/autoAck, ack single-save, dispatch model=auto
+  const receiptDeduped = renderReceipt({
+    kind: 'task_report',
+    title: 'Task completed',
+    body: '已完成全部验证：4/4 套件全绿（test-hub-and-leases PASS），无额外风险。\n下一步：直接原地闭环无需回复。',
+    payload: {
+      verification: '4/4 套件全绿 - test-hub-and-leases PASS，无额外风险',
+      nextAction: '直接原地闭环，无需回复',
+      diffStat: 'a'.repeat(400),
+    },
+  });
+  assert.equal(receiptDeduped.includes('\n验证：'), false);
+  assert.equal(receiptDeduped.split('下一步：').length - 1, 1);
+  assert.match(receiptDeduped, /\n变更统计：a{319}…/);
+
+  const optThread = (await api('/api/threads/handshake', {
+    method: 'POST',
+    body: { project: 'opt-msg', webChatPath: 'C:\\Web\\opt-msg', proposal: 'messaging optimization' },
+  })).json.thread.id;
+  const burnBefore = (await api('/api/quota')).json.quota.web.burn5h.length;
+  const firstKeyed = await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId: optThread, from: 'web', to: 'agy', kind: 'chat', title: 'Sync', body: 'Hello dedupe', dedupeKey: 'k-1' },
+  });
+  assert.equal(firstKeyed.status, 201);
+  assert.equal(firstKeyed.json.deduplicated, false);
+  const dupKeyed = await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId: optThread, from: 'web', to: 'agy', kind: 'chat', title: 'Sync', body: 'Different text same key', dedupeKey: 'k-1' },
+  });
+  assert.equal(dupKeyed.status, 200);
+  assert.equal(dupKeyed.json.deduplicated, true);
+  assert.equal(dupKeyed.json.message.id, firstKeyed.json.message.id);
+  const dupRecent = await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId: optThread, from: 'web', to: 'agy', kind: 'chat', title: 'Sync', body: 'Hello dedupe' },
+  });
+  assert.equal(dupRecent.status, 200);
+  assert.equal(dupRecent.json.deduplicated, true);
+  assert.equal(dupRecent.json.message.id, firstKeyed.json.message.id);
+  assert.equal((await api('/api/quota')).json.quota.web.burn5h.length, burnBefore + 1);
+
+  const secondMsg = await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId: optThread, from: 'web', to: 'agy', kind: 'chat', body: 'Second cursor msg' },
+  });
+  assert.equal(secondMsg.status, 201);
+  const afterCursor = await api(`/api/messages/inbox?to=agy&threadId=${optThread}&unreadOnly=true&afterId=${firstKeyed.json.message.id}&autoAck=true`);
+  assert.equal(afterCursor.status, 200);
+  assert.equal(afterCursor.json.count, 1);
+  assert.equal(afterCursor.json.messages[0].id, secondMsg.json.message.id);
+  assert.deepEqual(afterCursor.json.ackedIds, [secondMsg.json.message.id]);
+  const repeatAck = await api('/api/messages/ack', {
+    method: 'POST',
+    body: { messageIds: [secondMsg.json.message.id], deliveryState: 'acknowledged' },
+  });
+  assert.equal(repeatAck.status, 200);
+  assert.deepEqual(repeatAck.json.acked, []);
+  const singleSaveStore = new WorkflowStore({ dataDir: join(root, 'ack-single-save') });
+  const ssThread = singleSaveStore.upsertThread({ project: 'ss', webChatPath: 'C:\\Web\\ss' }).thread;
+  const ssMsg = singleSaveStore.sendMessage({ threadId: ssThread.id, from: 'agy', to: 'web', body: 'ack once' });
+  let saveCount = 0;
+  const origSave = singleSaveStore.save.bind(singleSaveStore);
+  singleSaveStore.save = () => { saveCount += 1; return origSave(); };
+  assert.deepEqual(singleSaveStore.ackMessages([ssMsg.id], 'acknowledged'), [ssMsg.id]);
+  assert.equal(saveCount, 1);
+  assert.deepEqual(singleSaveStore.ackMessages([ssMsg.id], 'acknowledged'), []);
+  assert.equal(saveCount, 1);
+
+  await api('/api/quota/signal', { method: 'POST', body: { side: 'agy', kind: 'rate_limit', retryAfterSec: 300, reason: 'auto model test' } });
+  const autoModelDispatch = await api('/api/tasks/dispatch-agy', {
+    method: 'POST',
+    body: { threadId: optThread, project: 'opt-msg', title: 'Adaptive model', goal: 'Downgrade on web_heavy', model: 'auto' },
+  });
+  assert.equal(autoModelDispatch.status, 200);
+  assert.equal(autoModelDispatch.json.task.model, 'flash');
+  const explicitModelDispatch = await api('/api/tasks/dispatch-agy', {
+    method: 'POST',
+    body: { threadId: optThread, project: 'opt-msg', title: 'Explicit model', goal: 'Keep pro', model: 'pro' },
+  });
+  assert.equal(explicitModelDispatch.status, 200);
+  assert.equal(explicitModelDispatch.json.task.model, 'pro');
+  await api('/api/quota/signal', { method: 'POST', body: { side: 'agy', kind: 'clear', cleared: true } });
 
   const bulkDir = join(root, 'bulk');
   const bulk = new WorkflowStore({ dataDir: bulkDir, bridgeMemoryDir: bridgeDir });

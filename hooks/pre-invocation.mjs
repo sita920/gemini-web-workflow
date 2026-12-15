@@ -129,8 +129,8 @@ async function main(input) {
   }
   if (unread.length || webLeases.length) parts.push('[WEB-WORKFLOW] A linked Web panel has pending work for this conversation.');
   if (unread.length) {
-    const samples = unread.slice(-3).map((message) => `- ${message.kind}: ${message.title || String(message.body || '').slice(0, 100)}`);
-    parts.push(`Unread handoff(s): ${unread.length}`, ...samples, 'Call workflow_get_inbox to read them, then acknowledge handled items.');
+    const samples = unread.slice(-3).map((message) => `- [${String(message.id || '').slice(0, 8)}] ${message.kind}: ${message.title || String(message.body || '').slice(0, 100)}`);
+    parts.push(`Unread handoff(s): ${unread.length}`, ...samples, 'Call workflow_get_inbox (use autoAck: true to read & ack in one step) or workflow_ack_messages.');
   }
   if (webLeases.length) {
     const paths = [...new Set(webLeases.flatMap((lease) => lease.paths || []))].slice(0, 8);

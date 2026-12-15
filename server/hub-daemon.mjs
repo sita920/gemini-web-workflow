@@ -409,7 +409,7 @@ export function createHubServer(options = {}) {
           return;
         }
       }
-      const message = store.sendMessage({
+      const sent = store.sendMessage({
         threadId: thread.id,
         from,
         to,
@@ -418,9 +418,12 @@ export function createHubServer(options = {}) {
         body: body.body,
         payload: body.payload,
         ownedPaths: body.ownedPaths,
+        dedupeKey: body.dedupeKey ?? body.dedupe_key,
         needsReply: body.needsReply ?? body.needs_reply,
       });
-      json(res, 201, { ok: true, message, threadId: thread.id });
+      const deduplicated = Boolean(sent?.deduplicated);
+      const message = deduplicated ? (({ deduplicated: _omit, ...rest }) => rest)(sent) : sent;
+      json(res, deduplicated ? 200 : 201, { ok: true, message, threadId: thread.id, deduplicated });
       return;
     }
 
@@ -428,14 +431,17 @@ export function createHubServer(options = {}) {
       const to = url.searchParams.get('to') === 'web' ? 'web' : 'agy';
       const limit = Math.max(1, Math.min(50, Number(url.searchParams.get('limit')) || 5));
       const maxBodyChars = Math.max(0, Math.min(MAX_MESSAGE_BODY_CHARS, Number(url.searchParams.get('maxBodyChars')) || 3000));
-      const allMessages = store.getInbox({
+      const autoAck = ['1', 'true', 'yes'].includes(String(url.searchParams.get('autoAck') || '').toLowerCase());
+      const page = store.getInboxPage({
         to,
         threadId: url.searchParams.get('threadId') || undefined,
         webChatPath: url.searchParams.get('webChatPath') || undefined,
         agyConversationId: url.searchParams.get('agyConversationId') || undefined,
         unreadOnly: ['1', 'true', 'yes'].includes(String(url.searchParams.get('unreadOnly') || '').toLowerCase()),
+        afterId: url.searchParams.get('afterId') || undefined,
+        limit,
       });
-      const messages = allMessages.slice(-limit).map((message) => {
+      const messages = page.messages.map((message) => {
         const bodyLength = String(message.body || '').length;
         const truncated = maxBodyChars > 0 && bodyLength > maxBodyChars;
         return {
@@ -446,7 +452,18 @@ export function createHubServer(options = {}) {
           ...(to === 'web' ? { renderedReceipt: renderReceipt(message) } : {}),
         };
       });
-      json(res, 200, { ok: true, messages, count: messages.length, total: allMessages.length });
+      let ackedIds = [];
+      if (autoAck) {
+        const unreadIds = messages.filter((item) => item.unread !== false).map((item) => item.id);
+        if (unreadIds.length) ackedIds = store.ackMessages(unreadIds, 'acknowledged');
+      }
+      json(res, 200, {
+        ok: true,
+        messages,
+        count: messages.length,
+        total: page.total,
+        ...(autoAck ? { ackedIds } : {}),
+      });
       return;
     }
 
@@ -456,20 +473,21 @@ export function createHubServer(options = {}) {
         json(res, 400, { ok: false, error: 'messageIds must be an array' });
         return;
       }
-      const acked = store.ackMessages(body.messageIds, body.deliveryState || 'acknowledged');
       let thread = null;
       let relayThreadId = body.incrementAutoRelayThreadId;
       if (relayThreadId === true) {
         const first = store.state.messages.find((message) => message.id === body.messageIds[0]);
         relayThreadId = first?.threadId || '';
       }
-      if (relayThreadId) {
-        thread = store.incrementAutoRelay(relayThreadId);
-        if (!thread) {
-          json(res, 404, { ok: false, error: 'Thread not found for auto relay' });
-          return;
-        }
+      if (relayThreadId && !store.findThread({ threadId: relayThreadId })) {
+        json(res, 404, { ok: false, error: 'Thread not found for auto relay' });
+        return;
       }
+      const acked = store.ackMessages(body.messageIds, body.deliveryState || 'acknowledged', { persist: false });
+      if (relayThreadId) {
+        thread = store.incrementAutoRelay(relayThreadId, { persist: false });
+      }
+      if (acked.length || thread) store.save();
       json(res, 200, { ok: true, acked, thread });
       return;
     }
@@ -517,7 +535,8 @@ export function createHubServer(options = {}) {
       const adaptiveModel = ['web_heavy', 'conserve'].includes(routing.mode)
         ? (routing.recommendedAgyModel || 'flash')
         : (store.settings.defaultAgyModel || 'pro');
-      const model = body.model || adaptiveModel;
+      const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
+      const model = requestedModel && requestedModel.toLowerCase() !== 'auto' ? requestedModel : adaptiveModel;
       const task = store.createTask({
         threadId: thread.id,
         project: body.project,

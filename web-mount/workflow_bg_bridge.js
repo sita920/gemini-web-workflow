@@ -174,6 +174,14 @@ async function handleWorkflowMessage(message) {
     case "send": {
       const threadId = String(message.threadId || "");
       if (!threadId) throw Object.assign(new Error("threadId is required."), { code: "invalid_request" });
+      const needsReply = typeof message.needsReply === "boolean"
+        ? message.needsReply
+        : typeof message.needs_reply === "boolean"
+          ? message.needs_reply
+          : undefined;
+      const dedupeKey = typeof (message.dedupeKey ?? message.dedupe_key) === "string"
+        ? String(message.dedupeKey ?? message.dedupe_key).trim()
+        : "";
       return hubRequest("/api/messages/send", {
         method: "POST",
         body: {
@@ -185,6 +193,8 @@ async function handleWorkflowMessage(message) {
           body: String(message.body ?? message.message ?? ""),
           ...(message.payload !== undefined ? { payload: message.payload } : {}),
           ...(Array.isArray(message.ownedPaths) ? { ownedPaths: message.ownedPaths.filter((p) => typeof p === "string") } : {}),
+          ...(needsReply !== undefined ? { needsReply } : {}),
+          ...(dedupeKey ? { dedupeKey } : {}),
         },
       });
     }
