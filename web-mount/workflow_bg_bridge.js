@@ -115,7 +115,20 @@ function asObject(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : {};
 }
 
-async function handleWorkflowMessage(message) {
+function normalizeGeminiPath(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  try {
+    const url = new URL(raw, WORKFLOW_ORIGIN);
+    if (/^https?:/i.test(raw) && url.origin !== WORKFLOW_ORIGIN) return "";
+    const pathname = url.pathname.replace(/\/+$/, "") || "/";
+    return pathname;
+  } catch {
+    return "";
+  }
+}
+
+async function handleWorkflowMessage(message, sender = {}) {
   const op = String(message?.op || "");
   switch (op) {
     case "inbox":
@@ -171,6 +184,32 @@ async function handleWorkflowMessage(message) {
         method: "POST",
         body: { stopped: message.stopped !== false },
       });
+    case "bind_web": {
+      const explicit = typeof message.webChatPath === "string" ? message.webChatPath : "";
+      const senderUrl = String(sender?.tab?.url || sender?.url || "");
+      const webChatPath = normalizeGeminiPath(explicit || senderUrl);
+      if (!webChatPath || webChatPath === "/") {
+        throw Object.assign(new Error("A Gemini chat pathname is required."), { code: "invalid_request" });
+      }
+      return hubRequest("/api/threads/bind-web", {
+        method: "POST",
+        body: {
+          ...(typeof message.threadId === "string" && message.threadId.trim() ? { threadId: message.threadId.trim() } : {}),
+          webChatPath,
+          ...(typeof message.project === "string" && message.project.trim() ? { project: message.project.trim() } : {}),
+          ...(message.createNew === true ? { createNew: true } : {}),
+        },
+      });
+    }
+    case "unlink": {
+      const threadId = typeof message.threadId === "string" ? message.threadId.trim() : "";
+      if (!threadId) throw Object.assign(new Error("threadId is required."), { code: "invalid_request" });
+      const target = message.target === "both" ? "both" : "web";
+      return hubRequest("/api/threads/unlink", {
+        method: "POST",
+        body: { threadId, target },
+      });
+    }
     case "send": {
       const threadId = String(message.threadId || "");
       if (!threadId) throw Object.assign(new Error("threadId is required."), { code: "invalid_request" });
@@ -232,7 +271,7 @@ ext?.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
     sendResponse({ ok: false, error: { code: "forbidden_origin", message: "Only the Gemini top frame may use this relay." } });
     return false;
   }
-  handleWorkflowMessage(message)
+  handleWorkflowMessage(message, sender)
     .then((data) => sendResponse({ ok: true, data }))
     .catch((error) => sendResponse({
       ok: false,

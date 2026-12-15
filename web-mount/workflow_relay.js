@@ -370,6 +370,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         .capsule{display:flex;align-items:center;gap:9px;min-height:38px;padding:8px 12px;border:1px solid rgba(130,170,255,.35);border-radius:14px;background:linear-gradient(135deg,rgba(21,29,48,.96),rgba(12,17,30,.96));box-shadow:0 8px 28px rgba(0,0,0,.38);cursor:pointer;backdrop-filter:blur(12px)}
         .dot{width:8px;height:8px;border-radius:50%;background:#f59e0b;box-shadow:0 0 0 3px rgba(245,158,11,.13);flex:0 0 auto}
         .dot.online{background:#34d399;box-shadow:0 0 0 3px rgba(52,211,153,.14)}
+        .dot.pending{background:#f59e0b;box-shadow:0 0 0 3px rgba(245,158,11,.16)}
         .dot.offline{background:#ef4444;box-shadow:0 0 0 3px rgba(239,68,68,.13)}
         .label{font-size:12px;font-weight:700;letter-spacing:.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
         .badge{margin-left:auto;font-size:10px;line-height:18px;padding:0 7px;border-radius:9px;background:rgba(120,150,220,.22);color:#cfe0ff;white-space:nowrap}
@@ -395,6 +396,11 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         .err{font-size:10px;color:#ffb4b4;margin-top:6px}
         .no-reply{display:inline-block;margin-left:5px;padding:0 6px;border-radius:8px;background:rgba(148,163,184,.28);color:#dbe3f0;font-size:9px;font-weight:700}
         .no-reply::before{content:"· "}
+        .bind-box{display:none;flex-direction:column;gap:6px;margin:8px 0;padding:9px;border:1px dashed rgba(245,158,11,.38);border-radius:10px;background:rgba(245,158,11,.06)}
+        .bind-box .bind-line{display:flex;gap:6px;align-items:center}
+        .bind-box select,.bind-box input{flex:1 1 auto;min-width:0;background:rgba(8,12,22,.72);border:1px solid rgba(130,170,255,.28);border-radius:8px;color:#e9eef7;padding:5px 7px;font-size:10px}
+        .bind-box button{flex:0 0 auto}
+        .bound-actions{display:none;gap:6px;margin:-2px 0 8px}
       </style>
       <div class="wrap" id="wrap">
         <div class="capsule" id="capsule">
@@ -405,6 +411,20 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         <div class="drawer">
           <div class="row"><span class="title">Gemini Web ↔ Antigravity</span><span class="muted" id="conn">连接中…</span></div>
           <div class="thread" id="thread">尚未握手</div>
+          <div class="bind-box" id="bind-box">
+            <div class="muted">当前网页尚未绑定工作流线程（1:1 独立会话）</div>
+            <div class="bind-line">
+              <select id="bind-select" aria-label="选择已有线程"></select>
+              <button data-action="bind-existing">绑定此页</button>
+            </div>
+            <div class="bind-line">
+              <input id="bind-project" placeholder="项目名（如 antigravity）" aria-label="新项目名">
+              <button class="primary" data-action="bind-new">新建并绑定</button>
+            </div>
+          </div>
+          <div class="bound-actions" id="bound-actions">
+            <button data-action="unlink-web">解绑此页</button>
+          </div>
           <div class="meta" id="meta"></div>
           <div id="leases"></div>
           <div id="card"></div>
@@ -427,6 +447,8 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       inbox: [],
       thread: null,
       threadId: "",
+      threads: [],
+      lastPath: normalizePath(location.pathname),
       settings: { ...DEFAULT_SETTINGS },
       leases: [],
       latest: null,
@@ -593,17 +615,104 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       return `${(hash >>> 0).toString(16)}:${basis.length}`;
     }
 
+    function threadLabel(thread) {
+      const id = threadIdOf(thread);
+      const web = String(thread?.webChatPath || "").trim() ? "已绑网页" : "未绑网页";
+      const agy = String(thread?.agyConversationId || "").trim() ? "AGY已联" : "待AGY";
+      return `${thread?.project || "未命名"} · ${id.slice(0, 10)} · ${web} · ${agy}`;
+    }
+
+    async function bindExistingThread() {
+      const select = $("bind-select");
+      const threadId = String(select?.value || "").trim();
+      if (!threadId) {
+        state.error = "请选择要绑定的已有线程。";
+        render();
+        return;
+      }
+      try {
+        await runtimeSend({
+          channel: WORKFLOW_CHANNEL,
+          op: "bind_web",
+          threadId,
+          webChatPath: location.pathname,
+        });
+        state.error = "";
+        await poll();
+      } catch (error) {
+        state.error = error?.message || String(error);
+        render();
+      }
+    }
+
+    async function bindNewThread() {
+      const project = String($("bind-project")?.value || "").trim();
+      if (!project) {
+        state.error = "请输入项目名后再新建。";
+        render();
+        return;
+      }
+      try {
+        await runtimeSend({
+          channel: WORKFLOW_CHANNEL,
+          op: "bind_web",
+          createNew: true,
+          project,
+          webChatPath: location.pathname,
+        });
+        state.error = "";
+        const input = $("bind-project");
+        if (input) input.value = "";
+        await poll();
+      } catch (error) {
+        state.error = error?.message || String(error);
+        render();
+      }
+    }
+
+    async function unlinkWebPage() {
+      if (!state.threadId) return;
+      try {
+        await runtimeSend({
+          channel: WORKFLOW_CHANNEL,
+          op: "unlink",
+          threadId: state.threadId,
+          target: "web",
+        });
+        state.error = "";
+        await poll();
+      } catch (error) {
+        state.error = error?.message || String(error);
+        render();
+      }
+    }
+
     function render() {
       const wrap = $("wrap");
       const dot = $("dot");
-      dot.className = `dot ${state.connected ? "online" : "offline"}`;
+      const hasThread = Boolean(state.thread && threadIdOf(state.thread));
+      dot.className = `dot ${state.connected ? (hasThread ? "online" : "pending") : "offline"}`;
       $("conn").textContent = state.connected ? "Hub 在线" : "Hub 离线";
-      $("label").textContent = state.threadId ? `Workflow · ${state.threadId.slice(-8)}` : "Antigravity Workflow";
-      $("badge").textContent = `${state.inbox.length} 未读`;
-      $("thread").textContent = state.threadId
-        ? `线程 ${state.threadId}${state.thread?.project ? ` · ${state.thread.project}` : ""}`
-        : "尚未握手：请在 Bridge 面板创建/连接工作流线程";
-      const count = autoCountOf(state.thread);
+      $("label").textContent = hasThread
+        ? `Workflow · ${state.threadId.slice(-8)}`
+        : state.connected ? "Workflow · 未绑定此页" : "Antigravity Workflow";
+      $("badge").textContent = hasThread ? `${state.inbox.length} 未读` : "未绑定";
+      $("thread").textContent = hasThread
+        ? `线程 ${state.threadId}${state.thread?.project ? ` · ${state.thread.project}` : ""} · ${state.thread?.agyConversationId ? "AGY已联" : "待AGY联通"}`
+        : state.connected ? "此页尚未绑定：选择已有线程或新建 1:1 配对" : "尚未握手：请在 Bridge 面板创建/连接工作流线程";
+      const bindBox = $("bind-box");
+      bindBox.style.display = state.connected && !hasThread ? "flex" : "none";
+      $("bound-actions").style.display = hasThread ? "flex" : "none";
+      const bindSelect = $("bind-select");
+      const bindOptions = state.threads.length
+        ? state.threads.map((item) => `<option value="${esc(threadIdOf(item))}">${esc(threadLabel(item))}</option>`).join("")
+        : '<option value="">暂无已有线程</option>';
+      if (bindSelect.dataset.sig !== bindOptions) {
+        bindSelect.innerHTML = bindOptions;
+        bindSelect.dataset.sig = bindOptions;
+      }
+      bindSelect.disabled = !state.threads.length;
+      const count = hasThread ? autoCountOf(state.thread) : 0;
       const max = autoMaxOf();
       const routingLabel = state.relayPolicy?.routingLabel || state.routing?.label || "";
       const agyPct = state.routing?.agy?.available && state.routing?.agy?.usedPct !== null
@@ -623,7 +732,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
             return `<div class="lease"><span class="owner${owner === "AGY" ? " agy" : ""}">[${owner}]</span>${body}</div>`;
           }).join("")}`
         : "";
-      const latest = state.latest;
+      const latest = hasThread ? state.latest : null;
       if (latest) {
         const kind = String(latest.kind || latest.title || "回执");
         const unread = latest.unread !== false;
@@ -660,11 +769,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       const currentPath = normalizePath(location.pathname);
       const byPath = threads.find((thread) =>
         String(thread?.webChatPath || "").trim() && normalizePath(thread?.webChatPath) === currentPath);
-      if (byPath) return byPath;
-      const wanted = state.threadId;
-      const byId = wanted ? threads.find((thread) => threadIdOf(thread) === wanted) : null;
-      if (byId) return byId;
-      return threads.find((thread) => thread?.active !== false) || threads[0] || null;
+      return byPath || null;
     }
 
     function chooseInbox() {
@@ -676,12 +781,33 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         .sort((a, b) => toMs(a?.createdAt ?? a?.created) - toMs(b?.createdAt ?? b?.created));
     }
 
+    function resetForPathChange() {
+      const currentPath = normalizePath(location.pathname);
+      if (currentPath === state.lastPath) return false;
+      state.lastPath = currentPath;
+      state.thread = null;
+      state.threadId = "";
+      state.inbox = [];
+      state.latest = null;
+      state.inboxData = null;
+      state.dispatchedIds.clear();
+      state.lastDispatchedHash = "";
+      return true;
+    }
+
     async function poll() {
       if (state.polling) return;
       state.polling = true;
       try {
+        resetForPathChange();
         const webChatPath = location.pathname || "";
-        const requestedThreadId = state.threadId || undefined;
+        const currentPath = normalizePath(webChatPath);
+        const boundPathThread = state.thread
+          && String(state.thread.webChatPath || "").trim()
+          && normalizePath(state.thread.webChatPath) === currentPath
+          ? state.thread
+          : null;
+        const requestedThreadId = boundPathThread ? threadIdOf(boundPathThread) : undefined;
         const stateReply = await runtimeSend({
           channel: WORKFLOW_CHANNEL,
           op: "state",
@@ -692,6 +818,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
           limit: 10,
           maxBodyChars: 2400,
         });
+        if (normalizePath(location.pathname) !== currentPath) return;
         const snapshot = stateReply?.state ?? stateReply?.data ?? stateReply ?? {};
         state.stateData = snapshot;
         state.settings = { ...DEFAULT_SETTINGS, ...(snapshot.settings || stateReply?.settings || {}) };
@@ -699,35 +826,43 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         state.routing = snapshot.routing || null;
         state.webMountHash = String(snapshot.webMountHash || "");
         if (stateReply?.loadedShellHash) state.loadedShellHash = String(stateReply.loadedShellHash);
-        const thread = chooseThread(snapshot);
+        state.threads = normalize(snapshot?.threads, ["threads", "activeThreads", "items"]);
+        const thread = chooseThread(state.threads);
         state.thread = thread;
-        const resolvedThreadId = threadIdOf(thread) || state.threadId;
-        state.threadId = resolvedThreadId;
+        state.threadId = thread ? threadIdOf(thread) : "";
         const leases = normalize(snapshot?.leases ?? snapshot?.fileLeases, ["leases", "fileLeases", "items"]);
         state.leases = leases.filter((lease) =>
           lease && lease.active !== false && ["web", "agy"].includes(String(lease.owner || "web").toLowerCase()));
-        try {
-          const canReuseCompactInbox = Array.isArray(snapshot.inbox)
-            && (!resolvedThreadId || resolvedThreadId === requestedThreadId || Boolean(thread?.webChatPath && normalizePath(thread.webChatPath) === normalizePath(webChatPath)));
-          state.inboxData = canReuseCompactInbox
-            ? { ok: true, messages: snapshot.inbox, count: snapshot.inbox.length, total: Number(snapshot.unreadCount ?? snapshot.inbox.length) }
-            : await runtimeSend({
-              channel: WORKFLOW_CHANNEL,
-              op: "inbox",
-              threadId: state.threadId || undefined,
-              webChatPath,
-              unreadOnly: true,
-            });
-          state.inbox = chooseInbox();
-          const priority = ["task_report", "handoff", "question", "review", "note"];
-          state.latest = priority
-            .map((kind) => [...state.inbox].reverse().find((item) => String(item?.kind || "").toLowerCase() === kind))
-            .find(Boolean) || state.inbox[0] || null;
+        if (!thread) {
+          state.inbox = [];
+          state.latest = null;
+          state.inboxData = null;
           state.connected = true;
           state.error = "";
-        } catch (inboxError) {
-          state.connected = false;
-          state.error = inboxError?.message || String(inboxError);
+        } else {
+          try {
+            const canReuseCompactInbox = Array.isArray(snapshot.inbox)
+              && normalizePath(thread.webChatPath || "") === currentPath;
+            state.inboxData = canReuseCompactInbox
+              ? { ok: true, messages: snapshot.inbox, count: snapshot.inbox.length, total: Number(snapshot.unreadCount ?? snapshot.inbox.length) }
+              : await runtimeSend({
+                channel: WORKFLOW_CHANNEL,
+                op: "inbox",
+                threadId: state.threadId || undefined,
+                webChatPath,
+                unreadOnly: true,
+              });
+            state.inbox = chooseInbox();
+            const priority = ["task_report", "handoff", "question", "review", "note"];
+            state.latest = priority
+              .map((kind) => [...state.inbox].reverse().find((item) => String(item?.kind || "").toLowerCase() === kind))
+              .find(Boolean) || state.inbox[0] || null;
+            state.connected = true;
+            state.error = "";
+          } catch (inboxError) {
+            state.connected = false;
+            state.error = inboxError?.message || String(inboxError);
+          }
         }
       } catch (error) {
         state.connected = false;
@@ -781,7 +916,9 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     }
 
     function maybeAutoRelay() {
-      if (!state.connected || !state.threadId) return;
+      if (!state.connected || !state.thread || !state.threadId) return;
+      if (!String(state.thread.webChatPath || "").trim()) return;
+      if (normalizePath(state.thread.webChatPath) !== normalizePath(location.pathname)) return;
       if (!state.settings.autoRelayEnabled || state.settings.emergencyStopped) return;
       if (state.autoSending) return;
       const autoLatest = [...state.inbox].reverse().find((item) => !isNoReply(item, state.relayPolicy)) || null;
@@ -877,6 +1014,9 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       if (action === "send") fillAndMaybeSend(true);
       if (action === "auto") setAutoRelay(!state.settings.autoRelayEnabled);
       if (action === "stop") emergencyStop();
+      if (action === "bind-existing") bindExistingThread();
+      if (action === "bind-new") bindNewThread();
+      if (action === "unlink-web") unlinkWebPage();
       if (action === "reload") {
         runtimeSend({ channel: WORKFLOW_CHANNEL, op: "reload_extension" }).catch((error) => {
           state.error = error?.message || String(error);
@@ -898,6 +1038,12 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       }, document.hidden ? 10000 : 3000);
     }
     document.addEventListener("visibilitychange", schedule);
+    window.setInterval(() => {
+      if (resetForPathChange()) {
+        render();
+        void poll();
+      }
+    }, 800);
     render();
     poll().finally(schedule);
   }

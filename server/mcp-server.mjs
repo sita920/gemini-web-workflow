@@ -10,7 +10,7 @@ const DATA_DIR = resolve(process.env.GEMINI_WEB_WORKFLOW_DATA_DIR || join(PLUGIN
 const RUNTIME_FILE = join(DATA_DIR, 'hub-runtime.json');
 const HUB_PORT = Number(process.env.GEMINI_WEB_WORKFLOW_PORT || 47665);
 const RESOURCE_URI = 'ui://gemini-web-workflow/panel.html';
-const SERVER_INFO = { name: 'gemini-web-workflow', version: '0.3.2' };
+const SERVER_INFO = { name: 'gemini-web-workflow', version: '0.4.0' };
 
 const FALLBACK_PANEL = `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -140,7 +140,13 @@ const tools = [
   {
     name: 'open_workflow_panel',
     description: 'Open the Gemini Web Workflow panel for the current conversation window.',
-    inputSchema: emptySchema,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agyConversationId: { type: 'string', description: 'Optional hint: the AGY conversation opening the panel' },
+      },
+      additionalProperties: false,
+    },
     _meta: openMeta,
     handler: async () => {
       const runtime = await ensureHub();
@@ -181,8 +187,10 @@ const tools = [
         threadId: { type: 'string' },
         webChatPath: { type: 'string' },
         project: { type: 'string' },
+        projectRoot: { type: 'string' },
         agyConversationId: { type: 'string' },
         agyMode: { type: 'string' },
+        createNew: { type: 'boolean', description: 'Always create a fresh thread for this conversation instead of reusing an existing one' },
       },
       additionalProperties: false,
     },
@@ -191,6 +199,23 @@ const tools = [
       if (!agyConversationId) return toolResult({ ok: false, error: 'agyConversationId is required' }, { isError: true });
       const data = await hubFetch('/api/threads/link-agy', { method: 'POST', body: { ...args, agyConversationId } });
       return toolResult({ ...data, roleCharter: data.roleCharter || DEFAULT_ROLE_CHARTER }, { text: `Linked thread ${data.thread?.id || ''} to conversation ${agyConversationId}. Charter included.` });
+    },
+  },
+  {
+    name: 'workflow_unlink_session',
+    description: 'Detach the AGY conversation, Web chat, or both links from a workflow thread without deleting the thread.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        threadId: { type: 'string' },
+        target: { type: 'string', enum: ['agy', 'web', 'both'] },
+      },
+      required: ['threadId'],
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const data = await hubFetch('/api/threads/unlink', { method: 'POST', body: args });
+      return toolResult(data, { text: `Unlinked ${data.unlinked || 'both'} side from thread ${data.thread?.id || ''}.` });
     },
   },
   {
@@ -413,7 +438,8 @@ const tools = [
     _meta: appMeta,
     handler: async () => {
       const state = await hubFetch('/api/state');
-      state.currentConversationId = process.env.ANTIGRAVITY_CONVERSATION_ID || state.lsRegistration?.conversationId || null;
+      state.currentConversationId = process.env.ANTIGRAVITY_CONVERSATION_ID || null;
+      state.lastHookConversationId = state.lsRegistration?.conversationId || null;
       return toolResult(state, { text: 'Snapshot loaded.' });
     },
   },
@@ -464,8 +490,10 @@ const tools = [
         threadId: { type: 'string' },
         webChatPath: { type: 'string' },
         project: { type: 'string' },
+        projectRoot: { type: 'string' },
         agyConversationId: { type: 'string' },
         agyMode: { type: 'string' },
+        createNew: { type: 'boolean', description: 'Always create a fresh thread for this conversation' },
       },
       additionalProperties: false,
     },
@@ -475,6 +503,49 @@ const tools = [
       ensureValidConversation(agyConversationId);
       const data = await hubFetch('/api/threads/link-agy', { method: 'POST', body: { ...args, agyConversationId } });
       return toolResult(data, { text: 'Conversation linked.' });
+    },
+  },
+  {
+    name: 'app_bind_web_chat',
+    description: 'App-only: bind a Gemini Web chat path to a new or existing workflow thread (1:1 exclusive).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        threadId: { type: 'string' },
+        webChatPath: { type: 'string' },
+        project: { type: 'string' },
+        projectRoot: { type: 'string' },
+        createNew: { type: 'boolean' },
+      },
+      required: ['webChatPath'],
+      additionalProperties: false,
+    },
+    _meta: appMeta,
+    handler: async (args) => {
+      const data = await hubFetch('/api/threads/bind-web', { method: 'POST', body: args });
+      return toolResult(data, {
+        text: data.created
+          ? `Created thread ${data.thread?.id || ''} and bound it to ${data.thread?.webChatPath || ''}.`
+          : `Bound thread ${data.thread?.id || ''} to ${data.thread?.webChatPath || ''}.`,
+      });
+    },
+  },
+  {
+    name: 'app_unlink_thread',
+    description: 'App-only: unlink the AGY conversation, Web chat, or both from a workflow thread.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        threadId: { type: 'string' },
+        target: { type: 'string', enum: ['agy', 'web', 'both'] },
+      },
+      required: ['threadId'],
+      additionalProperties: false,
+    },
+    _meta: appMeta,
+    handler: async (args) => {
+      const data = await hubFetch('/api/threads/unlink', { method: 'POST', body: args });
+      return toolResult(data, { text: `Unlinked ${data.unlinked || 'both'} side from thread ${data.thread?.id || ''}.` });
     },
   },
   {

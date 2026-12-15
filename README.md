@@ -1,4 +1,4 @@
-# Gemini Web Workflow (v0.3.2)
+# Gemini Web Workflow (v0.4.0)
 
 ## Overview
 
@@ -55,6 +55,12 @@ No manual quota forms, no fragile browser DOM scraping, and no direct Language S
 - `lsRegistration.csrfToken` stays in Hub memory only (never persisted to `workflow-state.json` or exposed via APIs).
 - `workflow_config.json` is excluded from `web_accessible_resources`; `host_permissions` is narrowed to the configured loopback port.
 - Emergency stop returns HTTP `423` on mutating endpoints while keeping status, ack, and lease release operational.
+
+## v0.4.0 Multi-Conversation 1:1 Free Linking
+
+- Any Antigravity conversation can independently link to its own Gemini Web chat without hijacking other conversations or leaking inbox messages across chats.
+- Hub enforces strict `webChatPath` isolation (unbound pages get empty inbox / zero auto-relay) and 1:1 exclusivity via `POST /api/threads/bind-web`, `POST /api/threads/link-agy` (`createNew: true`), and `POST /api/threads/unlink` (`agy` / `web` / `both`).
+- Web capsule detects unbound pages and offers one-click **绑定此页 / 新建并绑定 / 解绑此页**; the AGY panel prioritizes the host `AUX_PANE` conversation ID and provides **＋ 新建配对**, **联通/改绑/解绑本对话**, and inline Web chat binding.
 
 ## v0.3.2 Automatic Quota Collection
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,146 +42,149 @@ async function api(path, { method = 'GET', body } = {}) {
   return { status: response.status, json: await response.json() };
 }
 
-function startRpcClient() {
-  const child = spawn(process.execPath, [join(PLUGIN_ROOT, 'server', 'mcp-server.mjs')], {
-    cwd: PLUGIN_ROOT,
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-    env: { ...process.env, GEMINI_WEB_WORKFLOW_DATA_DIR: dataDir },
+function childEnv(extraEnv = {}) {
+  const env = { ...process.env, GEMINI_WEB_WORKFLOW_DATA_DIR: dataDir, ...extraEnv };
+  for (const key of ['ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_CSRF_TOKEN', 'ANTIGRAVITY_SERVER_CSRF_TOKEN', 'ANTIGRAVITY_CONVERSATION_ID']) {
+    if (!Object.prototype.hasOwnProperty.call(extraEnv, key)) delete env[key];
+  }
+  return env;
+}
+
+let spawnSeq = 0;
+
+/**
+ * Sandbox-safe child stdio: the Windows job used by the test runner rejects
+ * named-pipe stdio, so pass regular files as the child's stdin/stdout/stderr.
+ * This still exercises the real child entrypoint and JSON stdio protocol.
+ */
+function spawnWithFiles(scriptPath, args = [], { input = '', env = {}, timeout = 10000, shell = false } = {}) {
+  const spawnDir = join(root, 'spawn');
+  mkdirSync(spawnDir, { recursive: true });
+  const id = `${process.pid}-${++spawnSeq}`;
+  const inputPath = join(spawnDir, `${id}.in`);
+  const outputPath = join(spawnDir, `${id}.out`);
+  const errorPath = join(spawnDir, `${id}.err`);
+  writeFileSync(inputPath, input);
+  const inputFd = openSync(inputPath, 'r');
+  const outputFd = openSync(outputPath, 'w');
+  const errorFd = openSync(errorPath, 'w');
+  let child;
+  try {
+    child = shell
+      ? spawn(scriptPath, {
+        cwd: PLUGIN_ROOT,
+        windowsHide: true,
+        shell: true,
+        env,
+        stdio: [inputFd, outputFd, errorFd],
+      })
+      : spawn(process.execPath, [scriptPath, ...args], {
+        cwd: PLUGIN_ROOT,
+        windowsHide: true,
+        env,
+        stdio: [inputFd, outputFd, errorFd],
+      });
+  } catch (error) {
+    for (const fd of [inputFd, outputFd, errorFd]) {
+      try { closeSync(fd); } catch { /* best effort */ }
+    }
+    throw error;
+  }
+  return new Promise((resolvePromise, reject) => {
+    let settled = false;
+    const closeFiles = () => {
+      for (const fd of [inputFd, outputFd, errorFd]) {
+        try { closeSync(fd); } catch { /* best effort */ }
+      }
+    };
+    const finish = (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      closeFiles();
+      let out = '';
+      let err = '';
+      try { out = readFileSync(outputPath, 'utf-8'); } catch { /* best effort */ }
+      try { err = readFileSync(errorPath, 'utf-8'); } catch { /* best effort */ }
+      resolvePromise({ code, signal, out, err });
+    };
+    const timer = setTimeout(() => {
+      child.kill();
+      finish(null, 'timeout');
+    }, timeout);
+    child.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      closeFiles();
+      reject(error);
+    });
+    child.on('close', (code, signal) => finish(code, signal));
   });
-  let buffer = '';
+}
+
+function startRpcClient(extraEnv = {}) {
+  const env = childEnv({ ANTIGRAVITY_LS_ADDRESS: '', ...extraEnv });
   let nextId = 1;
-  const pending = new Map();
-  const stderr = [];
-  child.stderr.setEncoding('utf-8');
-  child.stderr.on('data', (chunk) => stderr.push(chunk));
-  child.stdout.setEncoding('utf-8');
-  child.stdout.on('data', (chunk) => {
-    buffer += chunk;
-    let index;
-    while ((index = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, index).trim();
-      buffer = buffer.slice(index + 1);
-      if (!line) continue;
+
+  async function request(method, params = {}, timeout = 10000) {
+    const id = nextId++;
+    const result = await spawnWithFiles(join(PLUGIN_ROOT, 'server', 'mcp-server.mjs'), [], {
+      input: `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`,
+      env,
+      timeout,
+    });
+    for (const line of result.out.split(/\r?\n/)) {
+      if (!line.trim()) continue;
       let message;
       try {
         message = JSON.parse(line);
       } catch {
         continue;
       }
-      if (message.id && pending.has(message.id)) {
-        const { resolve: resolvePromise, reject, timer } = pending.get(message.id);
-        clearTimeout(timer);
-        pending.delete(message.id);
-        if (message.error) reject(new Error(JSON.stringify(message.error)));
-        else resolvePromise(message.result);
-      }
+      if (message.id !== id) continue;
+      if (message.error) throw new Error(JSON.stringify(message.error));
+      return message.result;
     }
-  });
-  child.on('exit', (code) => {
-    for (const { reject, timer } of pending.values()) {
-      clearTimeout(timer);
-      reject(new Error(`MCP exited ${code}: ${stderr.join('')}`));
-    }
-    pending.clear();
-  });
-
-  function request(method, params = {}, timeout = 10000) {
-    const id = nextId++;
-    return new Promise((resolvePromise, reject) => {
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        reject(new Error(`MCP timeout waiting for ${method}; stderr=${stderr.join('')}`));
-      }, timeout);
-      pending.set(id, { resolve: resolvePromise, reject, timer });
-      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-    });
+    throw new Error(`MCP exited ${result.code ?? result.signal} waiting for ${method}; stderr=${result.err.trim()}; stdout=${result.out.slice(-600)}`);
   }
 
   return {
-    child,
     request,
-    stderr: () => stderr.join(''),
-    async close() {
-      child.stdin.end();
-      if (child.exitCode === null) {
-        await new Promise((resolvePromise) => {
-          const timer = setTimeout(() => {
-            child.kill();
-            resolvePromise();
-          }, 1500);
-          child.once('exit', () => {
-            clearTimeout(timer);
-            resolvePromise();
-          });
-        });
-      }
-    },
+    stderr: () => '',
+    async close() {},
   };
 }
 
-function runHook(input, extraEnv = {}) {
-  return new Promise((resolvePromise, reject) => {
-    const child = spawn(process.execPath, [join(PLUGIN_ROOT, 'hooks', 'pre-invocation.mjs')], {
-      cwd: PLUGIN_ROOT,
-      windowsHide: true,
-      env: { ...process.env, GEMINI_WEB_WORKFLOW_DATA_DIR: dataDir, ...extraEnv },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    let out = '';
-    let err = '';
-    const timer = setTimeout(() => {
-      child.kill();
-      reject(new Error('Hook timed out'));
-    }, 5000);
-    child.stdout.setEncoding('utf-8');
-    child.stderr.setEncoding('utf-8');
-    child.stdout.on('data', (chunk) => { out += chunk; });
-    child.stderr.on('data', (chunk) => { err += chunk; });
-    child.on('error', reject);
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      if (code !== 0) return reject(new Error(`Hook exit ${code}: ${err}`));
-      try {
-        resolvePromise(JSON.parse(out));
-      } catch {
-        reject(new Error(`Hook emitted invalid JSON: ${out}`));
-      }
-    });
-    child.stdin.end(JSON.stringify(input));
+async function runHook(input, extraEnv = {}) {
+  const result = await spawnWithFiles(join(PLUGIN_ROOT, 'hooks', 'pre-invocation.mjs'), [], {
+    input: JSON.stringify(input),
+    env: childEnv(extraEnv),
+    timeout: 5000,
   });
+  if (result.code !== 0) throw new Error(`Hook exit ${result.code ?? result.signal}: ${result.err}`);
+  try {
+    return JSON.parse(result.out);
+  } catch {
+    throw new Error(`Hook emitted invalid JSON: ${result.out}`);
+  }
 }
 
-function runPortableHook(input) {
+async function runPortableHook(input) {
   const config = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'hooks.json'), 'utf-8'));
   const command = config['gemini-web-workflow-inbox'].PreInvocation[0].command;
-  return new Promise((resolvePromise, reject) => {
-    const child = spawn(command, {
-      cwd: PLUGIN_ROOT,
-      windowsHide: true,
-      shell: true,
-      env: { ...process.env, GEMINI_WEB_WORKFLOW_DATA_DIR: dataDir },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    let out = '';
-    let err = '';
-    const timer = setTimeout(() => { child.kill(); reject(new Error('Portable hook timed out')); }, 5000);
-    child.stdout.setEncoding('utf-8');
-    child.stderr.setEncoding('utf-8');
-    child.stdout.on('data', (chunk) => { out += chunk; });
-    child.stderr.on('data', (chunk) => { err += chunk; });
-    child.on('error', reject);
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      if (code !== 0) return reject(new Error(`Portable hook exit ${code}: ${err}`));
-      try {
-        resolvePromise(JSON.parse(out));
-      } catch {
-        reject(new Error(`Portable hook invalid JSON: ${out}`));
-      }
-    });
-    child.stdin.end(JSON.stringify(input));
+  const result = await spawnWithFiles(command, [], {
+    input: JSON.stringify(input),
+    env: childEnv(),
+    timeout: 5000,
+    shell: true,
   });
+  if (result.code !== 0) throw new Error(`Portable hook exit ${result.code ?? result.signal}: ${result.err}`);
+  try {
+    return JSON.parse(result.out);
+  } catch {
+    throw new Error(`Portable hook invalid JSON: ${result.out}`);
+  }
 }
 
 let rpc;
@@ -260,7 +263,7 @@ try {
   assert.doesNotMatch(linkedSecond.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW CHARTER/);
   assert.deepEqual(await runPortableHook({ conversationId: 'conv-unlinked', artifactDirectoryPath: root }), {});
 
-  rpc = startRpcClient();
+  rpc = startRpcClient({ ANTIGRAVITY_CONVERSATION_ID: 'conv-host-mcp' });
   const init = await rpc.request('initialize', {
     protocolVersion: '2024-11-05',
     capabilities: {},
@@ -275,6 +278,7 @@ try {
     'open_workflow_panel',
     'workflow_status',
     'workflow_link_session',
+    'workflow_unlink_session',
     'workflow_get_inbox',
     'workflow_ack_messages',
     'workflow_send_to_web',
@@ -287,6 +291,8 @@ try {
     'app_update_settings',
     'app_toggle_emergency_stop',
     'app_link_current_conversation',
+    'app_bind_web_chat',
+    'app_unlink_thread',
     'app_ack_agy_message',
     'app_release_lease',
     'app_reset_relay',
@@ -297,17 +303,97 @@ try {
   const openTool = listed.tools.find((tool) => tool.name === 'open_workflow_panel');
   assert.equal(openTool._meta.ui.resourceUri, 'ui://gemini-web-workflow/panel.html');
   assert.equal(openTool._meta['com.google.antigravity/ui'].entrypoints.length, 2);
+  assert.equal(openTool.inputSchema.properties.agyConversationId.type, 'string');
   const sendTool = listed.tools.find((tool) => tool.name === 'workflow_send_to_web');
   assert.equal(sendTool.inputSchema.properties.payload, undefined);
   assert.equal(sendTool.inputSchema.properties.payloadJson.type, 'string');
   const appTool = listed.tools.find((tool) => tool.name === 'app_get_snapshot');
   assert.deepEqual(appTool._meta.ui.visibility, ['app']);
+  const linkTool = listed.tools.find((tool) => tool.name === 'workflow_link_session');
+  assert.equal(linkTool.inputSchema.properties.createNew.type, 'boolean');
+  assert.equal(linkTool.inputSchema.properties.projectRoot.type, 'string');
+  const unlinkTool = listed.tools.find((tool) => tool.name === 'workflow_unlink_session');
+  assert.deepEqual(unlinkTool.inputSchema.properties.target.enum, ['agy', 'web', 'both']);
+  assert.deepEqual(unlinkTool.inputSchema.required, ['threadId']);
+  const appBindTool = listed.tools.find((tool) => tool.name === 'app_bind_web_chat');
+  assert.deepEqual(appBindTool._meta.ui.visibility, ['app']);
+  assert.deepEqual(appBindTool.inputSchema.required, ['webChatPath']);
+  assert.equal(appBindTool.inputSchema.properties.createNew.type, 'boolean');
+  const appUnlinkTool = listed.tools.find((tool) => tool.name === 'app_unlink_thread');
+  assert.deepEqual(appUnlinkTool._meta.ui.visibility, ['app']);
+  assert.deepEqual(appUnlinkTool.inputSchema.properties.target.enum, ['agy', 'web', 'both']);
+  const appLinkTool = listed.tools.find((tool) => tool.name === 'app_link_current_conversation');
+  assert.equal(appLinkTool.inputSchema.properties.createNew.type, 'boolean');
+  assert.equal(appLinkTool.inputSchema.properties.projectRoot.type, 'string');
 
   const linkResult = await rpc.request('tools/call', {
     name: 'workflow_link_session',
     arguments: { threadId, agyConversationId: 'conv-hook-1' },
   });
   assert.equal(linkResult.structuredContent.roleCharter, DEFAULT_ROLE_CHARTER);
+
+  const multiLinked = await rpc.request('tools/call', {
+    name: 'workflow_link_session',
+    arguments: {
+      agyConversationId: 'conv-mcp-new',
+      project: 'mcp-multi',
+      projectRoot: 'C:/McpRoot',
+      createNew: true,
+    },
+  });
+  const multiThread = multiLinked.structuredContent.thread;
+  assert.equal(multiLinked.structuredContent.created, true);
+  assert.notEqual(multiThread.id, threadId);
+  assert.equal(multiThread.agyConversationId, 'conv-mcp-new');
+  assert.equal(multiThread.projectRoot, 'C:/McpRoot');
+  const originalThreadStillLinked = await api(`/api/threads?threadId=${threadId}`);
+  assert.equal(originalThreadStillLinked.json.threads[0].agyConversationId, 'conv-hook-1');
+  const multiUnlinked = await rpc.request('tools/call', {
+    name: 'workflow_unlink_session',
+    arguments: { threadId: multiThread.id, target: 'agy' },
+  });
+  assert.equal(multiUnlinked.structuredContent.unlinked, 'agy');
+  assert.equal(multiUnlinked.structuredContent.thread.agyConversationId, '');
+  assert.equal(multiUnlinked.structuredContent.thread.linkedAt, null);
+
+  const appLinked = await rpc.request('tools/call', {
+    name: 'app_link_current_conversation',
+    arguments: { agyConversationId: 'conv-app-new', project: 'app-multi', createNew: true },
+  });
+  assert.equal(appLinked.structuredContent.created, true);
+  assert.equal(appLinked.structuredContent.thread.agyConversationId, 'conv-app-new');
+  assert.notEqual(appLinked.structuredContent.thread.id, multiThread.id);
+
+  const appBound = await rpc.request('tools/call', {
+    name: 'app_bind_web_chat',
+    arguments: {
+      webChatPath: 'https://gemini.google.com/app/mcp-bound/?tab=chat#latest',
+      project: 'mcp-bound-project',
+      projectRoot: 'C:/McpBound',
+    },
+  });
+  assert.equal(appBound.structuredContent.created, true);
+  assert.equal(appBound.structuredContent.thread.webChatPath, '/app/mcp-bound');
+  assert.equal(appBound.structuredContent.thread.project, 'mcp-bound-project');
+  const appBoundId = appBound.structuredContent.thread.id;
+  const appBoundAgain = await rpc.request('tools/call', {
+    name: 'app_bind_web_chat',
+    arguments: { webChatPath: '/app/mcp-bound/' },
+  });
+  assert.equal(appBoundAgain.structuredContent.created, false);
+  assert.equal(appBoundAgain.structuredContent.thread.id, appBoundId);
+  const appUnlinkedWeb = await rpc.request('tools/call', {
+    name: 'app_unlink_thread',
+    arguments: { threadId: appBoundId, target: 'web' },
+  });
+  assert.equal(appUnlinkedWeb.structuredContent.unlinked, 'web');
+  assert.equal(appUnlinkedWeb.structuredContent.thread.webChatPath, '');
+  const appUnlinkedBoth = await rpc.request('tools/call', {
+    name: 'app_unlink_thread',
+    arguments: { threadId: appLinked.structuredContent.thread.id, target: 'both' },
+  });
+  assert.equal(appUnlinkedBoth.structuredContent.unlinked, 'both');
+  assert.equal(appUnlinkedBoth.structuredContent.thread.agyConversationId, '');
 
   const resources = await rpc.request('resources/list', {});
   assert.equal(resources.resources[0].uri, 'ui://gemini-web-workflow/panel.html');
@@ -323,7 +409,9 @@ try {
   assert.equal(snapshot.structuredContent.hubOnline, true);
   assert.ok(snapshot.structuredContent.hubPort > 0);
   assert.ok(snapshot.structuredContent.threads.some((thread) => thread.threadId === threadId));
-  assert.ok('currentConversationId' in snapshot.structuredContent);
+  assert.equal(snapshot.structuredContent.currentConversationId, 'conv-host-mcp');
+  assert.equal(snapshot.structuredContent.lastHookConversationId, 'conv-unlinked');
+  assert.equal(snapshot.structuredContent.lsRegistration.conversationId, 'conv-unlinked');
   const leaseId = snapshot.structuredContent.activeLeases[0]?.leaseId;
   assert.ok(leaseId);
 

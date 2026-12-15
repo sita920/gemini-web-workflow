@@ -108,7 +108,12 @@ interface Snapshot {
   routing?: RoutingInfo;
 }
 
-type ToolResult = { ok?: boolean; error?: string; settings?: Partial<Settings> } & Record<string, unknown>;
+type ToolResult = {
+  ok?: boolean;
+  error?: string;
+  settings?: Partial<Settings>;
+  thread?: { threadId?: string; id?: string };
+} & Record<string, unknown>;
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -197,6 +202,7 @@ const state = {
   surfaceHint: null as Surface | null,
   snapshot: null as Snapshot | null,
   selectedThreadId: "",
+  panelConversationId: "",
   settings: { ...DEFAULT_SETTINGS },
   emergencyStopped: false,
   emergencyBusy: false,
@@ -252,8 +258,8 @@ function detectSurface(): Surface {
     .filter((v) => typeof v === "string")
     .join(" ")
     .toLowerCase();
+  if (/aux|side[_ -]?panel|conversation|chat|thread/.test(hints)) return "aux_pane";
   if (/global|launcher|standalone|sidebar|main/.test(hints)) return "global";
-  if (/aux|side|conversation|chat|thread/.test(hints)) return "aux_pane";
   if (ctx.toolInfo) return "aux_pane";
   if (state.snapshot?.currentConversationId) return "aux_pane";
   return "global";
@@ -330,11 +336,27 @@ function renderHeader(): void {
   setPill($("pill-surface"), "muted", surfaceLabel, surfaceLabel === "GLOBAL" ? "全局视图：仅保留手动控制" : "侧边栏视图：可联通当前对话");
   renderRoutingBadge();
 
-  const link = $("btn-link");
+  const link = $<HTMLButtonElement>("btn-link");
+  const unlinkAgy = $<HTMLButtonElement>("btn-unlink-agy");
   const canLink = state.connected && state.surface === "aux_pane" && !!hostCaps()?.serverTools;
+  const thread = selectedThread();
+  const currentId = text(state.snapshot?.currentConversationId).trim();
+  const boundToCurrent = Boolean(thread && currentId && text(thread.agyConversationId) === currentId);
+  const boundToOther = Boolean(thread && thread.agyConversationId && currentId && text(thread.agyConversationId) !== currentId);
   link.hidden = !canLink;
-  link.disabled = !canLink || !snap?.hubOnline;
-  link.title = !snap?.hubOnline ? "Hub 离线，无法联通" : "把当前对话绑定到选中线程";
+  link.textContent = boundToCurrent ? "已联通本对话" : boundToOther ? "改绑到本对话" : "联通到本对话";
+  link.disabled = !canLink || !snap?.hubOnline || !thread || boundToCurrent;
+  link.title = !snap?.hubOnline
+    ? "Hub 离线，无法联通"
+    : !thread
+      ? "请先选择线程"
+      : boundToCurrent
+        ? "该线程已绑定当前对话"
+        : boundToOther
+          ? "把该线程从另一对话改绑到当前对话"
+          : "把当前对话绑定到选中线程";
+  unlinkAgy.hidden = !(canLink && boundToCurrent);
+  unlinkAgy.disabled = !canLink || !boundToCurrent;
 
   $("conn-state").textContent = state.connected ? "● 已连接宿主" : state.preview ? "○ 静态预览" : "○ 正在连接";
 }
@@ -430,6 +452,8 @@ function linkedThread(): ThreadInfo | null {
 function renderThreads(): void {
   const threads = sortedThreads();
   const snap = state.snapshot;
+  const currentId = text(snap?.currentConversationId).trim();
+  const isBoundToCurrent = (t: ThreadInfo): boolean => Boolean(currentId && text(t.agyConversationId) === currentId);
   $("thread-count").textContent = `${threads.length} 线程`;
 
   if (threads.length && !threads.some((t) => t.threadId === state.selectedThreadId)) {
@@ -441,7 +465,10 @@ function renderThreads(): void {
   const options = threads.length
     ? threads
         .map((t) => {
-          const label = `${t.project || "未命名项目"} · ${text(t.threadId).slice(0, 12)}`;
+          const star = isBoundToCurrent(t) ? "★ " : "";
+          const web = text(t.webChatPath).trim() ? "已绑网页" : "未绑网页";
+          const agy = text(t.agyConversationId).trim() ? "AGY已联" : "待AGY";
+          const label = `${star}${t.project || "未命名项目"} · ${text(t.threadId).slice(0, 10)} · ${web} · ${agy}`;
           return `<option value="${esc(t.threadId)}">${esc(label)}</option>`;
         })
         .join("")
@@ -457,13 +484,24 @@ function renderThreads(): void {
   const thread = selectedThread();
   const tile = $("thread-card");
   tile.hidden = !thread;
-  const linked = linkedThread();
-  $("thread-linked").hidden = !(thread && linked && thread.threadId === linked.threadId);
+  const linked = Boolean(thread && isBoundToCurrent(thread));
+  const linkedBadge = $("thread-linked");
+  linkedBadge.hidden = !linked;
+  linkedBadge.textContent = "已联通本对话";
 
   if (thread) {
+    const webBound = Boolean(text(thread.webChatPath).trim());
+    const agyBound = Boolean(text(thread.agyConversationId).trim());
     $("tc-project").textContent = thread.project || "未命名项目";
     $("tc-status").textContent = statusLabel(thread.status);
     $("tc-role").textContent = roleLabel(thread.roleAgreement);
+    const webBadge = $("tc-web-badge");
+    webBadge.textContent = webBound ? "已绑网页" : "未绑网页";
+    webBadge.classList.toggle("ok", webBound);
+    const agyBadge = $("tc-agy-badge");
+    agyBadge.textContent = linked ? "AGY已联本对话" : agyBound ? "AGY已联其他" : "待AGY联通";
+    agyBadge.classList.toggle("ok", linked);
+    agyBadge.classList.toggle("warn", Boolean(agyBound && !linked));
     const pathEl = $("tc-path");
     const path = text(thread.webChatPath) || "—";
     const canOpen = /^https?:\/\//i.test(path) && !!hostCaps()?.openLinks;
@@ -480,6 +518,15 @@ function renderThreads(): void {
     resetBtn.title = !state.connected ? "未连接宿主" : count <= 0 ? "当前线程尚无接力轮次" : "把该线程的自动接力轮数归零";
     $("tc-updated").textContent = fmtTime(thread.updatedAt);
     $<HTMLElement>("tc-progress").style.width = `${clamp((count / maxTurns) * 100, 0, 100)}%`;
+
+    const toggleWeb = $<HTMLButtonElement>("btn-toggle-web-edit");
+    toggleWeb.textContent = webBound ? "修改网页" : "绑定网页";
+    const editInput = $<HTMLInputElement>("edit-web-path");
+    if (document.activeElement !== editInput) editInput.value = text(thread.webChatPath);
+    const saveWeb = $<HTMLButtonElement>("btn-save-web");
+    saveWeb.disabled = !state.connected;
+    const unlinkWeb = $<HTMLButtonElement>("btn-unlink-web");
+    unlinkWeb.disabled = !state.connected || !webBound;
   }
 
   const quickHint = $("quick-target");
@@ -681,10 +728,10 @@ function renderBanner(): void {
 }
 
 function renderAll(): void {
-  renderHeader();
   renderEmergency();
   syncSettingsUI();
   renderThreads();
+  renderHeader();
   renderMessages();
   renderLeases();
   renderBanner();
@@ -707,8 +754,14 @@ function normalizeSnapshot(raw: unknown): Snapshot | null {
   const rawSettings = (data.settings && typeof data.settings === "object" ? data.settings : {}) as Record<string, unknown>;
   const settings: Settings = { ...DEFAULT_SETTINGS, ...rawSettings } as Settings;
   const currentConversationId =
-    text(data.currentConversationId || data.conversationId || (data.lsRegistration as Record<string, unknown> | undefined)?.conversationId || hostConversationId()).trim() ||
-    null;
+    text(
+      hostConversationId()
+      || state.panelConversationId
+      || data.currentConversationId
+      || data.conversationId
+      || data.lastHookConversationId
+      || (data.lsRegistration as Record<string, unknown> | undefined)?.conversationId,
+    ).trim() || null;
 
   const threads = (Array.isArray(data.threads) ? data.threads : [])
     .map((value) => {
@@ -910,20 +963,111 @@ async function resetRelay(): Promise<void> {
   }
 }
 
-async function linkConversation(): Promise<void> {  if (!state.connected) return toast("未连接宿主", true);
+function adoptThread(result: ToolResult | null): void {
+  const id = text(result?.thread?.threadId || result?.thread?.id).trim();
+  if (id) state.selectedThreadId = id;
+}
+
+function closeNewPairForm(): void {
+  const form = $<HTMLFormElement>("new-pair-form");
+  form.hidden = true;
+  const toggle = $<HTMLButtonElement>("btn-toggle-new");
+  toggle.textContent = "＋ 新建配对";
+  toggle.setAttribute("aria-expanded", "false");
+}
+
+async function linkConversation(): Promise<void> {
+  if (!state.connected) return toast("未连接宿主", true);
   if (state.surface !== "aux_pane") return toast("全局视图没有归属对话", true);
   const thread = selectedThread();
-  const args: Record<string, unknown> = {};
-  const hostId = hostConversationId();
-  if (hostId) args.agyConversationId = hostId;
-  if (thread) {
-    args.threadId = thread.threadId;
-    args.webChatPath = thread.webChatPath;
-    args.project = thread.project;
-  }
+  if (!thread) return toast("请先选择线程", true);
+  const cid = hostConversationId() || state.panelConversationId || text(state.snapshot?.currentConversationId).trim();
+  if (!cid) return toast("尚未取得当前 AGY 对话 ID", true);
+  const args: Record<string, unknown> = {
+    threadId: thread.threadId,
+    webChatPath: thread.webChatPath,
+    project: thread.project,
+    agyConversationId: cid,
+  };
   const result = await callTool<ToolResult>("app_link_current_conversation", args);
   if (result) {
+    adoptThread(result);
     toast("已联通当前对话");
+    await refresh(true);
+  }
+}
+
+async function unlinkAgy(): Promise<void> {
+  if (!state.connected) return toast("未连接宿主", true);
+  const thread = selectedThread();
+  if (!thread) return toast("请先选择线程", true);
+  const result = await callTool<ToolResult>("app_unlink_thread", { threadId: thread.threadId, target: "agy" });
+  if (result) {
+    toast("已解绑本对话");
+    await refresh(true);
+  }
+}
+
+async function bindWebPath(): Promise<void> {
+  if (!state.connected) return toast("未连接宿主", true);
+  const thread = selectedThread();
+  if (!thread) return toast("请先选择线程", true);
+  const input = $<HTMLInputElement>("edit-web-path");
+  const webChatPath = input.value.trim();
+  if (!webChatPath) return toast("请输入 Gemini 网页路径", true);
+  const result = await callTool<ToolResult>("app_bind_web_chat", {
+    threadId: thread.threadId,
+    webChatPath,
+    project: thread.project,
+  });
+  if (result) {
+    adoptThread(result);
+    $("web-edit-form").hidden = true;
+    $<HTMLButtonElement>("btn-toggle-web-edit").setAttribute("aria-expanded", "false");
+    toast("网页绑定已保存");
+    await refresh(true);
+  }
+}
+
+async function unlinkWeb(): Promise<void> {
+  if (!state.connected) return toast("未连接宿主", true);
+  const thread = selectedThread();
+  if (!thread) return toast("请先选择线程", true);
+  const result = await callTool<ToolResult>("app_unlink_thread", { threadId: thread.threadId, target: "web" });
+  if (result) {
+    toast("已解绑网页");
+    await refresh(true);
+  }
+}
+
+async function createPair(): Promise<void> {
+  if (!state.connected) return toast("未连接宿主", true);
+  const project = $<HTMLInputElement>("new-project").value.trim();
+  const webChatPath = $<HTMLInputElement>("new-web-path").value.trim();
+  const cid = hostConversationId() || state.panelConversationId || text(state.snapshot?.currentConversationId).trim();
+  let result: ToolResult | null = null;
+  if (state.surface === "aux_pane" && cid) {
+    if (!project) return toast("请输入项目名", true);
+    result = await callTool<ToolResult>("app_link_current_conversation", {
+      project,
+      webChatPath: webChatPath || undefined,
+      agyConversationId: cid,
+      createNew: true,
+    });
+  } else {
+    if (!webChatPath) return toast("GLOBAL 视图需填写 Gemini 网页路径", true);
+    result = await callTool<ToolResult>("app_bind_web_chat", {
+      project: project || undefined,
+      webChatPath,
+      createNew: true,
+    });
+  }
+  if (result) {
+    adoptThread(result);
+    $<HTMLInputElement>("new-project").value = "";
+    $<HTMLInputElement>("new-web-path").value = "";
+    closeNewPairForm();
+    toast("已创建配对");
     await refresh(true);
   }
 }
@@ -1076,7 +1220,31 @@ function bindEvents(): void {
   $("btn-refresh").addEventListener("click", () => void refresh(true));
   $("btn-emergency").addEventListener("click", () => void toggleEmergency());
   $("btn-link").addEventListener("click", () => void linkConversation());
+  $("btn-unlink-agy").addEventListener("click", () => void unlinkAgy());
   $("btn-reset-relay").addEventListener("click", () => void resetRelay());
+  $("btn-toggle-new").addEventListener("click", () => {
+    const form = $<HTMLFormElement>("new-pair-form");
+    form.hidden = !form.hidden;
+    const toggle = $<HTMLButtonElement>("btn-toggle-new");
+    toggle.textContent = form.hidden ? "＋ 新建配对" : "− 收起新建";
+    toggle.setAttribute("aria-expanded", String(!form.hidden));
+    if (!form.hidden) $<HTMLInputElement>("new-project").focus();
+  });
+  $("new-pair-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    void createPair();
+  });
+  $("btn-toggle-web-edit").addEventListener("click", () => {
+    const form = $<HTMLElement>("web-edit-form");
+    form.hidden = !form.hidden;
+    const thread = selectedThread();
+    if (!form.hidden && thread) $<HTMLInputElement>("edit-web-path").value = text(thread.webChatPath);
+    const toggle = $<HTMLButtonElement>("btn-toggle-web-edit");
+    toggle.setAttribute("aria-expanded", String(!form.hidden));
+    if (!form.hidden) $<HTMLInputElement>("edit-web-path").focus();
+  });
+  $("btn-save-web").addEventListener("click", () => void bindWebPath());
+  $("btn-unlink-web").addEventListener("click", () => void unlinkWeb());
   $("banner-retry").addEventListener("click", () => window.location.reload());
 
   $("sw-autorelay").addEventListener("change", (event) => {
@@ -1119,6 +1287,7 @@ function bindEvents(): void {
   $("thread-select").addEventListener("change", (event) => {
     state.selectedThreadId = (event.target as HTMLSelectElement).value;
     renderThreads();
+    renderHeader();
     renderMessages();
     void maybeAutoDeliver();
   });
@@ -1186,6 +1355,7 @@ function enterPreview(reason?: string): void {
   state.surface = detectSurface();
   state.lastUpdated = Date.now();
   $("btn-link").hidden = true;
+  $("btn-unlink-agy").hidden = true;
   renderAll();
 }
 
@@ -1207,6 +1377,10 @@ async function onConnected(): Promise<void> {
 function registerHandlers(): void {
   app.ontoolinput = (params) => {
     const args = (params.arguments ?? {}) as Record<string, unknown>;
+    const panelConversation = [args.agyConversationId, args.conversationId].find(
+      (value) => typeof value === "string" && value.trim(),
+    ) as string | undefined;
+    if (panelConversation) state.panelConversationId = panelConversation.trim();
     const view = [args.view, args.surface, args.pane].find((v) => typeof v === "string") as string | undefined;
     if (view) {
       const normalized = view.toLowerCase();

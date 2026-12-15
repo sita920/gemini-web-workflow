@@ -124,6 +124,12 @@ async function fetchMock(input, init = {}) {
   if (url === "http://127.0.0.1:9999/api/messages/send") {
     return { ok: true, status: 201, json: async () => ({ ok: true, message: { id: "m-1" } }), text: async () => JSON.stringify({ ok: true, message: { id: "m-1" } }) };
   }
+  if (url === "http://127.0.0.1:9999/api/threads/bind-web") {
+    return { ok: true, status: 200, json: async () => ({ ok: true, thread: { id: "th-bound" }, created: false }), text: async () => JSON.stringify({ ok: true, thread: { id: "th-bound" }, created: false }) };
+  }
+  if (url === "http://127.0.0.1:9999/api/threads/unlink") {
+    return { ok: true, status: 200, json: async () => ({ ok: true, unlinked: ["web"], thread: { id: "th-bound" } }), text: async () => JSON.stringify({ ok: true, unlinked: ["web"], thread: { id: "th-bound" } }) };
+  }
   throw new Error(`unexpected fetch: ${url}`);
 }
 
@@ -141,9 +147,9 @@ vm.createContext(bridgeContext);
 vm.runInContext(bridgeSource, bridgeContext);
 assert.equal(listeners.length, 1, "bridge must register exactly one onMessage listener");
 
-function invoke(message) {
+function invoke(message, senderOverride) {
   return new Promise((resolve, reject) => {
-    const sender = { frameId: 0, url: "https://gemini.google.com/app" };
+    const sender = senderOverride || { frameId: 0, url: "https://gemini.google.com/app" };
     const returned = listeners[0](message, sender, resolve);
     if (returned !== true) reject(new Error("listener did not accept async response"));
   });
@@ -209,5 +215,55 @@ const sendPosted = JSON.parse(fetchCalls.filter((call) => call.url.endsWith("/ap
 assert.equal(sendPosted.needsReply, false);
 assert.equal(sendPosted.dedupeKey, "notice-1");
 assert.equal(sendPosted.title, "Notice");
+
+/* ------------------------------------------- 1:1 link ops (bind_web/unlink) */
+
+const bindRes = await invoke(
+  { channel: "gemini-web-workflow-v1", op: "bind_web", threadId: "thread-1", project: "antigravity", createNew: false },
+  { frameId: 0, url: "https://gemini.google.com/app/sender-chat?hl=en" },
+);
+assert.equal(bindRes.ok, true);
+const bindPosted = JSON.parse(fetchCalls.filter((call) => call.url.endsWith("/api/threads/bind-web")).at(-1).init.body);
+assert.deepEqual(bindPosted, {
+  threadId: "thread-1",
+  webChatPath: "/app/sender-chat",
+  project: "antigravity",
+});
+
+const bindExplicit = await invoke(
+  { channel: "gemini-web-workflow-v1", op: "bind_web", webChatPath: "https://gemini.google.com/app/explicit", createNew: true },
+  { frameId: 0, url: "https://gemini.google.com/app/ignored" },
+);
+assert.equal(bindExplicit.ok, true);
+const explicitPosted = JSON.parse(fetchCalls.filter((call) => call.url.endsWith("/api/threads/bind-web")).at(-1).init.body);
+assert.equal(explicitPosted.webChatPath, "/app/explicit");
+assert.equal(explicitPosted.createNew, true);
+
+const beforeBindInvalid = fetchCalls.filter((call) => call.url.endsWith("/api/threads/bind-web")).length;
+const rootBind = await invoke(
+  { channel: "gemini-web-workflow-v1", op: "bind_web" },
+  { frameId: 0, url: "https://gemini.google.com/" },
+);
+assert.equal(rootBind.ok, false);
+assert.equal(rootBind.error.code, "invalid_request");
+assert.equal(fetchCalls.filter((call) => call.url.endsWith("/api/threads/bind-web")).length, beforeBindInvalid);
+
+const unlinkBoth = await invoke({
+  channel: "gemini-web-workflow-v1",
+  op: "unlink",
+  threadId: "thread-1",
+  target: "both",
+});
+assert.equal(unlinkBoth.ok, true);
+const unlinkPosted = JSON.parse(fetchCalls.filter((call) => call.url.endsWith("/api/threads/unlink")).at(-1).init.body);
+assert.deepEqual(unlinkPosted, { threadId: "thread-1", target: "both" });
+
+const unlinkDefault = await invoke({ channel: "gemini-web-workflow-v1", op: "unlink", threadId: "thread-2" });
+assert.equal(unlinkDefault.ok, true);
+assert.equal(JSON.parse(fetchCalls.filter((call) => call.url.endsWith("/api/threads/unlink")).at(-1).init.body).target, "web");
+
+const unlinkMissing = await invoke({ channel: "gemini-web-workflow-v1", op: "unlink", threadId: "" });
+assert.equal(unlinkMissing.ok, false);
+assert.equal(unlinkMissing.error.code, "invalid_request");
 
 console.log("✔ test-web-usage-sync: all assertions passed");

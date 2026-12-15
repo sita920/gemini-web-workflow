@@ -9,7 +9,7 @@ import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, renderRecei
 import { isRateLimitText } from './quota.mjs';
 import { maybeSyncAgyReduxQuota } from './agy-quota-reader.mjs';
 
-const VERSION = '0.3.2';
+const VERSION = '0.4.0';
 const BRIDGE_RUNTIME = join(
   process.env.LOCALAPPDATA || join(process.env.USERPROFILE || '', 'AppData', 'Local'),
   'GeminiBridge',
@@ -85,6 +85,21 @@ function extractConversationId(data) {
     || data.result?.conversationId
     || data.result?.conversation?.id
     || '';
+}
+
+function geminiWebChatPathError(value) {
+  if (typeof value !== 'string' || !/^https?:\/\//i.test(value.trim())) return '';
+  let parsed;
+  try {
+    parsed = new URL(value.trim());
+  } catch {
+    return 'Valid Gemini webChatPath (e.g. /app/...) is required';
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  if (hostname !== 'gemini.google.com') {
+    return 'Gemini Web chat URL must use the gemini.google.com host';
+  }
+  return '';
 }
 
 function buildAgyPrompt({ task, thread, routing }) {
@@ -360,14 +375,60 @@ export function createHubServer(options = {}) {
         json(res, 400, { ok: false, error: 'agyConversationId is required' });
         return;
       }
+      const webChatPathError = geminiWebChatPathError(body.webChatPath);
+      if (webChatPathError) {
+        json(res, 400, { ok: false, error: webChatPathError });
+        return;
+      }
       const thread = store.linkThread({
         threadId: body.threadId,
         webChatPath: body.webChatPath,
         project: body.project,
+        projectRoot: body.projectRoot,
         agyConversationId: body.agyConversationId,
         agyMode: body.agyMode,
+        createNew: body.createNew === true,
       });
-      json(res, 200, { ok: true, thread: publicThread(thread), roleCharter: DEFAULT_ROLE_CHARTER, charterHash: CHARTER_HASH });
+      json(res, 200, {
+        ok: true,
+        thread: publicThread(thread),
+        created: Boolean(thread._created),
+        roleCharter: DEFAULT_ROLE_CHARTER,
+        charterHash: CHARTER_HASH,
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/threads/bind-web') {
+      const body = await readBody(req);
+      const result = store.bindWebChat({
+        threadId: body.threadId,
+        webChatPath: body.webChatPath,
+        project: body.project,
+        projectRoot: body.projectRoot,
+        createNew: body.createNew === true,
+      });
+      json(res, result.created ? 201 : 200, {
+        ok: true,
+        thread: publicThread(result.thread),
+        created: result.created,
+        roleCharter: DEFAULT_ROLE_CHARTER,
+        charterHash: CHARTER_HASH,
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/threads/unlink') {
+      const body = await readBody(req);
+      const result = store.unlinkThread({
+        threadId: body.threadId,
+        target: body.target,
+      });
+      json(res, 200, {
+        ok: true,
+        thread: publicThread(result.thread),
+        unlinked: result.unlinked,
+      });
       return;
     }
 

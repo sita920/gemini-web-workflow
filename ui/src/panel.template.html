@@ -34,6 +34,7 @@
   }
 }
 *{box-sizing:border-box}
+[hidden]{display:none !important}
 html,body{margin:0;padding:0}
 body{
   background:var(--bg);color:var(--ink);
@@ -151,6 +152,17 @@ input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
 .auto-warn{margin:2px 0 6px;padding:5px 8px;border-radius:7px;font-size:10.5px;color:var(--warn);background:color-mix(in srgb,var(--warn) 9%,transparent);border:1px solid color-mix(in srgb,var(--warn) 26%,transparent)}
 .thread-bar{display:flex;align-items:center;gap:6px;margin-bottom:8px}
 .thread-bar select{flex:1 1 auto;min-width:0}
+.thread-tools{display:flex;justify-content:flex-end;gap:6px;margin:-2px 0 6px}
+.new-pair{display:grid;grid-template-columns:1fr;gap:5px;margin:0 0 8px;padding:7px;border:1px dashed var(--line);border-radius:8px;background:var(--bg-soft)}
+.new-pair[hidden]{display:none}
+.new-pair input{min-height:28px;font-size:11px}
+.new-pair .btn{min-height:28px}
+@media (min-width:640px){.new-pair{grid-template-columns:1fr 1.6fr auto;align-items:center}}
+.web-edit{margin:0 0 6px}
+.web-edit-form{margin-top:5px;padding:6px;border:1px dashed var(--line);border-radius:7px;background:var(--bg)}
+.web-edit-form[hidden]{display:none}
+.web-edit-form input{min-height:28px;font-size:10.5px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.web-edit-actions{display:flex;gap:5px;margin-top:5px}
 .thread-card{border:1px solid var(--line);border-radius:8px;background:var(--bg-soft);padding:8px 9px;margin-bottom:9px}
 .tc-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px}
 .tc-path{margin:0 0 6px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10.5px;color:var(--ink-soft);word-break:break-all}
@@ -239,6 +251,7 @@ input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
     </div>
     <div class="top-actions">
       <button id="btn-link" class="btn btn-primary" type="button" hidden title="把当前对话绑定到选中线程">联通当前对话</button>
+      <button id="btn-unlink-agy" class="btn btn-ghost btn-sm" type="button" hidden title="解除当前 AGY 对话与该线程的绑定">解绑本对话</button>
       <button id="btn-refresh" class="btn btn-ghost" type="button" title="立即拉取最新快照">刷新</button>
     </div>
   </header>
@@ -304,13 +317,33 @@ input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
         <select id="thread-select"><option value="">正在读取线程…</option></select>
         <span class="badge" id="thread-linked" hidden>已联通</span>
       </div>
+      <div class="thread-tools">
+        <button id="btn-toggle-new" class="btn btn-sm btn-ghost" type="button" aria-expanded="false">＋ 新建配对</button>
+      </div>
+      <form id="new-pair-form" class="new-pair" hidden>
+        <input id="new-project" placeholder="项目名（如 antigravity）" aria-label="新配对项目名">
+        <input id="new-web-path" placeholder="可选：粘贴 https://gemini.google.com/app/... 或留空去网页点绑定" aria-label="Gemini 网页路径（可选）">
+        <button id="btn-create-link" class="btn btn-sm btn-primary" type="submit">创建并联通</button>
+      </form>
       <div class="thread-card" id="thread-card">
         <div class="tc-top">
           <span class="badge accent" id="tc-project">—</span>
           <span class="badge" id="tc-status">空闲</span>
+          <span class="badge" id="tc-web-badge">未绑网页</span>
+          <span class="badge" id="tc-agy-badge">待AGY联通</span>
           <span class="badge" id="tc-role">角色待定</span>
         </div>
         <p class="tc-path" id="tc-path">webChatPath —</p>
+        <div class="web-edit">
+          <button id="btn-toggle-web-edit" class="btn btn-sm btn-ghost" type="button" aria-expanded="false">绑定/修改网页</button>
+          <div class="web-edit-form" id="web-edit-form" hidden>
+            <input id="edit-web-path" placeholder="https://gemini.google.com/app/... 或 /app/..." aria-label="线程绑定的 Gemini 网页路径">
+            <div class="web-edit-actions">
+              <button id="btn-save-web" class="btn btn-sm btn-primary" type="button">保存网页</button>
+              <button id="btn-unlink-web" class="btn btn-sm btn-ghost" type="button">解绑网页</button>
+            </div>
+          </div>
+        </div>
         <dl class="tc-grid">
           <div><dt>AGY 会话</dt><dd class="mono" id="tc-conv">—</dd></div>
           <div><dt>角色约定</dt><dd id="tc-agreement">—</dd></div>
@@ -348,7 +381,7 @@ input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
   </main>
 
   <footer class="foot">
-    <span>SEP-1865 · MCP Apps · panel v0.3.0</span>
+    <span>SEP-1865 · MCP Apps · panel v0.4.0</span>
     <span id="conn-state">○ 正在连接</span>
     <span id="last-updated">尚未同步</span>
     <span id="build-stamp">__BUILD_STAMP__</span>

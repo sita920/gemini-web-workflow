@@ -128,6 +128,32 @@ export function normalizePath(input) {
   return `${prefix}/${joined}`.replace(/\/+$/, '').toLowerCase();
 }
 
+/**
+ * Normalize a Gemini Web chat path (or full gemini.google.com URL) for 1:1
+ * binding comparison. Empty and root-only values normalize to ''.
+ */
+export function normalizeWebChatPath(value) {
+  if (typeof value !== 'string') return '';
+  const raw = value.trim();
+  if (!raw) return '';
+  let pathname = raw;
+  if (/^https?:\/\//i.test(raw)) {
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return '';
+    }
+    pathname = parsed.pathname || '';
+  } else {
+    pathname = raw.replace(/\\/g, '/').split(/[?#]/, 1)[0] || '';
+  }
+  let normalized = pathname.trim().replace(/\/+$/, '');
+  if (!normalized || normalized === '/') return '';
+  if (!normalized.startsWith('/')) normalized = `/${normalized}`;
+  return normalized;
+}
+
 export function pathsOverlap(a, b) {
   const left = normalizePath(a);
   const right = normalizePath(b);
@@ -380,9 +406,10 @@ export class WorkflowStore {
       const found = list.find((thread) => thread.id === threadId);
       if (found) return found;
     }
-    const normalizedWeb = normalizePath(webChatPath);
+    const normalizedWeb = normalizeWebChatPath(webChatPath);
     if (normalizedWeb) {
-      const found = list.find((thread) => normalizePath(thread.webChatPath) === normalizedWeb);
+      const found = list.find((thread) => Boolean(thread.webChatPath)
+        && normalizeWebChatPath(thread.webChatPath) === normalizedWeb);
       if (found) return found;
     }
     if (agyConversationId) {
@@ -439,21 +466,153 @@ export class WorkflowStore {
   }
 
   linkThread(input = {}) {
-    const threadResult = this.upsertThread({ ...input, status: 'active' });
-    const thread = threadResult.thread;
-    thread.agyConversationId = String(input.agyConversationId || thread.agyConversationId || '');
-    thread.linkedAt = nowIso();
-    thread.updatedAt = nowIso();
+    const at = nowIso();
+    const hasWebInput = input.webChatPath !== undefined && input.webChatPath !== null;
+    const normalizedWeb = hasWebInput ? normalizeWebChatPath(input.webChatPath) : '';
+    const createNew = input.createNew === true;
+    let thread;
+    let created;
+    if (createNew) {
+      const createInput = { ...input };
+      delete createInput.threadId;
+      thread = this.createThread({
+        ...createInput,
+        ...(hasWebInput ? { webChatPath: normalizedWeb } : {}),
+      });
+      created = true;
+    } else {
+      const result = this.upsertThread({
+        ...input,
+        ...(hasWebInput ? { webChatPath: normalizedWeb } : {}),
+        status: 'active',
+      });
+      thread = result.thread;
+      created = result.created;
+    }
+    if (!thread.webScope) thread.webScope = DEFAULT_WEB_SCOPE;
+    if (!thread.agyScope) thread.agyScope = DEFAULT_AGY_SCOPE;
+
+    const agyConversationId = String(input.agyConversationId ?? thread.agyConversationId ?? '').trim();
+    if (agyConversationId) {
+      thread.agyConversationId = agyConversationId;
+      thread.linkedAt = at;
+    }
+    const targetWeb = normalizeWebChatPath(thread.webChatPath);
+    for (const other of this.state.threads) {
+      if (other.id === thread.id) continue;
+      let changed = false;
+      if (agyConversationId && other.agyConversationId === agyConversationId) {
+        other.agyConversationId = '';
+        other.linkedAt = null;
+        changed = true;
+      }
+      if (targetWeb && Boolean(other.webChatPath) && normalizeWebChatPath(other.webChatPath) === targetWeb) {
+        other.webChatPath = '';
+        changed = true;
+      }
+      if (changed) other.updatedAt = at;
+    }
+    thread.updatedAt = at;
     this.save();
+    if (createNew) this.event('thread.created', { threadId: thread.id });
     this.event('thread.linked', { threadId: thread.id, agyConversationId: thread.agyConversationId });
+    Object.defineProperty(thread, '_created', { value: created, enumerable: false, configurable: true });
     return thread;
   }
 
+  bindWebChat({ threadId = '', webChatPath = '', project = '', projectRoot = '', createNew = false } = {}) {
+    const rawPath = typeof webChatPath === 'string' ? webChatPath.trim() : '';
+    if (/^https?:\/\//i.test(rawPath)) {
+      let parsed;
+      try {
+        parsed = new URL(rawPath);
+      } catch {
+        throw { status: 400, message: 'Valid Gemini webChatPath (e.g. /app/...) is required' };
+      }
+      if (parsed.hostname.toLowerCase().replace(/\.$/, '') !== 'gemini.google.com') {
+        throw { status: 400, message: 'Gemini Web chat URL must use the gemini.google.com host' };
+      }
+    }
+    const normPath = normalizeWebChatPath(rawPath);
+    if (!normPath || normPath === '/') {
+      throw { status: 400, message: 'Valid Gemini webChatPath (e.g. /app/...) is required' };
+    }
+    const at = nowIso();
+    const id = String(threadId || '').trim();
+    let thread = null;
+    if (id && !createNew) {
+      thread = this.state.threads.find((item) => item.id === id) || null;
+      if (!thread) throw { status: 404, message: 'Thread not found' };
+    } else if (!createNew) {
+      thread = this.state.threads.find((item) => Boolean(item.webChatPath)
+        && normalizeWebChatPath(item.webChatPath) === normPath) || null;
+    }
+
+    const applyExclusivity = () => {
+      for (const other of this.state.threads) {
+        if (other === thread) continue;
+        if (Boolean(other.webChatPath) && normalizeWebChatPath(other.webChatPath) === normPath) {
+          other.webChatPath = '';
+          other.updatedAt = at;
+        }
+      }
+    };
+
+    if (thread) {
+      applyExclusivity();
+      thread.webChatPath = normPath;
+      if (project && !thread.project) thread.project = String(project).trim();
+      if (projectRoot && !thread.projectRoot) thread.projectRoot = String(projectRoot).trim();
+      thread.updatedAt = at;
+      this.save();
+      this.event('thread.web_bound', { threadId: thread.id, webChatPath: normPath, created: false });
+      return { thread, created: false };
+    }
+
+    applyExclusivity();
+    thread = this.createThread({
+      project: project || 'gemini-web',
+      projectRoot,
+      webChatPath: normPath,
+    });
+    if (!thread.webScope) thread.webScope = DEFAULT_WEB_SCOPE;
+    if (!thread.agyScope) thread.agyScope = DEFAULT_AGY_SCOPE;
+    thread.updatedAt = at;
+    this.save();
+    this.event('thread.web_bound', { threadId: thread.id, webChatPath: normPath, created: true });
+    return { thread, created: true };
+  }
+
+  unlinkThread({ threadId = '', target = 'both' } = {}) {
+    const id = String(threadId || '').trim();
+    if (!id) throw { status: 400, message: 'threadId is required' };
+    const unlinkTarget = String(target || 'both').trim().toLowerCase() || 'both';
+    if (!['agy', 'web', 'both'].includes(unlinkTarget)) {
+      throw { status: 400, message: "target must be 'agy', 'web', or 'both'" };
+    }
+    const thread = this.state.threads.find((item) => item.id === id);
+    if (!thread) throw { status: 404, message: 'Thread not found' };
+    if (unlinkTarget === 'agy' || unlinkTarget === 'both') {
+      thread.agyConversationId = '';
+      thread.linkedAt = null;
+    }
+    if (unlinkTarget === 'web' || unlinkTarget === 'both') {
+      thread.webChatPath = '';
+    }
+    thread.updatedAt = nowIso();
+    this.save();
+    this.event('thread.unlinked', { threadId: thread.id, target: unlinkTarget });
+    return { thread, unlinked: unlinkTarget };
+  }
+
   getThreads(filters = {}) {
-    const normalizedWeb = normalizePath(filters.webChatPath);
+    const webFilterRaw = typeof filters.webChatPath === 'string' ? filters.webChatPath.trim() : '';
+    const hasWebFilter = webFilterRaw !== '';
+    const normalizedWeb = hasWebFilter ? normalizeWebChatPath(webFilterRaw) : '';
     return this.state.threads
       .filter((thread) => !filters.threadId || thread.id === filters.threadId)
-      .filter((thread) => !normalizedWeb || !thread.webChatPath || normalizePath(thread.webChatPath) === normalizedWeb)
+      .filter((thread) => !hasWebFilter || (Boolean(thread.webChatPath)
+        && normalizeWebChatPath(thread.webChatPath) === normalizedWeb))
       .filter((thread) => !filters.agyConversationId || thread.agyConversationId === filters.agyConversationId)
       .map(publicThread);
   }
@@ -521,7 +680,8 @@ export class WorkflowStore {
 
   getInboxPage({ to = 'agy', threadId, webChatPath, agyConversationId, unreadOnly = false, afterId = '', limit = 0 } = {}) {
     let threadIds = null;
-    if (threadId || webChatPath || agyConversationId) {
+    const hasWebFilter = typeof webChatPath === 'string' && webChatPath.trim() !== '';
+    if (threadId || hasWebFilter || agyConversationId) {
       threadIds = new Set(this.getThreads({ threadId, webChatPath, agyConversationId }).map((thread) => thread.id));
     }
     let filtered = this.state.messages
@@ -932,9 +1092,21 @@ export class WorkflowStore {
       leases: activeLeases,
     };
     if (options.view === 'compact') {
+      const to = options.to || 'agy';
+      const hasWebFilter = typeof options.webChatPath === 'string' && options.webChatPath.trim() !== '';
+      let matchedThreadId = null;
+      let isolatedThreadId = options.threadId;
+      if (to === 'web' && hasWebFilter && !options.threadId) {
+        const matches = this.getThreads({ webChatPath: options.webChatPath });
+        matchedThreadId = matches[0]?.id || null;
+        // A non-matching web path must never fall back to all (or empty-path)
+        // threads. The sentinel makes getInboxPage return an empty page.
+        isolatedThreadId = matchedThreadId || '__web_path_no_match__';
+      }
+      result.matchedThreadId = matchedThreadId;
       const inboxFilter = {
-        to: options.to || 'agy',
-        threadId: options.threadId,
+        to,
+        threadId: isolatedThreadId,
         webChatPath: options.webChatPath,
         unreadOnly: true,
       };
