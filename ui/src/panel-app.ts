@@ -557,9 +557,14 @@ function selectedThread(): ThreadInfo | null {
 }
 
 function linkedThread(): ThreadInfo | null {
+  const exact = exactConversationId();
+  if (exact) {
+    const exactMatch = (state.snapshot?.threads ?? []).find((t) => text(t.agyConversationId).trim() === exact);
+    if (exactMatch) return exactMatch;
+  }
   const cid = currentConversationId();
   if (!cid) return null;
-  return (state.snapshot?.threads ?? []).find((t) => text(t.agyConversationId) === cid) ?? null;
+  return (state.snapshot?.threads ?? []).find((t) => text(t.agyConversationId).trim() === cid) ?? null;
 }
 
 function linkStatus(thread: ThreadInfo): string {
@@ -788,6 +793,7 @@ function renderPairing(): void {
   const exactId = exactConversationId();
   const currentId = currentConversationId();
   const selectedConvId = text(selected?.agyConversationId).trim();
+  const hasExplicitCurrentId = Boolean(exactId);
   const boundToCurrentSelection = Boolean(
     selected
     && ((exactId && selectedConvId === exactId)
@@ -797,8 +803,9 @@ function renderPairing(): void {
   const foreignLink = Boolean(
     selected
     && !boundToCurrentSelection
+    && hasExplicitCurrentId
     && ((linked && selected.threadId !== linked.threadId)
-      || (exactId && selectedConvId && selectedConvId !== exactId)),
+      || (selectedConvId && selectedConvId !== exactId)),
   );
   foreign.hidden = !foreignLink;
   if (selected && foreignLink) {
