@@ -323,7 +323,9 @@ export async function maybeSyncAgyReduxQuota(store, reader = readAgyReduxQuota, 
       resetWeeklyAt: result.resetWeeklyAt,
       source: result.source || 'agy_redux',
     };
-    const changed = ['pct5h', 'pctWeekly', 'reset5hAt', 'resetWeeklyAt', 'source']
+    const hasStaleBurns = (Array.isArray(current.burn5h) && current.burn5h.length > 0)
+      || (Array.isArray(current.burnWeekly) && current.burnWeekly.length > 0);
+    const changed = hasStaleBurns || ['pct5h', 'pctWeekly', 'reset5hAt', 'resetWeeklyAt', 'source']
       .some((key) => next[key] !== undefined && next[key] !== null && next[key] !== current[key]);
     if (!changed) return { synced: true, changed: false };
     const patch = { agy: { source: next.source } };

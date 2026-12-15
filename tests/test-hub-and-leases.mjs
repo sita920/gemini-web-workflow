@@ -76,6 +76,13 @@ assert.equal(calibrateCalls, 1);
 const secondSync = await maybeSyncAgyReduxQuota(readerStore, fakeQuota);
 assert.deepEqual(secondSync, { synced: true, changed: false });
 assert.equal(calibrateCalls, 1);
+readerStore.recordAgyTaskBurn(Date.now(), false);
+assert.equal(readerStore.state.quota.agy.burn5h.length, 0);
+readerStore.state.quota.agy.burn5h = [{ at: Date.now(), delta: 80 }];
+const flushSync = await maybeSyncAgyReduxQuota(readerStore, fakeQuota);
+assert.deepEqual(flushSync, { synced: true, changed: true });
+assert.equal(readerStore.state.quota.agy.burn5h.length, 0);
+assert.equal(calibrateCalls, 2);
 const quotaNow = Date.now();
 const calibratedAt = new Date(quotaNow).toISOString();
 const dual = evaluateRouting({

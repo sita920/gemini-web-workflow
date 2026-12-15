@@ -825,6 +825,7 @@ export class WorkflowStore {
 
   recordAgyTaskBurn(now = Date.now(), persist = true) {
     this.state.quota = ensureDualQuota(this.state.quota || {});
+    if (this.state.quota.agy.source === 'agy_redux') return;
     if (this.agySnapshotFresh && this.state.quota.agy.lastSnapshotCostUsd !== null) return;
     recordQuotaBurn(this.state.quota, 'agy', '5h', Number(process.env.GWW_AGY_TASK_BURN_5H_PCT) || 1.5, now);
     recordQuotaBurn(this.state.quota, 'agy', 'weekly', Number(process.env.GWW_AGY_TASK_BURN_WEEKLY_PCT) || 0.3, now);
