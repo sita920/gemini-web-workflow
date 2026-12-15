@@ -248,6 +248,7 @@ const state = {
   snapshot: null as Snapshot | null,
   selectedThreadId: "",
   panelConversationId: "",
+  hostContextConvId: "",
   selectedAgyConvId: "",
   userPickedAgyConv: false,
   showPairing: false,
@@ -266,6 +267,7 @@ const state = {
   delivering: new Set<string>(),
   expanded: new Set<string>(),
   polling: false,
+  pendingForceRefresh: false,
   autoRunning: false,
   lastUpdated: 0,
   lastSyncError: "",
@@ -286,36 +288,78 @@ function hostCtx(): Record<string, unknown> {
   return (app.getHostContext() ?? {}) as Record<string, unknown>;
 }
 
+const CONVERSATION_ID_KEYS = [
+  "conversationId",
+  "conversation_id",
+  "cascadeId",
+  "cascade_id",
+  "activeConversationId",
+  "sessionId",
+  "session_id",
+  "threadId",
+];
+
+function extractConversationIdFromObject(obj: unknown): string {
+  if (!obj || typeof obj !== "object") return "";
+  const record = obj as Record<string, unknown>;
+  for (const key of CONVERSATION_ID_KEYS) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  const conversation = record.conversation;
+  if (conversation && typeof conversation === "object") {
+    const nested = conversation as Record<string, unknown>;
+    for (const key of ["id", "conversationId", "conversation_id", "cascadeId", "cascade_id"]) {
+      const value = nested[key];
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+  }
+  const activeConversation = record.activeConversation;
+  if (activeConversation && typeof activeConversation === "object") {
+    const nested = activeConversation as Record<string, unknown>;
+    for (const key of ["id", "conversationId", "conversation_id"]) {
+      const value = nested[key];
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+  }
+  return "";
+}
+
 function hostConversationId(): string {
-  const ctx = hostCtx();
-  const conversation = ctx.conversation as Record<string, unknown> | undefined;
-  const candidates = [
-    ctx.conversationId,
-    ctx.conversation_id,
-    conversation?.id,
-    conversation?.conversationId,
-    ctx.threadId,
-  ];
-  return (candidates.find((v) => typeof v === "string" && v.trim()) as string | undefined) ?? "";
+  return extractConversationIdFromObject(hostCtx()) || state.hostContextConvId;
 }
 
 function exactConversationId(): string {
-  return text(hostConversationId() || state.panelConversationId).trim();
+  return text(hostConversationId() || state.panelConversationId || state.snapshot?.currentConversationId).trim();
 }
 
 function activeAgyConversationId(): string {
   const exact = exactConversationId();
   if (exact) return exact;
-  if (state.userPickedAgyConv && state.selectedAgyConvId) return state.selectedAgyConvId;
   const sessions = state.snapshot?.presence?.agySessions ?? [];
+  const threads = state.snapshot?.threads ?? [];
+  if (state.userPickedAgyConv && state.selectedAgyConvId) {
+    const picked = state.selectedAgyConvId;
+    const stillKnown = sessions.some((s) => text(s.conversationId) === picked)
+      || threads.some((t) => text(t.agyConversationId) === picked);
+    if (stillKnown || sessions.length === 0) return picked;
+    state.userPickedAgyConv = false;
+    state.selectedAgyConvId = "";
+  }
   const lastHook = text(state.snapshot?.lastHookConversationId).trim();
-  const hookSession = lastHook ? sessions.find((s) => text(s.conversationId) === lastHook) : null;
-  if (hookSession && !hookSession.boundThreadId) return lastHook;
-  const unbound = sessions
-    .filter((s) => !s.boundThreadId && text(s.conversationId))
-    .sort((a, b) => toMillis(b.updatedAt ?? b.lastSeenAt) - toMillis(a.updatedAt ?? a.lastSeenAt));
-  if (unbound.length) return unbound[0].conversationId;
-  return lastHook || text(sessions[0]?.conversationId);
+  if (lastHook) return lastHook;
+  const ordered = sessions
+    .filter((s) => text(s.conversationId))
+    .sort((a, b) => Math.max(toMillis(b.updatedAt), toMillis(b.lastSeenAt)) - Math.max(toMillis(a.updatedAt), toMillis(a.lastSeenAt)));
+  return text(ordered[0]?.conversationId) || text(sessions[0]?.conversationId);
+}
+
+function agyBindingSource(): "exact" | "picked" | "hook" | "recent" | "none" {
+  if (exactConversationId()) return "exact";
+  if (state.userPickedAgyConv && state.selectedAgyConvId) return "picked";
+  if (text(state.snapshot?.lastHookConversationId).trim()) return "hook";
+  if ((state.snapshot?.presence?.agySessions ?? []).some((s) => text(s.conversationId).trim())) return "recent";
+  return "none";
 }
 
 function currentConversationId(): string {
@@ -675,15 +719,21 @@ function renderAgyConvPicker(): void {
   const select = $<HTMLSelectElement>("agy-conv-select");
   const sessions = state.snapshot?.presence?.agySessions ?? [];
   const active = activeAgyConversationId();
+  const exact = exactConversationId();
+  const lastHook = text(state.snapshot?.lastHookConversationId).trim();
+  const source = agyBindingSource();
   const options = sessions.map((session) => {
-    const title = text(session.title || session.project || text(session.conversationId).slice(0, 8)) || "AGY 对话";
+    const id = text(session.conversationId);
+    const title = text(session.title || session.project || id.slice(0, 8)) || "AGY 对话";
     const status = session.boundThreadId
       ? `🔒 已连「${text(session.boundThreadTitle) || "其他链接"}」`
       : "🟢 未绑定";
-    return `<option value="${esc(session.conversationId)}">${esc(`${status} · ${title}`)}</option>`;
+    const prefix = id === exact ? "📍 当前窗口 · " : id === lastHook ? "⚡ 最近活跃 · " : "";
+    return `<option value="${esc(id)}">${esc(`${prefix}${status} · ${title}`)}</option>`;
   });
   if (active && !sessions.some((s) => text(s.conversationId) === active)) {
-    options.push(`<option value="${esc(active)}">🟡 当前对话 · ${esc(active.slice(0, 12))}</option>`);
+    const prefix = active === exact ? "📍 当前窗口 · " : active === lastHook ? "⚡ 最近活跃 · " : "";
+    options.push(`<option value="${esc(active)}">${esc(`${prefix}🟡 当前对话 · ${active.slice(0, 12)}`)}</option>`);
   }
   const html = options.length
     ? options.join("")
@@ -696,6 +746,21 @@ function renderAgyConvPicker(): void {
   select.disabled = !options.length;
   const refreshBtn = $<HTMLButtonElement>("btn-refresh-convs");
   refreshBtn.disabled = !state.connected;
+
+  const mode = $("agy-conv-mode");
+  const modeLabel = source === "exact"
+    ? "已锁定当前窗口"
+    : source === "picked"
+      ? "手动指定"
+      : source === "hook" || source === "recent"
+        ? "跟随最近活跃"
+        : "";
+  mode.hidden = !modeLabel;
+  mode.textContent = modeLabel;
+  mode.classList.toggle("ok", source === "exact");
+  mode.classList.toggle("warn", source === "picked");
+  const followBtn = $<HTMLButtonElement>("btn-follow-active");
+  followBtn.hidden = !(state.userPickedAgyConv && !exact);
 }
 
 function renderHero(): void {
@@ -712,7 +777,20 @@ function renderHero(): void {
   hero.classList.toggle("partial", !hasWeb);
   $("hero-icon").textContent = hasWeb ? "🟢" : "🟡";
   $("hero-title").textContent = displayNameOf(linked);
-  $("hero-sub").textContent = hasWeb ? "双端已通" : "待连网页";
+  const bindingSource = agyBindingSource();
+  const bindingMode = bindingSource === "exact"
+    ? "📍 本窗口"
+    : bindingSource === "picked"
+      ? "🎯 手动指定"
+      : "⚡ 跟随最近活跃";
+  const activeConv = activeAgyConversationId();
+  const activeSession = (state.snapshot?.presence?.agySessions ?? []).find((s) => text(s.conversationId) === activeConv);
+  const activeTitle = text(activeSession?.title || activeSession?.project || activeConv.slice(0, 10));
+  $("hero-sub").textContent = `${hasWeb ? "双端已通" : "待连网页"} · ${bindingMode}${activeConv ? ` · ${activeTitle}` : ""}`;
+  hero.title = `显示 AGY 对话：${activeConv || "未识别"}（${bindingMode}）`;
+  const switchBtn = $<HTMLButtonElement>("btn-hero-switch");
+  switchBtn.hidden = bindingSource === "exact";
+  switchBtn.title = `当前${bindingMode}，点击查看并切换 AGY 对话`;
   const rawPath = text(linked.webChatPath);
   let displayPath = rawPath || "未绑定网页";
   try {
@@ -1187,7 +1265,11 @@ function applySnapshot(raw: unknown): void {
 }
 
 async function refresh(forceRefresh = false): Promise<void> {
-  if (!state.connected || state.polling) return;
+  if (!state.connected) return;
+  if (state.polling) {
+    if (forceRefresh) state.pendingForceRefresh = true;
+    return;
+  }
   state.polling = true;
   $<HTMLButtonElement>("btn-refresh").disabled = true;
   try {
@@ -1208,6 +1290,10 @@ async function refresh(forceRefresh = false): Promise<void> {
   } finally {
     state.polling = false;
     $<HTMLButtonElement>("btn-refresh").disabled = false;
+    if (state.pendingForceRefresh) {
+      state.pendingForceRefresh = false;
+      void refresh(true);
+    }
   }
 }
 
@@ -1677,6 +1763,17 @@ function bindEvents(): void {
     state.manageExpanded = !state.manageExpanded;
     renderHero();
   });
+  $("btn-hero-switch").addEventListener("click", () => {
+    state.showPairing = true;
+    state.manageExpanded = true;
+    renderAll();
+  });
+  $("btn-follow-active").addEventListener("click", () => {
+    state.userPickedAgyConv = false;
+    state.selectedAgyConvId = "";
+    renderAll();
+    void refresh(true);
+  });
   $("agy-conv-select").addEventListener("change", (event) => {
     const value = (event.target as HTMLSelectElement).value;
     state.selectedAgyConvId = value;
@@ -1868,8 +1965,26 @@ function bindEvents(): void {
     }
   });
 
+  let hostRecheckTimer = 0;
+  const scheduleHostRecheck = () => {
+    window.clearTimeout(hostRecheckTimer);
+    hostRecheckTimer = window.setTimeout(() => {
+      hostRecheckTimer = 0;
+      if (!state.connected || document.hidden) return;
+      const nextHostId = extractConversationIdFromObject(hostCtx());
+      if (nextHostId && nextHostId !== state.hostContextConvId) {
+        state.hostContextConvId = nextHostId;
+        state.panelConversationId = "";
+        state.userPickedAgyConv = false;
+        state.selectedAgyConvId = "";
+        state.pendingConflict = null;
+      }
+      void refresh(true);
+    }, 1200);
+  };
+  window.addEventListener("focus", scheduleHostRecheck);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && state.connected) void refresh();
+    if (!document.hidden) scheduleHostRecheck();
   });
   window.setInterval(tickCountdowns, 1000);
 }
@@ -1903,6 +2018,8 @@ async function onConnected(): Promise<void> {
   state.preview = false;
   state.lastSyncError = "";
   applyHostTheme(hostCtx());
+  const initialHostId = extractConversationIdFromObject(hostCtx());
+  if (initialHostId) state.hostContextConvId = initialHostId;
   state.surface = detectSurface();
   renderAll();
   await refresh(true);
@@ -1917,7 +2034,15 @@ function registerHandlers(): void {
     const panelConversation = [args.agyConversationId, args.conversationId].find(
       (value) => typeof value === "string" && value.trim(),
     ) as string | undefined;
-    if (panelConversation) state.panelConversationId = panelConversation.trim();
+    if (panelConversation) {
+      const nextPanelConversation = panelConversation.trim();
+      if (nextPanelConversation && nextPanelConversation !== state.panelConversationId) {
+        state.panelConversationId = nextPanelConversation;
+        state.userPickedAgyConv = false;
+        state.selectedAgyConvId = "";
+        state.pendingConflict = null;
+      }
+    }
     const view = [args.view, args.surface, args.pane].find((v) => typeof v === "string") as string | undefined;
     if (view) {
       const normalized = view.toLowerCase();
@@ -1963,6 +2088,21 @@ function registerHandlers(): void {
       if (/(global|sidebar|standalone)/.test(normalized)) state.surfaceHint = "global";
       else if (/(aux|side|conversation|chat)/.test(normalized)) state.surfaceHint = "aux_pane";
     }
+    const nextHostId = extractConversationIdFromObject(ctx) || extractConversationIdFromObject(hostCtx());
+    const previousExact = exactConversationId();
+    const previousTracked = state.hostContextConvId;
+    if (nextHostId && (nextHostId !== previousExact || nextHostId !== previousTracked)) {
+      state.hostContextConvId = nextHostId;
+      state.panelConversationId = "";
+      state.userPickedAgyConv = false;
+      state.selectedAgyConvId = "";
+      state.pendingConflict = null;
+      state.surface = detectSurface();
+      renderAll();
+      void refresh(true);
+      return;
+    }
+    if (nextHostId) state.hostContextConvId = nextHostId;
     state.surface = detectSurface();
     renderAll();
   };

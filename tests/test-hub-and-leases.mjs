@@ -153,11 +153,15 @@ assert.equal(normalizeWebChatPath('https://gemini.google.com/'), '');
 
 const store = new WorkflowStore({ dataDir, bridgeMemoryDir: bridgeDir, agySnapshotPath: join(root, 'no-agy-snapshot.json') });
 let mockConversations = [];
+let mockConversationsByLs = {};
 let mockListCalls = 0;
+let mockSeenLsAddresses = [];
 const mockAgyClient = {
-  async listConversations() {
+  async listConversations(options = {}) {
     mockListCalls += 1;
-    return { ok: true, conversations: mockConversations };
+    if (options.lsAddress) mockSeenLsAddresses.push(options.lsAddress);
+    const byAddress = options.lsAddress ? mockConversationsByLs[options.lsAddress] : undefined;
+    return { ok: true, conversations: Array.isArray(byAddress) ? byAddress : mockConversations };
   },
   async createConversation() {
     return { ok: false, error: 'mock LS does not create conversations' };
@@ -938,6 +942,75 @@ try {
   const cachedDiscovery = await api('/api/state?view=compact&to=web');
   assert.equal(cachedDiscovery.status, 200);
   assert.equal(mockListCalls, 1, '10s conversation cache should avoid a second LS query');
+
+  // Multi-LS registry, dedupe merge, >25 retention and max(updatedAt, lastSeenAt) sorting.
+  const multiLsA = await api('/api/agy/register-ls', {
+    method: 'POST',
+    body: { lsAddress: 'http://127.0.0.1:60001', csrfToken: ['multi', 'ls', 'a'].join('-'), conversationId: 'conv-ls-a' },
+  });
+  assert.equal(multiLsA.status, 200);
+  assert.equal(multiLsA.json.registration.csrfToken, undefined);
+  const multiLsB = await api('/api/agy/register-ls', {
+    method: 'POST',
+    body: { lsAddress: 'http://127.0.0.1:60002', csrfToken: ['multi', 'ls', 'b'].join('-'), conversationId: 'conv-ls-b' },
+  });
+  assert.equal(multiLsB.status, 200);
+  const pinnedThread = await api('/api/threads/handshake', {
+    method: 'POST',
+    body: { project: 'presence-pin', webChatPath: '/app/presence-pin', agyConversationId: 'conv-pinned-bound', title: 'Pinned Bound' },
+  });
+  assert.equal(pinnedThread.status, 201);
+  const fillerConversations = Array.from({ length: 30 }, (_, index) => ({
+    conversationId: `conv-filler-${String(index).padStart(2, '0')}`,
+    title: `Filler ${index}`,
+    runState: 'idle',
+    updatedAt: new Date(Date.UTC(2026, 2, 1, 0, index)).toISOString(),
+  }));
+  mockConversations = [];
+  mockConversationsByLs = {
+    'http://127.0.0.1:60001': [
+      { conversationId: 'conv-shared', title: 'Old Shared', runState: 'idle', updatedAt: '2026-04-01T00:00:00.000Z' },
+      { conversationId: 'conv-ls-a', title: 'LS A', runState: 'idle', updatedAt: '2026-01-03T00:00:00.000Z' },
+    ],
+    'http://127.0.0.1:60002': [
+      { conversationId: 'conv-shared', title: 'New Shared', runState: 'running', updatedAt: '2026-04-02T00:00:00.000Z' },
+      { conversationId: 'conv-ls-b', title: 'LS B', runState: 'idle', updatedAt: '2026-01-04T00:00:00.000Z' },
+      ...fillerConversations,
+    ],
+  };
+  mockSeenLsAddresses = [];
+  const multiLsState = await api('/api/state?refreshConversations=1');
+  assert.equal(multiLsState.status, 200);
+  assert.ok(mockSeenLsAddresses.includes('http://127.0.0.1:60001'));
+  assert.ok(mockSeenLsAddresses.includes('http://127.0.0.1:60002'));
+  const multiLsById = new Map(multiLsState.json.presence.agySessions.map((entry) => [entry.conversationId, entry]));
+  assert.equal(multiLsById.get('conv-shared').title, 'New Shared');
+  assert.equal(multiLsById.get('conv-shared').runState, 'running');
+  assert.equal(multiLsState.json.lastHookConversationId, 'conv-ls-b');
+  assert.ok(multiLsById.has('conv-ls-b'), 'lastHook conversation must survive >25 session truncation');
+  assert.ok(multiLsById.has('conv-pinned-bound'), 'bound thread conversation must survive >25 session truncation');
+  assert.ok(multiLsById.has('conv-filler-29'));
+  const freshHook = await api('/api/agy/register-ls', {
+    method: 'POST',
+    body: { lsAddress: 'http://127.0.0.1:60001', csrfToken: ['multi', 'ls', 'a'].join('-'), conversationId: 'conv-fresh-hook' },
+  });
+  assert.equal(freshHook.status, 200);
+  mockConversationsByLs['http://127.0.0.1:60001'] = [
+    { conversationId: 'conv-fresh-hook', title: 'Fresh Hook Lane', runState: 'idle', updatedAt: '2026-01-01T00:00:00.000Z' },
+    { conversationId: 'conv-shared', title: 'New Shared', runState: 'running', updatedAt: '2026-04-02T00:00:00.000Z' },
+  ];
+  const freshHookState = await api('/api/state?refreshConversations=1');
+  assert.equal(freshHookState.status, 200);
+  const freshSessions = freshHookState.json.presence.agySessions;
+  assert.equal(freshHookState.json.lastHookConversationId, 'conv-fresh-hook');
+  assert.equal(freshSessions[0].conversationId, 'conv-fresh-hook', 'fresh hook lastSeenAt must beat stale LS updatedAt');
+  assert.equal(freshSessions[0].title, 'Fresh Hook Lane');
+  assert.ok(Number(freshSessions[0].lastHookAt) > 0);
+  assert.equal(freshSessions[0].source, 'hook');
+  const freshIndex = freshSessions.findIndex((entry) => entry.conversationId === 'conv-fresh-hook');
+  const sharedIndex = freshSessions.findIndex((entry) => entry.conversationId === 'conv-shared');
+  assert.ok(freshIndex >= 0 && sharedIndex >= 0 && freshIndex < sharedIndex);
+  mockConversationsByLs = {};
 
   const windowA = await api('/api/pair/quick', {
     method: 'POST',

@@ -109,18 +109,25 @@ async function hubFetch(path, { method = 'GET', body, timeout = 4000 } = {}) {
   return data;
 }
 
-function extractRequestMeta(params = {}) {
-  const meta = asObject(params?._meta);
-  const extra = asObject(params?.extra);
-  const conversationId = String(
-    params?.conversationId
-    || meta.conversationId
-    || meta.conversation_id
-    || extra.conversationId
-    || extra.conversation_id
-    || '',
-  ).trim();
-  return { ...meta, ...extra, conversationId: conversationId || null };
+function pickConversationId(...sources) {
+  const keys = ['conversationId', 'conversation_id', 'cascadeId', 'cascade_id', 'sessionId', 'session_id'];
+  for (const source of sources) {
+    if (!source || typeof source !== 'object') continue;
+    for (const key of keys) {
+      const value = source[key];
+      if (typeof value === 'string' && value.trim()) return value.trim();
+    }
+  }
+  return null;
+}
+
+function extractRequestMeta(extra = {}, request = {}) {
+  const params = asObject(request);
+  const meta = asObject(params._meta);
+  const paramsExtra = asObject(params.extra);
+  const explicitExtra = asObject(extra);
+  const conversationId = pickConversationId(explicitExtra, paramsExtra, meta, params);
+  return { ...meta, ...paramsExtra, ...explicitExtra, conversationId };
 }
 
 async function ensureEnvLsRegistered(state) {
@@ -181,13 +188,36 @@ const tools = [
       type: 'object',
       properties: {
         agyConversationId: { type: 'string', description: 'Optional hint: the AGY conversation opening the panel' },
+        conversationId: { type: 'string', description: 'Optional alias for agyConversationId' },
       },
       additionalProperties: false,
     },
     _meta: openMeta,
-    handler: async () => {
+    handler: async (args, context = {}) => {
+      const requestMeta = asObject(context.requestMeta);
+      const conversationId = String(
+        args.agyConversationId || args.conversationId || requestMeta.conversationId || '',
+      ).trim();
+      if (conversationId) {
+        const params = new URLSearchParams({ agyConversationId: conversationId });
+        const title = String(args.agyTitle || requestMeta.agyTitle || '').trim();
+        const project = String(args.agyProject || requestMeta.agyProject || '').trim();
+        if (title) params.set('agyTitle', title);
+        if (project) params.set('agyProject', project);
+        try {
+          await hubFetch(`/api/state?${params.toString()}`);
+        } catch {
+          // Presence upsert is best effort; the panel can still open.
+        }
+      }
       const runtime = await ensureHub();
-      return toolResult({ ok: true, opened: true, resourceUri: RESOURCE_URI, hubUrl: hubUrl(runtime) }, {
+      return toolResult({
+        ok: true,
+        opened: true,
+        resourceUri: RESOURCE_URI,
+        hubUrl: hubUrl(runtime),
+        currentConversationId: conversationId || null,
+      }, {
         text: 'Web Workflow panel opened.',
       });
     },
@@ -927,7 +957,9 @@ async function handleRpc(message) {
     const tool = toolMap.get(params.name);
     if (!tool) return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${params.name}` } };
     try {
-      const result = await tool.handler(asObject(params.arguments), { requestMeta: extractRequestMeta(params) });
+      const result = await tool.handler(asObject(params.arguments), {
+        requestMeta: extractRequestMeta(asObject(params.extra), params),
+      });
       return { jsonrpc: '2.0', id, result };
     } catch (error) {
       const status = error?.status ? ` (HTTP ${error.status})` : '';

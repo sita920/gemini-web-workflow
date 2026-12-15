@@ -15,6 +15,7 @@ const AGY_PRESENCE_TTL_MS = 30_000;
 const PAIR_TTL_MS = 120_000;
 const MAX_PENDING_PAIRS = 10;
 const LS_CONVERSATIONS_TTL_MS = 10_000;
+const LS_ENDPOINTS_TTL_MS = 10 * 60_000;
 const MAX_RECENT_AGY_SESSIONS = 30;
 const MAX_PRESENCE_AGY_SESSIONS = 25;
 const BRIDGE_RUNTIME = join(
@@ -170,7 +171,15 @@ export function createHubServer(options = {}) {
   const agyPresence = new Map();
   const pendingPairs = new Map();
   let lsConversationsCache = { at: 0, list: [] };
+  const lsEndpoints = new Map();
   const recentAgySessions = new Map();
+  const injectedAgyClient = options.agyClient || null;
+
+  function pruneLsEndpoints(now = Date.now()) {
+    for (const [address, endpoint] of lsEndpoints) {
+      if (now - Number(endpoint.updatedAt || 0) > LS_ENDPOINTS_TTL_MS) lsEndpoints.delete(address);
+    }
+  }
 
   function prunePresence(now = Date.now()) {
     for (const [key, entry] of webPresence) {
@@ -206,6 +215,8 @@ export function createHubServer(options = {}) {
       runState: String(entry.runState || previous.runState || ''),
       updatedAt: entry.updatedAt || previous.updatedAt || '',
       lastSeenAt: Number(entry.lastSeenAt || previous.lastSeenAt || Date.now()),
+      lastHookAt: Number(entry.lastHookAt || previous.lastHookAt || 0),
+      source: String(entry.source || previous.source || ''),
     };
     recentAgySessions.delete(id);
     recentAgySessions.set(id, next);
@@ -217,31 +228,89 @@ export function createHubServer(options = {}) {
     return next;
   }
 
-  function upsertAgyPresence(conversationId, title = '', project = '', now = Date.now()) {
+  function upsertAgyPresence(conversationId, title = '', project = '', now = Date.now(), extra = {}) {
     const id = String(conversationId || '').trim();
     if (!id) return null;
+    const previous = agyPresence.get(id) || {};
     const entry = {
       conversationId: id,
       title: sanitizePresenceTitle(title),
       project: sanitizePresenceTitle(project),
       lastSeenAt: now,
+      ...(extra.updatedAt ? { updatedAt: extra.updatedAt } : {}),
+      lastHookAt: Number(extra.lastHookAt || previous.lastHookAt || 0),
+      source: String(extra.source || previous.source || ''),
     };
     agyPresence.set(id, entry);
     rememberAgySession(entry);
     return entry;
   }
 
+  function mergeConversationLists(lists) {
+    const merged = new Map();
+    for (const list of lists) {
+      for (const entry of list || []) {
+        const id = String(entry?.conversationId || '').trim();
+        if (!id) continue;
+        const current = merged.get(id) || { conversationId: id, title: '', project: '', runState: '', updatedAt: '', lastSeenAt: 0 };
+        const incomingUpdated = Date.parse(entry.updatedAt || '') || 0;
+        const currentUpdated = Date.parse(current.updatedAt || '') || 0;
+        const newer = !current.updatedAt || incomingUpdated >= currentUpdated;
+        const title = sanitizePresenceTitle(entry.title);
+        if (title && (newer || !current.title)) current.title = title;
+        if (entry.project && (newer || !current.project)) current.project = sanitizePresenceTitle(entry.project);
+        if (entry.runState && (newer || !current.runState)) current.runState = String(entry.runState);
+        if (entry.updatedAt && newer) current.updatedAt = entry.updatedAt;
+        if (entry.lastSeenAt) current.lastSeenAt = Math.max(Number(current.lastSeenAt) || 0, Number(entry.lastSeenAt) || 0);
+        merged.set(id, current);
+      }
+    }
+    return [...merged.values()];
+  }
+
+  async function listConversationsForEndpoint(endpoint) {
+    if (injectedAgyClient) {
+      return injectedAgyClient.listConversations({
+        pageSize: 25,
+        lsAddress: endpoint.lsAddress,
+        csrfToken: endpoint.csrfToken,
+      });
+    }
+    const client = createAgyClient({
+      lsAddress: endpoint.lsAddress,
+      csrfToken: endpoint.csrfToken,
+      timeoutMs: 1500,
+    });
+    return client.listConversations({ pageSize: 25 });
+  }
+
   async function refreshLsConversations(force = false) {
     if (!force && Date.now() - lsConversationsCache.at < LS_CONVERSATIONS_TTL_MS) {
       return lsConversationsCache.list;
     }
+    pruneLsEndpoints();
+    const endpoints = [...lsEndpoints.values()];
+    if (!endpoints.length) {
+      try {
+        const result = await agyClient.listConversations({ pageSize: 25 });
+        if (result?.ok && Array.isArray(result.conversations)) {
+          lsConversationsCache = { at: Date.now(), list: mergeConversationLists([result.conversations]) };
+        }
+      } catch {
+        // Keep the last successful snapshot when the LS is transiently unavailable.
+      }
+      return lsConversationsCache.list;
+    }
     try {
-      const result = await agyClient.listConversations({ pageSize: 25 });
-      if (result?.ok && Array.isArray(result.conversations)) {
-        lsConversationsCache = { at: Date.now(), list: result.conversations };
+      const results = await Promise.all(endpoints.map((endpoint) => listConversationsForEndpoint(endpoint).catch(() => null)));
+      const lists = results
+        .filter((result) => result?.ok && Array.isArray(result.conversations))
+        .map((result) => result.conversations);
+      if (lists.length) {
+        lsConversationsCache = { at: Date.now(), list: mergeConversationLists(lists) };
       }
     } catch {
-      // Keep the last successful snapshot when the LS is transiently unavailable.
+      // Keep the last successful snapshot when every registered LS is transiently unavailable.
     }
     return lsConversationsCache.list;
   }
@@ -266,33 +335,63 @@ export function createHubServer(options = {}) {
       const id = String(entry?.conversationId || '').trim();
       if (!id) return;
       const current = merged.get(id) || { conversationId: id, title: '', project: '', runState: '', updatedAt: '', lastSeenAt: 0 };
+      const incomingUpdated = Date.parse(entry.updatedAt || '') || 0;
+      const currentUpdated = Date.parse(current.updatedAt || '') || 0;
+      const newer = !current.updatedAt || incomingUpdated >= currentUpdated;
       const title = sanitizePresenceTitle(entry.title);
-      if (title && (preferTitle || !current.title)) current.title = title;
-      if (entry.project) current.project = sanitizePresenceTitle(entry.project);
-      if (entry.runState) current.runState = String(entry.runState);
-      if (entry.updatedAt) current.updatedAt = entry.updatedAt;
+      if (title && (preferTitle ? (newer || !current.title) : !current.title)) current.title = title;
+      if (entry.project && (preferTitle ? (newer || !current.project) : true)) current.project = sanitizePresenceTitle(entry.project);
+      if (entry.runState && (preferTitle ? (newer || !current.runState) : true)) current.runState = String(entry.runState);
+      if (entry.updatedAt && newer) current.updatedAt = entry.updatedAt;
       if (entry.lastSeenAt) current.lastSeenAt = Math.max(Number(current.lastSeenAt) || 0, Number(entry.lastSeenAt) || 0);
+      if (entry.lastHookAt) current.lastHookAt = Math.max(Number(current.lastHookAt) || 0, Number(entry.lastHookAt) || 0);
+      if (entry.source && (preferTitle ? (newer || !current.source) : true)) current.source = String(entry.source);
       merged.set(id, current);
     };
     for (const entry of recentAgySessions.values()) mergeAgyEntry(entry);
     for (const entry of agyPresence.values()) mergeAgyEntry(entry);
     for (const entry of lsConversationsCache.list) mergeAgyEntry(entry, { preferTitle: true });
 
-    const agySessions = [...merged.values()]
-      .map((entry) => {
-        const bound = threads.find((thread) => thread.agyConversationId === entry.conversationId);
-        return {
-          ...entry,
-          boundThreadId: bound?.id || null,
-          boundThreadTitle: bound?.displayName || bound?.title || null,
-        };
-      })
-      .sort((left, right) => {
-        const leftTime = Date.parse(left.updatedAt || '') || Number(left.lastSeenAt) || 0;
-        const rightTime = Date.parse(right.updatedAt || '') || Number(right.lastSeenAt) || 0;
-        return rightTime - leftTime;
-      })
-      .slice(0, MAX_PRESENCE_AGY_SESSIONS);
+    const registration = store.getLsRegistration();
+    const hookConversationId = String(registration?.conversationId || '').trim();
+    const pinnedIds = new Set();
+    if (hookConversationId) pinnedIds.add(hookConversationId);
+    for (const thread of threads) {
+      const boundId = String(thread.agyConversationId || '').trim();
+      if (boundId) pinnedIds.add(boundId);
+    }
+    for (const id of pinnedIds) {
+      if (merged.has(id)) continue;
+      merged.set(id, {
+        conversationId: id,
+        title: '',
+        project: '',
+        runState: '',
+        updatedAt: '',
+        lastSeenAt: 0,
+        ...(id === hookConversationId
+          ? { lastHookAt: Date.parse(registration?.updatedAt || '') || 0, source: 'hook' }
+          : {}),
+      });
+    }
+
+    const sorted = [...merged.values()].sort((left, right) => {
+      const leftTime = Math.max(Date.parse(left.updatedAt || '') || 0, Number(left.lastSeenAt) || 0);
+      const rightTime = Math.max(Date.parse(right.updatedAt || '') || 0, Number(right.lastSeenAt) || 0);
+      return rightTime - leftTime;
+    });
+    const selected = sorted.slice(0, MAX_PRESENCE_AGY_SESSIONS);
+    for (const entry of sorted.slice(MAX_PRESENCE_AGY_SESSIONS)) {
+      if (pinnedIds.has(entry.conversationId)) selected.push(entry);
+    }
+    const agySessions = selected.map((entry) => {
+      const bound = threads.find((thread) => thread.agyConversationId === entry.conversationId);
+      return {
+        ...entry,
+        boundThreadId: bound?.id || null,
+        boundThreadTitle: bound?.displayName || bound?.title || null,
+      };
+    });
     return { webTabs, agySessions };
   }
 
@@ -425,6 +524,8 @@ export function createHubServer(options = {}) {
           requestedConversationId,
           url.searchParams.get('agyTitle') || '',
           url.searchParams.get('agyProject') || '',
+          Date.now(),
+          { source: 'panel' },
         );
       }
       const refreshConversations = ['1', 'true', 'yes'].includes(String(url.searchParams.get('refreshConversations') || '').toLowerCase());
@@ -441,6 +542,9 @@ export function createHubServer(options = {}) {
       snapshot.hubOnline = true;
       snapshot.hubPort = server.address()?.port || req.socket.localPort || 0;
       snapshot.currentConversationId = null;
+      const registration = store.getLsRegistration();
+      snapshot.lastHookConversationId = String(registration?.conversationId || '').trim() || null;
+      snapshot.activeHookAt = registration?.updatedAt || null;
       snapshot.presence = buildPresenceSnapshot();
       snapshot.pendingPairs = getPendingPairsSnapshot();
       json(res, 200, { ok: true, ...snapshot });
@@ -541,7 +645,18 @@ export function createHubServer(options = {}) {
         hubPid: process.pid,
         conversationId: body.conversationId,
       });
-      if (!previousRegistration
+      const now = Date.now();
+      pruneLsEndpoints(now);
+      const isNewEndpoint = !lsEndpoints.has(registration.lsAddress);
+      const previousEndpoint = lsEndpoints.get(registration.lsAddress);
+      lsEndpoints.set(registration.lsAddress, {
+        lsAddress: registration.lsAddress,
+        csrfToken: runtimeCsrfToken,
+        conversationId: String(body.conversationId || '').trim() || previousEndpoint?.conversationId || '',
+        updatedAt: now,
+      });
+      if (isNewEndpoint
+        || !previousRegistration
         || previousRegistration.lsAddress !== registration.lsAddress
         || previousRegistration.csrfHash !== registration.csrfHash) {
         lsConversationsCache.at = 0;
@@ -551,6 +666,8 @@ export function createHubServer(options = {}) {
           body.conversationId,
           body.agyTitle || body.title || '',
           body.agyProject || body.project || '',
+          now,
+          { source: 'hook', lastHookAt: now },
         );
       }
       json(res, 200, { ok: true, registration });
@@ -583,7 +700,7 @@ export function createHubServer(options = {}) {
           json(res, 400, { ok: false, error: 'agyConversationId is required' });
           return;
         }
-        upsertAgyPresence(conversationId, title, body.project || '');
+        upsertAgyPresence(conversationId, title, body.project || '', Date.now(), { source: 'heartbeat' });
       }
       json(res, 200, {
         ok: true,

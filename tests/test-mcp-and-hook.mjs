@@ -537,6 +537,27 @@ try {
   assert.equal(resource.contents[0].mimeType, 'text/html;profile=mcp-app');
   assert.match(resource.contents[0].text, /Gemini Web Workflow/);
   assert.ok(resource.contents[0].text.length > 100_000, 'resources/read must return the real bundled panel (>100KB)');
+  const panelBundle = resource.contents[0].text;
+  for (const needle of [
+    'hostContextConvId',
+    '📍 当前窗口 · ',
+    '⚡ 最近活跃 · ',
+    '已锁定当前窗口',
+    '手动指定',
+    '跟随最近活跃',
+    '📍 本窗口',
+    '⚡ 跟随最近活跃',
+    '🎯 手动指定',
+    '跟随活跃',
+    '切换窗口',
+  ]) {
+    assert.ok(panelBundle.includes(needle), `panel bundle missing ${needle}`);
+  }
+  assert.equal(
+    /![\w$]+\.boundThreadId\)return/.test(panelBundle),
+    false,
+    'panel bundle must not skip bound lastHook sessions',
+  );
 
   const anonymousSnapshot = await rpc.request('tools/call', { name: 'app_get_snapshot', arguments: {} });
   assert.equal(anonymousSnapshot.structuredContent.currentConversationId, null);
@@ -563,6 +584,24 @@ try {
     _meta: { conversationId: 'conv-meta-panel' },
   });
   assert.equal(metaSnapshot.structuredContent.currentConversationId, 'conv-meta-panel');
+  const openPanel = await rpc.request('tools/call', {
+    name: 'open_workflow_panel',
+    arguments: { agyConversationId: 'conv-open-panel' },
+  });
+  assert.equal(openPanel.structuredContent.currentConversationId, 'conv-open-panel');
+  const openPanelState = await api('/api/state');
+  const openPanelPresence = openPanelState.json.presence.agySessions.find((entry) => entry.conversationId === 'conv-open-panel');
+  assert.ok(openPanelPresence, 'open_workflow_panel must upsert AGY presence');
+  const openPanelMeta = await rpc.request('tools/call', {
+    name: 'open_workflow_panel',
+    arguments: {},
+    _meta: { cascadeId: 'conv-open-cascade' },
+  });
+  assert.equal(openPanelMeta.structuredContent.currentConversationId, 'conv-open-cascade');
+  const openPanelAnonymous = await rpc.request('tools/call', { name: 'open_workflow_panel', arguments: {} });
+  assert.equal(openPanelAnonymous.structuredContent.currentConversationId, null);
+  const anonymousAgain = await rpc.request('tools/call', { name: 'app_get_snapshot', arguments: {} });
+  assert.equal(anonymousAgain.structuredContent.currentConversationId, null);
   await runHook(
     { conversationId: 'conv-hook-1', artifactDirectoryPath: root },
     { ANTIGRAVITY_LS_ADDRESS: 'http://127.0.0.1:59999', ANTIGRAVITY_CSRF_TOKEN: changedCsrf },

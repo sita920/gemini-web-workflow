@@ -157,9 +157,10 @@ input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
 .hero-row{display:flex;align-items:center;gap:6px;flex-wrap:nowrap;min-width:0}
 .hero-icon{font-size:12px;line-height:1;flex:0 0 auto}
 .hero-title{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:42%;flex:0 1 auto}
-.hero-status{font-size:10px;color:var(--ok);white-space:nowrap;flex:0 0 auto}
+.hero-status{font-size:10px;color:var(--ok);white-space:nowrap;flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .conn-hero.partial .hero-status{color:var(--warn)}
 .hero-path{font-size:10px;color:var(--ink-soft);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 auto;min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+#btn-hero-switch{flex:0 0 auto;padding:2px 7px;font-size:10px;white-space:nowrap}
 #btn-manage-conn{margin-left:auto;flex:0 0 auto;padding:2px 7px;font-size:10px;white-space:nowrap}
 .manage-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--warn);margin-left:4px;vertical-align:middle}
 .conn-manage-drawer{margin:0 0 8px;padding:7px 8px;border:1px solid var(--line);border-radius:9px;background:var(--bg-soft)}
@@ -365,6 +366,7 @@ input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
           <b class="hero-title" id="hero-title">—</b>
           <span class="hero-status" id="hero-sub"></span>
           <span class="hero-path mono" id="hero-path"></span>
+          <button id="btn-hero-switch" class="btn btn-sm btn-ghost" type="button" hidden title="查看并切换 AGY 对话窗口">切换窗口</button>
           <button id="btn-manage-conn" class="btn btn-sm btn-ghost" type="button" aria-expanded="false"><span id="manage-label">管理连接 ▾</span><span class="manage-dot" id="manage-alert-dot" hidden></span></button>
         </div>
       </div>
@@ -376,6 +378,8 @@ input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
         <div class="conv-picker">
           <label for="agy-conv-select">目标 AGY 对话:</label>
           <select id="agy-conv-select"><option value="">暂无在线对话</option></select>
+          <span class="badge" id="agy-conv-mode" hidden></span>
+          <button id="btn-follow-active" class="btn btn-sm btn-ghost" type="button" hidden title="清除手动指定，改为跟随最近活跃窗口">跟随活跃</button>
           <button id="btn-refresh-convs" class="btn btn-sm btn-ghost" type="button">刷新</button>
         </div>
         <div class="pair-banner" id="web-pending-banner" hidden></div>
