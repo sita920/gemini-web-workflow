@@ -878,6 +878,219 @@ try {
     body: { target: 'both' },
   })).status, 400);
 
+  // v0.4.1: live presence, pairing beacon, conflict guard, rename/delete.
+  const presenceState = await api('/api/state?webChatPath=/app/new-chat&webChatTitle=My%20Chat%20-%20Google%20Gemini&agyConversationId=conv-multi-b&agyTitle=AGY%20Live&agyProject=presence-project');
+  assert.equal(presenceState.status, 200);
+  assert.equal(presenceState.json.presence.webTabs[0].webChatPath, '/app/new-chat');
+  assert.equal(presenceState.json.presence.webTabs[0].title, 'My Chat');
+  assert.equal(presenceState.json.presence.webTabs[0].boundThreadId, boundThreadId);
+  assert.equal(presenceState.json.presence.webTabs[0].boundThreadTitle, 'bind-new');
+  assert.equal(presenceState.json.presence.agySessions[0].conversationId, 'conv-multi-b');
+  assert.equal(presenceState.json.presence.agySessions[0].title, 'AGY Live');
+  assert.equal(presenceState.json.presence.agySessions[0].boundThreadId, convAThreadId);
+  const compactPresence = await api('/api/state?view=compact&to=web&webChatPath=/app/new-chat&webChatTitle=Compact%20Tab');
+  assert.equal(compactPresence.status, 200);
+  assert.ok(Array.isArray(compactPresence.json.presence.webTabs));
+  assert.ok(Array.isArray(compactPresence.json.pendingPairs));
+  assert.ok(compactPresence.json.presence.webTabs.some((tab) => tab.title === 'Compact Tab'));
+  const heartbeatWeb = await api('/api/presence/heartbeat', {
+    method: 'POST',
+    body: { side: 'web', webChatPath: '/app/heartbeat', title: 'Heartbeat | Google Gemini' },
+  });
+  assert.equal(heartbeatWeb.status, 200);
+  assert.equal(heartbeatWeb.json.presence.webTabs[0].title, 'Heartbeat');
+  const heartbeatAgy = await api('/api/presence/heartbeat', {
+    method: 'POST',
+    body: { side: 'agy', agyConversationId: 'conv-heartbeat', title: 'Beat AGY', project: 'beat-project' },
+  });
+  assert.equal(heartbeatAgy.status, 200);
+  assert.ok(heartbeatAgy.json.presence.agySessions.some((entry) => entry.conversationId === 'conv-heartbeat'));
+  assert.equal((await api('/api/presence/heartbeat', { method: 'POST', body: { side: 'web', webChatPath: '/' } })).status, 400);
+
+  const renamed = await api('/api/threads/rename', {
+    method: 'POST',
+    body: { threadId: boundThreadId, title: 'Renamed Chat', project: 'renamed-project' },
+  });
+  assert.equal(renamed.status, 200);
+  assert.equal(renamed.json.thread.title, 'Renamed Chat');
+  assert.equal(renamed.json.thread.displayName, 'Renamed Chat');
+  assert.equal(renamed.json.thread.project, 'renamed-project');
+  const renamedCompact = await api(`/api/state?view=compact&to=web&threadId=${boundThreadId}`);
+  const renamedCompactThread = renamedCompact.json.threads.find((thread) => thread.id === boundThreadId);
+  assert.equal(renamedCompactThread.title, 'Renamed Chat');
+  assert.equal(renamedCompactThread.displayName, 'Renamed Chat');
+  assert.equal((await api('/api/threads/rename', { method: 'POST', body: { threadId: boundThreadId, title: '   ' } })).status, 400);
+  assert.equal((await api('/api/threads/rename', { method: 'POST', body: { threadId: 'missing-thread', title: 'x' } })).status, 404);
+
+  const guardA = await api('/api/threads/bind-web', {
+    method: 'POST',
+    body: { webChatPath: '/app/guard', project: 'guard-a', createNew: true },
+  });
+  const guardAId = guardA.json.thread.id;
+  const guardB = await api('/api/threads/bind-web', {
+    method: 'POST',
+    body: { webChatPath: '/app/guard-b', project: 'guard-b', createNew: true },
+  });
+  const guardBId = guardB.json.thread.id;
+  const guardAConv = await api('/api/threads/link-agy', {
+    method: 'POST',
+    body: { threadId: guardAId, agyConversationId: 'conv-guard-a' },
+  });
+  assert.equal(guardAConv.status, 200);
+  const guardC = await api('/api/threads/link-agy', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-guard-c', project: 'guard-c', createNew: true },
+  });
+  const guardCId = guardC.json.thread.id;
+  const strictWebConflict = await api('/api/threads/bind-web', {
+    method: 'POST',
+    body: { threadId: guardBId, webChatPath: '/app/guard', strictConflict: true },
+  });
+  assert.equal(strictWebConflict.status, 409);
+  assert.equal(strictWebConflict.json.conflict, true);
+  assert.equal(strictWebConflict.json.conflictSide, 'web');
+  assert.equal(strictWebConflict.json.existingThreadId, guardAId);
+  assert.equal((await api(`/api/threads?threadId=${guardBId}`)).json.threads[0].webChatPath, '/app/guard-b');
+  assert.equal((await api(`/api/threads?threadId=${guardAId}`)).json.threads[0].webChatPath, '/app/guard');
+  const forcedWeb = await api('/api/threads/bind-web', {
+    method: 'POST',
+    body: { threadId: guardBId, webChatPath: '/app/guard', strictConflict: true, force: true },
+  });
+  assert.equal(forcedWeb.status, 200);
+  assert.equal(forcedWeb.json.thread.id, guardBId);
+  assert.equal((await api(`/api/threads?threadId=${guardAId}`)).json.threads[0].webChatPath, '');
+  assert.equal((await api(`/api/threads?threadId=${guardBId}`)).json.threads[0].webChatPath, '/app/guard');
+  const strictAgyConflict = await api('/api/threads/link-agy', {
+    method: 'POST',
+    body: { threadId: guardCId, agyConversationId: 'conv-guard-a', strictConflict: true },
+  });
+  assert.equal(strictAgyConflict.status, 409);
+  assert.equal(strictAgyConflict.json.conflict, true);
+  assert.equal(strictAgyConflict.json.conflictSide, 'agy');
+  assert.equal(strictAgyConflict.json.existingThreadId, guardAId);
+  assert.equal((await api(`/api/threads?threadId=${guardCId}`)).json.threads[0].agyConversationId, 'conv-guard-c');
+  assert.equal((await api('/api/threads/link-agy', {
+    method: 'POST',
+    body: { threadId: guardCId, agyConversationId: 'conv-guard-a', strictConflict: true, force: true },
+  })).status, 200);
+  assert.equal((await api(`/api/threads?threadId=${guardAId}`)).json.threads[0].agyConversationId, '');
+  assert.equal((await api(`/api/threads?threadId=${guardCId}`)).json.threads[0].agyConversationId, 'conv-guard-a');
+
+  const pairAgy = await api('/api/pair/start', {
+    method: 'POST',
+    body: { side: 'agy', agyConversationId: 'conv-pair-agy', title: 'Pair AGY', project: 'pair-project', projectRoot: 'C:/Pair' },
+  });
+  assert.equal(pairAgy.status, 201);
+  assert.equal(pairAgy.json.pair.side, 'agy');
+  assert.equal(pairAgy.json.pendingPairs.length, 1);
+  const pairAgyId = pairAgy.json.pair.pairId;
+  assert.ok((await api('/api/state')).json.pendingPairs.some((pair) => pair.pairId === pairAgyId));
+  const pairAcceptWeb = await api('/api/pair/accept', {
+    method: 'POST',
+    body: { pairId: pairAgyId, side: 'web', webChatPath: '/app/pair-web', title: 'Web Pair Title' },
+  });
+  assert.equal(pairAcceptWeb.status, 200);
+  assert.equal(pairAcceptWeb.json.thread.agyConversationId, 'conv-pair-agy');
+  assert.equal(pairAcceptWeb.json.thread.webChatPath, '/app/pair-web');
+  assert.equal(pairAcceptWeb.json.thread.title, 'Web Pair Title');
+  assert.equal(pairAcceptWeb.json.thread.project, 'pair-project');
+  assert.equal(pairAcceptWeb.json.pendingPairs.length, 0);
+
+  const pairWeb = await api('/api/pair/start', {
+    method: 'POST',
+    body: { side: 'web', webChatPath: '/app/pair-web-2', title: 'Web Beacon' },
+  });
+  assert.equal(pairWeb.status, 201);
+  const pairWebId = pairWeb.json.pair.pairId;
+  assert.equal((await api('/api/pair/accept', {
+    method: 'POST',
+    body: { pairId: pairWebId, side: 'agy', agyConversationId: 'conv-pair-agy-2', project: 'agy-project' },
+  })).status, 200);
+  const pairWebThread = (await api('/api/threads?agyConversationId=conv-pair-agy-2')).json.threads[0];
+  assert.equal(pairWebThread.webChatPath, '/app/pair-web-2');
+  assert.equal(pairWebThread.title, 'Web Beacon');
+  assert.equal(pairWebThread.project, 'agy-project');
+  const pairCancel = await api('/api/pair/start', {
+    method: 'POST',
+    body: { side: 'agy', agyConversationId: 'conv-pair-cancel', title: 'Cancel Me' },
+  });
+  const cancelResult = await api('/api/pair/cancel', {
+    method: 'POST',
+    body: { pairId: pairCancel.json.pair.pairId },
+  });
+  assert.equal(cancelResult.status, 200);
+  assert.equal(cancelResult.json.cancelled, 1);
+  assert.equal(cancelResult.json.pendingPairs.length, 0);
+
+  const quick = await api('/api/pair/quick', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-quick', webChatPath: '/app/quick', title: 'Quick Title', project: 'quick-project' },
+  });
+  assert.equal(quick.status, 201);
+  const quickThreadId = quick.json.thread.id;
+  assert.equal(quick.json.thread.agyConversationId, 'conv-quick');
+  assert.equal(quick.json.thread.webChatPath, '/app/quick');
+  assert.equal(quick.json.thread.title, 'Quick Title');
+  const quickRepeat = await api('/api/pair/quick', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-quick', webChatPath: '/app/quick' },
+  });
+  assert.equal(quickRepeat.status, 200);
+  assert.equal(quickRepeat.json.alreadyLinked, true);
+  assert.equal(quickRepeat.json.thread.id, quickThreadId);
+  const quickConflict = await api('/api/pair/quick', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-quick-2', webChatPath: '/app/quick' },
+  });
+  assert.equal(quickConflict.status, 409);
+  assert.equal(quickConflict.json.conflict, true);
+  assert.equal(quickConflict.json.conflictSide, 'web');
+  assert.equal(quickConflict.json.existingThreadId, quickThreadId);
+  assert.ok(quickConflict.json.existingThreadTitle);
+  const quickForced = await api('/api/pair/quick', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-quick-2', webChatPath: '/app/quick', force: true },
+  });
+  assert.equal(quickForced.status, 201);
+  assert.notEqual(quickForced.json.thread.id, quickThreadId);
+  assert.equal((await api(`/api/threads?threadId=${quickThreadId}`)).json.threads[0].webChatPath, '');
+  assert.equal(quickForced.json.thread.webChatPath, '/app/quick');
+
+  const deleteThread = await api('/api/threads/handshake', {
+    method: 'POST',
+    body: { project: 'delete-demo', webChatPath: '/app/delete-me', title: 'Delete Me' },
+  });
+  const deleteThreadId = deleteThread.json.thread.id;
+  await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId: deleteThreadId, from: 'web', to: 'agy', body: 'delete cascade' },
+  });
+  await api('/api/leases/claim', {
+    method: 'POST',
+    body: { owner: 'web', threadId: deleteThreadId, paths: ['src/delete-me'] },
+  });
+  assert.ok((await api('/api/state')).json.activeLeases.some((lease) => lease.threadId === deleteThreadId));
+  const deleted = await api('/api/threads/delete', {
+    method: 'POST',
+    body: { threadId: deleteThreadId },
+  });
+  assert.equal(deleted.status, 200);
+  assert.equal(deleted.json.deletedThreadId, deleteThreadId);
+  assert.ok(deleted.json.removedMessages >= 1);
+  assert.ok(deleted.json.releasedLeases >= 1);
+  assert.equal((await api('/api/threads?threadId=' + deleteThreadId)).json.threads.length, 0);
+  assert.equal((await api('/api/messages/inbox?to=agy&threadId=' + deleteThreadId)).json.count, 0);
+  assert.ok(!(await api('/api/state')).json.activeLeases.some((lease) => lease.threadId === deleteThreadId));
+  assert.equal((await api('/api/threads/delete', { method: 'POST', body: { threadId: 'missing-thread' } })).status, 404);
+  assert.equal((await api('/api/pair/quick', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-conflict-2', webChatPath: '/app/guard' },
+  })).status, 409);
+  assert.equal((await api('/api/pair/quick', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-conflict-2', webChatPath: '/app/guard', force: true },
+  })).status, 201);
+
   const bulkDir = join(root, 'bulk');
   const bulk = new WorkflowStore({ dataDir: bulkDir, bridgeMemoryDir: bridgeDir });
   bulk.state.threads = Array.from({ length: 55 }, (_, i) => ({ id: `t${i}`, status: i < 5 ? 'active' : 'inactive', updatedAt: new Date().toISOString(), createdAt: new Date().toISOString(), autoRelayCount: 0 }));

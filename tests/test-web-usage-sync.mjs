@@ -130,12 +130,54 @@ async function fetchMock(input, init = {}) {
   if (url === "http://127.0.0.1:9999/api/threads/unlink") {
     return { ok: true, status: 200, json: async () => ({ ok: true, unlinked: ["web"], thread: { id: "th-bound" } }), text: async () => JSON.stringify({ ok: true, unlinked: ["web"], thread: { id: "th-bound" } }) };
   }
+  if (url.startsWith("http://127.0.0.1:9999/api/state")) {
+    const payload = { ok: true, threads: [{ id: "th-bound", displayName: "Bound thread" }], presence: { webTabs: [], agySessions: [] }, pendingPairs: [] };
+    return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+  }
+  if (url === "http://127.0.0.1:9999/api/threads/rename") {
+    const payload = { ok: true, thread: { id: "thread-1", title: "Renamed", displayName: "Renamed" } };
+    return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+  }
+  if (url === "http://127.0.0.1:9999/api/threads/delete") {
+    const payload = { ok: true, deletedThreadId: "thread-1", removedMessages: 2, releasedLeases: 1 };
+    return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+  }
+  if (url === "http://127.0.0.1:9999/api/pair/start" || url === "http://127.0.0.1:9999/api/pair/accept" || url === "http://127.0.0.1:9999/api/pair/quick") {
+    const body = JSON.parse(init.body || "{}");
+    if (url.endsWith("/api/pair/quick") && body.webChatPath === "/app/conflict") {
+      const conflict = {
+        ok: false,
+        status: 409,
+        conflict: true,
+        conflictSide: "web",
+        existingThreadId: "th-existing",
+        existingThreadTitle: "Existing thread",
+        error: "Binding conflict",
+      };
+      return { ok: false, status: 409, json: async () => conflict, text: async () => JSON.stringify(conflict) };
+    }
+    const payload = url.endsWith("/api/pair/start")
+      ? { ok: true, pair: { pairId: "pair-1", side: "web" }, pendingPairs: [] }
+      : url.endsWith("/api/pair/accept")
+        ? { ok: true, thread: { id: "th-pair", displayName: "Paired" }, pendingPairs: [] }
+        : { ok: true, thread: { id: "th-quick", displayName: "Quick paired" }, pendingPairs: [] };
+    return { ok: true, status: url.endsWith("/api/pair/start") || url.endsWith("/api/pair/quick") ? 201 : 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+  }
+  if (url === "http://127.0.0.1:9999/api/pair/cancel") {
+    const payload = { ok: true, cancelled: 1, pendingPairs: [] };
+    return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+  }
+  if (url === "chrome-extension://test/workflow_relay.js" || url === "chrome-extension://test/workflow_bg_bridge.js") {
+    return { ok: true, status: 200, json: async () => ({}), text: async () => `// ${url}` };
+  }
   throw new Error(`unexpected fetch: ${url}`);
 }
 
 const bridgeContext = {
   chrome: chromeMock,
   fetch: fetchMock,
+  crypto: globalThis.crypto,
+  TextEncoder,
   URL,
   URLSearchParams,
   AbortController,
@@ -228,6 +270,8 @@ assert.deepEqual(bindPosted, {
   threadId: "thread-1",
   webChatPath: "/app/sender-chat",
   project: "antigravity",
+  strictConflict: false,
+  force: false,
 });
 
 const bindExplicit = await invoke(
@@ -265,5 +309,106 @@ assert.equal(JSON.parse(fetchCalls.filter((call) => call.url.endsWith("/api/thre
 const unlinkMissing = await invoke({ channel: "gemini-web-workflow-v1", op: "unlink", threadId: "" });
 assert.equal(unlinkMissing.ok, false);
 assert.equal(unlinkMissing.error.code, "invalid_request");
+
+/* ------------------------------------ v0.4.1 state/title, pair, rename/delete */
+
+const stateRes = await invoke(
+  { channel: "gemini-web-workflow-v1", op: "state", compact: true, to: "web", webChatPath: "/app/live", webChatTitle: "Live Chat - Google Gemini" },
+  { frameId: 0, url: "https://gemini.google.com/app/live" },
+);
+assert.equal(stateRes.ok, true);
+const stateCall = fetchCalls.filter((call) => call.url.includes("/api/state")).at(-1);
+const stateUrl = new URL(stateCall.url);
+assert.equal(stateUrl.searchParams.get("view"), "compact");
+assert.equal(stateUrl.searchParams.get("to"), "web");
+assert.equal(stateUrl.searchParams.get("webChatPath"), "/app/live");
+assert.equal(stateUrl.searchParams.get("webChatTitle"), "Live Chat - Google Gemini");
+assert.equal(stateRes.data.loadedShellHash.length, 12);
+assert.ok(Array.isArray(stateRes.data.presence.webTabs));
+
+const renameRes = await invoke({
+  channel: "gemini-web-workflow-v1",
+  op: "rename_thread",
+  threadId: "thread-1",
+  title: "  Renamed  ",
+  project: " renamed-project ",
+});
+assert.equal(renameRes.ok, true);
+const renamePosted = JSON.parse(fetchCalls.filter((call) => call.url.endsWith("/api/threads/rename")).at(-1).init.body);
+assert.deepEqual(renamePosted, { threadId: "thread-1", title: "Renamed", project: "renamed-project" });
+const renameInvalid = await invoke({ channel: "gemini-web-workflow-v1", op: "rename_thread", threadId: "thread-1", title: "" });
+assert.equal(renameInvalid.ok, false);
+assert.equal(renameInvalid.error.code, "invalid_request");
+
+const deleteRes = await invoke({ channel: "gemini-web-workflow-v1", op: "delete_thread", threadId: "thread-1" });
+assert.equal(deleteRes.ok, true);
+assert.equal(JSON.parse(fetchCalls.filter((call) => call.url.endsWith("/api/threads/delete")).at(-1).init.body).threadId, "thread-1");
+assert.equal((await invoke({ channel: "gemini-web-workflow-v1", op: "delete_thread", threadId: "" })).error.code, "invalid_request");
+
+const pairStartRes = await invoke(
+  { channel: "gemini-web-workflow-v1", op: "pair_start", title: "Pair title", project: "pair-project", projectRoot: "C:/Pair", force: true },
+  { frameId: 0, url: "https://gemini.google.com/app/pair-tab" },
+);
+assert.equal(pairStartRes.ok, true);
+const pairStartPosted = JSON.parse(fetchCalls.filter((call) => call.url.endsWith("/api/pair/start")).at(-1).init.body);
+assert.deepEqual(pairStartPosted, {
+  side: "web",
+  webChatPath: "/app/pair-tab",
+  title: "Pair title",
+  project: "pair-project",
+  projectRoot: "C:/Pair",
+  force: true,
+});
+
+const pairAcceptRes = await invoke(
+  { channel: "gemini-web-workflow-v1", op: "pair_accept", pairId: "pair-1", title: "Accept title", force: false },
+  { frameId: 0, url: "https://gemini.google.com/app/pair-accept" },
+);
+assert.equal(pairAcceptRes.ok, true);
+const pairAcceptPosted = JSON.parse(fetchCalls.filter((call) => call.url.endsWith("/api/pair/accept")).at(-1).init.body);
+assert.deepEqual(pairAcceptPosted, {
+  side: "web",
+  pairId: "pair-1",
+  webChatPath: "/app/pair-accept",
+  title: "Accept title",
+  force: false,
+});
+
+const pairCancelRes = await invoke({
+  channel: "gemini-web-workflow-v1",
+  op: "pair_cancel",
+  pairId: "pair-1",
+  webChatPath: "https://gemini.google.com/app/pair-tab",
+});
+assert.equal(pairCancelRes.ok, true);
+assert.deepEqual(
+  JSON.parse(fetchCalls.filter((call) => call.url.endsWith("/api/pair/cancel")).at(-1).init.body),
+  { pairId: "pair-1", webChatPath: "/app/pair-tab" },
+);
+
+const quickRes = await invoke(
+  { channel: "gemini-web-workflow-v1", op: "pair_quick", agyConversationId: "conv-1", title: "Quick title", project: "quick-project", projectRoot: "C:/Quick", force: true },
+  { frameId: 0, url: "https://gemini.google.com/app/quick-tab" },
+);
+assert.equal(quickRes.ok, true);
+const quickPosted = JSON.parse(fetchCalls.filter((call) => call.url.endsWith("/api/pair/quick")).at(-1).init.body);
+assert.deepEqual(quickPosted, {
+  agyConversationId: "conv-1",
+  webChatPath: "/app/quick-tab",
+  title: "Quick title",
+  project: "quick-project",
+  projectRoot: "C:/Quick",
+  force: true,
+});
+
+const conflictRes = await invoke(
+  { channel: "gemini-web-workflow-v1", op: "pair_quick", agyConversationId: "conv-2", webChatPath: "https://gemini.google.com/app/conflict" },
+  { frameId: 0, url: "https://gemini.google.com/app/conflict" },
+);
+assert.equal(conflictRes.ok, false);
+assert.equal(conflictRes.status, 409);
+assert.equal(conflictRes.conflict, true);
+assert.equal(conflictRes.conflictSide, "web");
+assert.equal(conflictRes.existingThreadId, "th-existing");
 
 console.log("✔ test-web-usage-sync: all assertions passed");

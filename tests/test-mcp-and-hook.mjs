@@ -279,6 +279,8 @@ try {
     'workflow_status',
     'workflow_link_session',
     'workflow_unlink_session',
+    'workflow_rename_thread',
+    'workflow_delete_thread',
     'workflow_get_inbox',
     'workflow_ack_messages',
     'workflow_send_to_web',
@@ -293,6 +295,12 @@ try {
     'app_link_current_conversation',
     'app_bind_web_chat',
     'app_unlink_thread',
+    'app_rename_thread',
+    'app_delete_thread',
+    'app_pair_start',
+    'app_pair_accept',
+    'app_pair_cancel',
+    'app_pair_quick',
     'app_ack_agy_message',
     'app_release_lease',
     'app_reset_relay',
@@ -325,6 +333,22 @@ try {
   const appLinkTool = listed.tools.find((tool) => tool.name === 'app_link_current_conversation');
   assert.equal(appLinkTool.inputSchema.properties.createNew.type, 'boolean');
   assert.equal(appLinkTool.inputSchema.properties.projectRoot.type, 'string');
+  assert.equal(appLinkTool.inputSchema.properties.strictConflict.type, 'boolean');
+  assert.equal(appBindTool.inputSchema.properties.force.type, 'boolean');
+  assert.equal(appTool.inputSchema.properties.agyConversationId.type, 'string');
+  assert.equal(appTool.inputSchema.properties.agyTitle.type, 'string');
+  assert.equal(appTool.inputSchema.properties.agyProject.type, 'string');
+  const renameTool = listed.tools.find((tool) => tool.name === 'workflow_rename_thread');
+  assert.deepEqual(renameTool.inputSchema.required, ['threadId', 'title']);
+  const deleteTool = listed.tools.find((tool) => tool.name === 'workflow_delete_thread');
+  assert.deepEqual(deleteTool.inputSchema.required, ['threadId']);
+  for (const name of ['app_rename_thread', 'app_delete_thread', 'app_pair_start', 'app_pair_accept', 'app_pair_cancel', 'app_pair_quick']) {
+    const appPairTool = listed.tools.find((tool) => tool.name === name);
+    assert.deepEqual(appPairTool._meta.ui.visibility, ['app'], `${name} must be app-only`);
+  }
+  const quickTool = listed.tools.find((tool) => tool.name === 'app_pair_quick');
+  assert.deepEqual(quickTool.inputSchema.required, ['agyConversationId', 'webChatPath']);
+  assert.equal(quickTool.inputSchema.properties.force.type, 'boolean');
 
   const linkResult = await rpc.request('tools/call', {
     name: 'workflow_link_session',
@@ -395,6 +419,105 @@ try {
   assert.equal(appUnlinkedBoth.structuredContent.unlinked, 'both');
   assert.equal(appUnlinkedBoth.structuredContent.thread.agyConversationId, '');
 
+  const renamedMcp = await rpc.request('tools/call', {
+    name: 'workflow_rename_thread',
+    arguments: { threadId, title: 'MCP Renamed', project: 'mcp-renamed' },
+  });
+  assert.equal(renamedMcp.structuredContent.thread.title, 'MCP Renamed');
+  assert.equal(renamedMcp.structuredContent.thread.displayName, 'MCP Renamed');
+  assert.equal(renamedMcp.structuredContent.thread.project, 'mcp-renamed');
+  const renamedApp = await rpc.request('tools/call', {
+    name: 'app_rename_thread',
+    arguments: { threadId: appLinked.structuredContent.thread.id, title: 'App Renamed' },
+  });
+  assert.equal(renamedApp.structuredContent.thread.displayName, 'App Renamed');
+
+  const pairStarted = await rpc.request('tools/call', {
+    name: 'app_pair_start',
+    arguments: { agyConversationId: 'conv-mcp-pair-a', title: 'MCP AGY Pair', project: 'mcp-pair-a' },
+  });
+  const pairStartedId = pairStarted.structuredContent.pair.pairId;
+  assert.ok(pairStartedId);
+  const pairAcceptedWeb = await api('/api/pair/accept', {
+    method: 'POST',
+    body: { pairId: pairStartedId, side: 'web', webChatPath: '/app/mcp-pair-a', title: 'MCP Web Accept' },
+  });
+  assert.equal(pairAcceptedWeb.status, 200);
+  assert.equal(pairAcceptedWeb.json.thread.agyConversationId, 'conv-mcp-pair-a');
+  assert.equal(pairAcceptedWeb.json.thread.webChatPath, '/app/mcp-pair-a');
+  assert.equal(pairAcceptedWeb.json.thread.title, 'MCP Web Accept');
+
+  const webPairStart = await api('/api/pair/start', {
+    method: 'POST',
+    body: { side: 'web', webChatPath: '/app/mcp-pair-b', title: 'MCP Web Start' },
+  });
+  const pairAcceptedAgy = await rpc.request('tools/call', {
+    name: 'app_pair_accept',
+    arguments: {
+      pairId: webPairStart.json.pair.pairId,
+      agyConversationId: 'conv-mcp-pair-b',
+      project: 'mcp-pair-b',
+    },
+  });
+  assert.equal(pairAcceptedAgy.structuredContent.thread.webChatPath, '/app/mcp-pair-b');
+  assert.equal(pairAcceptedAgy.structuredContent.thread.title, 'MCP Web Start');
+  assert.equal(pairAcceptedAgy.structuredContent.thread.project, 'mcp-pair-b');
+
+  const cancelStart = await rpc.request('tools/call', {
+    name: 'app_pair_start',
+    arguments: { agyConversationId: 'conv-mcp-cancel', title: 'Cancel MCP' },
+  });
+  const cancelledPair = await rpc.request('tools/call', {
+    name: 'app_pair_cancel',
+    arguments: { pairId: cancelStart.structuredContent.pair.pairId },
+  });
+  assert.equal(cancelledPair.structuredContent.cancelled, 1);
+
+  const mcpQuick = await rpc.request('tools/call', {
+    name: 'app_pair_quick',
+    arguments: { agyConversationId: 'conv-mcp-quick', webChatPath: '/app/mcp-quick', title: 'MCP Quick', project: 'mcp-quick' },
+  });
+  assert.equal(mcpQuick.structuredContent.thread.agyConversationId, 'conv-mcp-quick');
+  assert.equal(mcpQuick.structuredContent.thread.webChatPath, '/app/mcp-quick');
+  const mcpQuickConflict = await rpc.request('tools/call', {
+    name: 'app_pair_quick',
+    arguments: { agyConversationId: 'conv-mcp-quick-2', webChatPath: '/app/mcp-quick' },
+  });
+  assert.equal(mcpQuickConflict.structuredContent.conflict, true);
+  assert.equal(mcpQuickConflict.structuredContent.status, 409);
+  assert.equal(mcpQuickConflict.structuredContent.existingThreadId, mcpQuick.structuredContent.thread.id);
+  const mcpQuickForced = await rpc.request('tools/call', {
+    name: 'app_pair_quick',
+    arguments: { agyConversationId: 'conv-mcp-quick-2', webChatPath: '/app/mcp-quick', force: true },
+  });
+  assert.notEqual(mcpQuickForced.structuredContent.thread.id, mcpQuick.structuredContent.thread.id);
+  assert.equal(mcpQuickForced.structuredContent.thread.webChatPath, '/app/mcp-quick');
+
+  const deleteSource = await api('/api/threads/handshake', {
+    method: 'POST',
+    body: { project: 'mcp-delete', webChatPath: '/app/mcp-delete', title: 'MCP Delete' },
+  });
+  await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId: deleteSource.json.thread.id, from: 'web', to: 'agy', body: 'delete via MCP' },
+  });
+  const deletedMcp = await rpc.request('tools/call', {
+    name: 'workflow_delete_thread',
+    arguments: { threadId: deleteSource.json.thread.id },
+  });
+  assert.equal(deletedMcp.structuredContent.deletedThreadId, deleteSource.json.thread.id);
+  assert.ok(deletedMcp.structuredContent.removedMessages >= 1);
+  assert.equal((await api('/api/messages/inbox?to=agy&threadId=' + deleteSource.json.thread.id)).json.count, 0);
+  const appDeleteSource = await api('/api/threads/handshake', {
+    method: 'POST',
+    body: { project: 'app-delete', webChatPath: '/app/app-delete' },
+  });
+  const deletedApp = await rpc.request('tools/call', {
+    name: 'app_delete_thread',
+    arguments: { threadId: appDeleteSource.json.thread.id },
+  });
+  assert.equal(deletedApp.structuredContent.deletedThreadId, appDeleteSource.json.thread.id);
+
   const resources = await rpc.request('resources/list', {});
   assert.equal(resources.resources[0].uri, 'ui://gemini-web-workflow/panel.html');
   assert.equal(resources.resources[0].mimeType, 'text/html;profile=mcp-app');
@@ -405,13 +528,20 @@ try {
   assert.match(resource.contents[0].text, /Gemini Web Workflow/);
   assert.ok(resource.contents[0].text.length > 100_000, 'resources/read must return the real bundled panel (>100KB)');
 
-  const snapshot = await rpc.request('tools/call', { name: 'app_get_snapshot', arguments: {} });
+  const snapshot = await rpc.request('tools/call', {
+    name: 'app_get_snapshot',
+    arguments: { agyConversationId: 'conv-snapshot-live', agyTitle: 'Snapshot AGY', agyProject: 'snap-project' },
+  });
   assert.equal(snapshot.structuredContent.hubOnline, true);
   assert.ok(snapshot.structuredContent.hubPort > 0);
   assert.ok(snapshot.structuredContent.threads.some((thread) => thread.threadId === threadId));
   assert.equal(snapshot.structuredContent.currentConversationId, 'conv-host-mcp');
   assert.equal(snapshot.structuredContent.lastHookConversationId, 'conv-unlinked');
   assert.equal(snapshot.structuredContent.lsRegistration.conversationId, 'conv-unlinked');
+  const liveAgy = snapshot.structuredContent.presence.agySessions.find((entry) => entry.conversationId === 'conv-snapshot-live');
+  assert.ok(liveAgy);
+  assert.equal(liveAgy.title, 'Snapshot AGY');
+  assert.equal(liveAgy.project, 'snap-project');
   const leaseId = snapshot.structuredContent.activeLeases[0]?.leaseId;
   assert.ok(leaseId);
 

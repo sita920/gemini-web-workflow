@@ -31,6 +31,8 @@ interface Settings {
 
 interface ThreadInfo {
   threadId: string;
+  title?: string;
+  displayName?: string;
   project: string;
   webChatPath: string;
   agyMode?: string;
@@ -39,6 +41,35 @@ interface ThreadInfo {
   roleAgreement: string;
   autoRelayCount: number;
   updatedAt: number | string;
+}
+
+interface PresenceWebTab {
+  webChatPath: string;
+  title?: string;
+  lastSeenAt?: string | number;
+  boundThreadId?: string | null;
+  boundThreadTitle?: string | null;
+}
+
+interface PresenceAgySession {
+  conversationId: string;
+  title?: string;
+  project?: string;
+  lastSeenAt?: string | number;
+  boundThreadId?: string | null;
+  boundThreadTitle?: string | null;
+}
+
+interface PendingPair {
+  pairId: string;
+  side: "agy" | "web";
+  agyConversationId?: string;
+  webChatPath?: string;
+  title?: string;
+  project?: string;
+  projectRoot?: string;
+  createdAt?: string | number;
+  expiresAt?: string | number;
 }
 
 interface LeaseInfo {
@@ -106,13 +137,22 @@ interface Snapshot {
   currentConversationId: string | null;
   view?: string;
   routing?: RoutingInfo;
+  presence?: { webTabs?: PresenceWebTab[]; agySessions?: PresenceAgySession[] };
+  pendingPairs?: PendingPair[];
 }
 
 type ToolResult = {
   ok?: boolean;
   error?: string;
+  status?: number;
+  conflict?: boolean;
+  existingThreadId?: string;
+  existingThreadTitle?: string;
+  deletedThreadId?: string;
+  pair?: PendingPair;
+  pendingPairs?: PendingPair[];
   settings?: Partial<Settings>;
-  thread?: { threadId?: string; id?: string };
+  thread?: ThreadInfo & { id?: string };
 } & Record<string, unknown>;
 
 /* ---------------------------------------------------------------- helpers */
@@ -203,6 +243,12 @@ const state = {
   snapshot: null as Snapshot | null,
   selectedThreadId: "",
   panelConversationId: "",
+  showPairing: false,
+  showRename: false,
+  showDelete: false,
+  heroRename: false,
+  heroDelete: false,
+  pendingConflict: null as { message: string; retry: () => void } | null,
   settings: { ...DEFAULT_SETTINGS },
   emergencyStopped: false,
   emergencyBusy: false,
@@ -243,6 +289,38 @@ function hostConversationId(): string {
     ctx.threadId,
   ];
   return (candidates.find((v) => typeof v === "string" && v.trim()) as string | undefined) ?? "";
+}
+
+function currentConversationId(): string {
+  return text(hostConversationId() || state.panelConversationId || state.snapshot?.currentConversationId).trim();
+}
+
+function displayNameOf(thread: ThreadInfo | null | undefined): string {
+  if (!thread) return "";
+  return text(thread.displayName || thread.title || thread.project || text(thread.threadId).slice(0, 8)) || "未命名链接";
+}
+
+function activePairs(): PendingPair[] {
+  const now = Date.now();
+  return (state.snapshot?.pendingPairs ?? []).filter((pair) => {
+    const expires = toMillis(pair.expiresAt);
+    return !expires || expires > now;
+  });
+}
+
+function isConflictResult(result: ToolResult | null): boolean {
+  return Boolean(result && result.conflict === true && Number(result.status) === 409);
+}
+
+function showConflict(message: string, retry: () => void): void {
+  state.pendingConflict = { message, retry };
+  state.lastSyncError = "";
+  renderPairing();
+}
+
+function conflictMessage(result: ToolResult | null): string {
+  const existing = text(result?.existingThreadTitle || (result?.thread as Record<string, unknown> | undefined)?.displayName);
+  return existing ? `该网页已连「${existing}」，确认改绑到本对话？` : "该网页已连其他链接，确认改绑到本对话？";
 }
 
 function detectSurface(): Surface {
@@ -289,8 +367,11 @@ async function callTool<T = ToolResult>(
   }
   try {
     const result = await app.callServerTool({ name, arguments: args });
-    if (result.isError) throw new Error(text(result.content?.[0]?.text) || `${name} 返回错误`);
     const structured = result.structuredContent as ToolResult | undefined;
+    if (structured?.conflict === true && Number(structured.status) === 409) {
+      return structured as T;
+    }
+    if (result.isError) throw new Error(text(result.content?.[0]?.text) || `${name} 返回错误`);
     if (structured && structured.ok === false) {
       throw new Error(text(structured.error) || `${name} 执行失败`);
     }
@@ -444,17 +525,25 @@ function selectedThread(): ThreadInfo | null {
 }
 
 function linkedThread(): ThreadInfo | null {
-  const cid = text(state.snapshot?.currentConversationId).trim();
+  const cid = currentConversationId();
   if (!cid) return null;
   return (state.snapshot?.threads ?? []).find((t) => text(t.agyConversationId) === cid) ?? null;
 }
 
+function linkStatus(thread: ThreadInfo): string {
+  const web = Boolean(text(thread.webChatPath).trim());
+  const agy = Boolean(text(thread.agyConversationId).trim());
+  if (web && agy) return "🟢 双端已通";
+  if (agy) return "🟡 仅连AGY";
+  if (web) return "🟡 仅连网页";
+  return "⚪ 空链接";
+}
+
 function renderThreads(): void {
   const threads = sortedThreads();
-  const snap = state.snapshot;
-  const currentId = text(snap?.currentConversationId).trim();
+  const currentId = currentConversationId();
   const isBoundToCurrent = (t: ThreadInfo): boolean => Boolean(currentId && text(t.agyConversationId) === currentId);
-  $("thread-count").textContent = `${threads.length} 线程`;
+  $("thread-count").textContent = `${threads.length} 链接`;
 
   if (threads.length && !threads.some((t) => t.threadId === state.selectedThreadId)) {
     state.selectedThreadId = linkedThread()?.threadId ?? threads[0]!.threadId;
@@ -466,13 +555,11 @@ function renderThreads(): void {
     ? threads
         .map((t) => {
           const star = isBoundToCurrent(t) ? "★ " : "";
-          const web = text(t.webChatPath).trim() ? "已绑网页" : "未绑网页";
-          const agy = text(t.agyConversationId).trim() ? "AGY已联" : "待AGY";
-          const label = `${star}${t.project || "未命名项目"} · ${text(t.threadId).slice(0, 10)} · ${web} · ${agy}`;
+          const label = `${star}${displayNameOf(t)} · ${linkStatus(t)}`;
           return `<option value="${esc(t.threadId)}">${esc(label)}</option>`;
         })
         .join("")
-    : `<option value="">暂无联通线程</option>`;
+    : `<option value="">暂无链接</option>`;
   const signature = options + `|${state.selectedThreadId}`;
   if (select.dataset.sig !== signature) {
     select.innerHTML = options;
@@ -489,10 +576,21 @@ function renderThreads(): void {
   linkedBadge.hidden = !linked;
   linkedBadge.textContent = "已联通本对话";
 
+  const renameForm = $<HTMLFormElement>("rename-form");
+  renameForm.hidden = !state.showRename || !thread;
+  if (thread && state.showRename) {
+    const input = $<HTMLInputElement>("rename-input");
+    if (document.activeElement !== input) input.value = displayNameOf(thread);
+  }
+  const deleteBar = $<HTMLElement>("delete-confirm");
+  deleteBar.hidden = !state.showDelete || !thread;
+  if (thread) $("delete-text").textContent = `确认删除链接「${displayNameOf(thread)}」及其消息记录？`;
+
   if (thread) {
     const webBound = Boolean(text(thread.webChatPath).trim());
     const agyBound = Boolean(text(thread.agyConversationId).trim());
-    $("tc-project").textContent = thread.project || "未命名项目";
+    $("tc-project").textContent = displayNameOf(thread);
+    $("tc-project").title = thread.project || displayNameOf(thread);
     $("tc-status").textContent = statusLabel(thread.status);
     $("tc-role").textContent = roleLabel(thread.roleAgreement);
     const webBadge = $("tc-web-badge");
@@ -534,6 +632,96 @@ function renderThreads(): void {
   const noteBtn = $<HTMLButtonElement>("btn-send-note");
   noteBtn.disabled = !state.connected || !thread;
   noteBtn.title = !state.connected ? "未连接宿主" : !thread ? "请先选择线程" : "发送便签给 Web Gemini";
+}
+
+function renderHero(): void {
+  const linked = linkedThread();
+  const hero = $("conn-hero");
+  if (!linked) {
+    hero.hidden = true;
+    return;
+  }
+  const hasWeb = Boolean(text(linked.webChatPath).trim());
+  hero.hidden = false;
+  hero.classList.toggle("partial", !hasWeb);
+  $("hero-icon").textContent = hasWeb ? "🟢" : "🟡";
+  $("hero-title").textContent = displayNameOf(linked);
+  $("hero-sub").textContent = hasWeb ? "双端已通 · 1:1 配对" : "仅连本对话，待连网页";
+  const pathEl = $("hero-path");
+  pathEl.textContent = text(linked.webChatPath) || "未绑定网页";
+  const renameForm = $<HTMLElement>("hero-rename-form");
+  renameForm.hidden = !state.heroRename;
+  if (state.heroRename) {
+    const input = $<HTMLInputElement>("hero-rename-input");
+    if (document.activeElement !== input) input.value = displayNameOf(linked);
+  }
+  const deleteForm = $<HTMLElement>("hero-delete-form");
+  deleteForm.hidden = !state.heroDelete;
+  $("hero-delete-text").textContent = `删除「${displayNameOf(linked)}」及其消息记录？`;
+}
+
+function renderPairing(): void {
+  const linked = linkedThread();
+  const card = $("pair-card");
+  const webPairs = activePairs().filter((p) => p.side === "web");
+  card.hidden = Boolean(linked) && !state.showPairing && !webPairs.length && !state.pendingConflict;
+
+  const banner = $("web-pending-banner");
+  banner.hidden = webPairs.length === 0;
+  banner.innerHTML = webPairs.map((pair) => {
+    const title = String(pair.title || pair.project || pair.webChatPath || "网页");
+    return `<span>⚡ 网页「${esc(title)}」正在等待配对</span><button class="btn btn-primary" type="button" data-web-accept="${esc(pair.pairId)}">一键接通</button>`;
+  }).join("");
+
+  const now = Date.now();
+  const tabs = (state.snapshot?.presence?.webTabs ?? []).filter((tab) => {
+    const seen = toMillis(tab.lastSeenAt);
+    return !seen || now - seen < 20000;
+  });
+  $("live-tabs-count").textContent = String(tabs.length);
+  $("live-tabs-hint").hidden = tabs.length > 0;
+  const linkedId = linked?.threadId || "";
+  $("live-tabs-list").innerHTML = tabs.map((tab) => {
+    const name = String(tab.title || tab.webChatPath || "Gemini 网页");
+    if (tab.boundThreadId && tab.boundThreadId === linkedId) {
+      return `<div class="live-tab"><span class="live-title">${esc(name)}</span><span class="badge ok">🟢 已连本对话</span></div>`;
+    }
+    if (tab.boundThreadId) {
+      return `<div class="live-tab"><span class="live-title">${esc(name)}</span><span class="badge">🔒 已连「${esc(tab.boundThreadTitle || "其他链接")}」</span><button class="btn btn-sm btn-ghost" type="button" data-tab-rebind="${esc(tab.webChatPath)}" data-tab-title="${esc(tab.title || "")}">改绑</button></div>`;
+    }
+    return `<div class="live-tab"><span class="live-title">${esc(name)}</span><button class="btn btn-sm btn-primary" type="button" data-tab-quick="${esc(tab.webChatPath)}" data-tab-title="${esc(tab.title || "")}">一键联通</button></div>`;
+  }).join("");
+
+  const agyPair = activePairs().find((p) => p.side === "agy");
+  const beacon = $("pair-beacon");
+  if (agyPair) {
+    beacon.innerHTML = `<span>⚡ 等待 Gemini 网页端确认配对…</span><button class="btn btn-sm" type="button" data-pair-cancel="${esc(agyPair.pairId)}">取消配对</button>`;
+  } else {
+    beacon.innerHTML = `<button class="btn btn-sm btn-primary" type="button" data-pair-start="1">⚡ 发起配对（去网页点确认）</button>`;
+  }
+
+  const conflict = $("conflict-bar");
+  if (state.pendingConflict) {
+    conflict.hidden = false;
+    conflict.innerHTML = `<span>${esc(state.pendingConflict.message)}</span><button class="btn btn-sm btn-danger" type="button" data-conflict-confirm="1">确认改绑</button><button class="btn btn-sm btn-ghost" type="button" data-conflict-cancel="1">取消</button>`;
+  } else {
+    conflict.hidden = true;
+    conflict.innerHTML = "";
+  }
+
+  const foreign = $("foreign-banner");
+  const selected = selectedThread();
+  const currentId = currentConversationId();
+  const foreignLink = Boolean(selected && (
+    (linked && selected.threadId !== linked.threadId)
+    || (!linked && currentId && selected.agyConversationId && text(selected.agyConversationId) !== currentId)
+  ));
+  foreign.hidden = !foreignLink;
+  if (selected && foreignLink) {
+    foreign.innerHTML = `<span>⚠️ 当前查看的是其他对话的链接「${esc(displayNameOf(selected))}」</span><button class="btn btn-sm" type="button" data-foreign-action="${linked ? "switch" : "relink"}">${linked ? "切回本对话" : "改绑到本对话"}</button>`;
+  } else {
+    foreign.innerHTML = "";
+  }
 }
 
 function statusLabel(status: string): string {
@@ -731,6 +919,8 @@ function renderAll(): void {
   renderEmergency();
   syncSettingsUI();
   renderThreads();
+  renderHero();
+  renderPairing();
   renderHeader();
   renderMessages();
   renderLeases();
@@ -768,6 +958,8 @@ function normalizeSnapshot(raw: unknown): Snapshot | null {
       const thread = (value ?? {}) as Record<string, unknown>;
       return {
         threadId: text(thread.threadId || thread.id).trim(),
+        title: text(thread.title),
+        displayName: text(thread.displayName || thread.title || thread.project || text(thread.threadId || thread.id).slice(0, 8)),
         project: text(thread.project),
         webChatPath: text(thread.webChatPath),
         agyMode: text(thread.agyMode),
@@ -833,6 +1025,17 @@ function normalizeSnapshot(raw: unknown): Snapshot | null {
     currentConversationId,
     view: typeof data.view === "string" ? data.view : undefined,
     routing: normalizeRouting(data.routing),
+    presence: data.presence && typeof data.presence === "object"
+      ? {
+          webTabs: Array.isArray((data.presence as Record<string, unknown>).webTabs)
+            ? ((data.presence as Record<string, unknown>).webTabs as PresenceWebTab[])
+            : [],
+          agySessions: Array.isArray((data.presence as Record<string, unknown>).agySessions)
+            ? ((data.presence as Record<string, unknown>).agySessions as PresenceAgySession[])
+            : [],
+        }
+      : { webTabs: [], agySessions: [] },
+    pendingPairs: Array.isArray(data.pendingPairs) ? (data.pendingPairs as PendingPair[]) : [],
   };
 }
 
@@ -898,7 +1101,15 @@ async function refresh(manual = false): Promise<void> {
   $<HTMLButtonElement>("btn-refresh").disabled = true;
   try {
     if (!hostCaps()?.serverTools) throw new Error("宿主未启用 serverTools 能力");
-    const result = await app.callServerTool({ name: "app_get_snapshot", arguments: {} });
+    const agyConversationId = currentConversationId();
+    const linked = linkedThread();
+    const snapshotArgs: Record<string, unknown> = {};
+    if (agyConversationId) snapshotArgs.agyConversationId = agyConversationId;
+    if (linked) {
+      snapshotArgs.agyTitle = displayNameOf(linked);
+      if (linked.project) snapshotArgs.agyProject = linked.project;
+    }
+    const result = await app.callServerTool({ name: "app_get_snapshot", arguments: snapshotArgs });
     if (result.isError) throw new Error(text(result.content?.[0]?.text) || "app_get_snapshot 返回错误");
     const snapshot = result.structuredContent as Snapshot | undefined;
     if (!snapshot || typeof snapshot !== "object") throw new Error("宿主未返回快照数据");
@@ -969,27 +1180,31 @@ function adoptThread(result: ToolResult | null): void {
 }
 
 function closeNewPairForm(): void {
-  const form = $<HTMLFormElement>("new-pair-form");
-  form.hidden = true;
-  const toggle = $<HTMLButtonElement>("btn-toggle-new");
-  toggle.textContent = "＋ 新建配对";
-  toggle.setAttribute("aria-expanded", "false");
+  $<HTMLInputElement>("new-project").value = "";
+  $<HTMLInputElement>("new-web-path").value = "";
+  const details = $("new-pair-form").closest("details");
+  if (details) details.open = false;
 }
 
-async function linkConversation(): Promise<void> {
+async function linkConversation(force = false): Promise<void> {
   if (!state.connected) return toast("未连接宿主", true);
   if (state.surface !== "aux_pane") return toast("全局视图没有归属对话", true);
   const thread = selectedThread();
-  if (!thread) return toast("请先选择线程", true);
-  const cid = hostConversationId() || state.panelConversationId || text(state.snapshot?.currentConversationId).trim();
+  if (!thread) return toast("请先选择链接", true);
+  const cid = currentConversationId();
   if (!cid) return toast("尚未取得当前 AGY 对话 ID", true);
-  const args: Record<string, unknown> = {
+  const result = await callTool<ToolResult>("app_link_current_conversation", {
     threadId: thread.threadId,
     webChatPath: thread.webChatPath,
     project: thread.project,
     agyConversationId: cid,
-  };
-  const result = await callTool<ToolResult>("app_link_current_conversation", args);
+    strictConflict: true,
+    force,
+  });
+  if (isConflictResult(result)) {
+    showConflict(conflictMessage(result), () => void linkConversation(true));
+    return;
+  }
   if (result) {
     adoptThread(result);
     toast("已联通当前对话");
@@ -997,10 +1212,9 @@ async function linkConversation(): Promise<void> {
   }
 }
 
-async function unlinkAgy(): Promise<void> {
+async function unlinkAgyThread(thread: ThreadInfo | null): Promise<void> {
   if (!state.connected) return toast("未连接宿主", true);
-  const thread = selectedThread();
-  if (!thread) return toast("请先选择线程", true);
+  if (!thread) return toast("请先选择链接", true);
   const result = await callTool<ToolResult>("app_unlink_thread", { threadId: thread.threadId, target: "agy" });
   if (result) {
     toast("已解绑本对话");
@@ -1008,10 +1222,14 @@ async function unlinkAgy(): Promise<void> {
   }
 }
 
-async function bindWebPath(): Promise<void> {
+async function unlinkAgy(): Promise<void> {
+  await unlinkAgyThread(selectedThread());
+}
+
+async function bindWebPath(force = false): Promise<void> {
   if (!state.connected) return toast("未连接宿主", true);
   const thread = selectedThread();
-  if (!thread) return toast("请先选择线程", true);
+  if (!thread) return toast("请先选择链接", true);
   const input = $<HTMLInputElement>("edit-web-path");
   const webChatPath = input.value.trim();
   if (!webChatPath) return toast("请输入 Gemini 网页路径", true);
@@ -1019,7 +1237,13 @@ async function bindWebPath(): Promise<void> {
     threadId: thread.threadId,
     webChatPath,
     project: thread.project,
+    strictConflict: true,
+    force,
   });
+  if (isConflictResult(result)) {
+    showConflict(conflictMessage(result), () => void bindWebPath(true));
+    return;
+  }
   if (result) {
     adoptThread(result);
     $("web-edit-form").hidden = true;
@@ -1032,7 +1256,7 @@ async function bindWebPath(): Promise<void> {
 async function unlinkWeb(): Promise<void> {
   if (!state.connected) return toast("未连接宿主", true);
   const thread = selectedThread();
-  if (!thread) return toast("请先选择线程", true);
+  if (!thread) return toast("请先选择链接", true);
   const result = await callTool<ToolResult>("app_unlink_thread", { threadId: thread.threadId, target: "web" });
   if (result) {
     toast("已解绑网页");
@@ -1040,11 +1264,11 @@ async function unlinkWeb(): Promise<void> {
   }
 }
 
-async function createPair(): Promise<void> {
+async function createPair(force = false): Promise<void> {
   if (!state.connected) return toast("未连接宿主", true);
   const project = $<HTMLInputElement>("new-project").value.trim();
   const webChatPath = $<HTMLInputElement>("new-web-path").value.trim();
-  const cid = hostConversationId() || state.panelConversationId || text(state.snapshot?.currentConversationId).trim();
+  const cid = currentConversationId();
   let result: ToolResult | null = null;
   if (state.surface === "aux_pane" && cid) {
     if (!project) return toast("请输入项目名", true);
@@ -1053,6 +1277,8 @@ async function createPair(): Promise<void> {
       webChatPath: webChatPath || undefined,
       agyConversationId: cid,
       createNew: true,
+      strictConflict: true,
+      force,
     });
   } else {
     if (!webChatPath) return toast("GLOBAL 视图需填写 Gemini 网页路径", true);
@@ -1060,14 +1286,121 @@ async function createPair(): Promise<void> {
       project: project || undefined,
       webChatPath,
       createNew: true,
+      strictConflict: true,
+      force,
     });
+  }
+  if (isConflictResult(result)) {
+    showConflict(conflictMessage(result), () => void createPair(true));
+    return;
   }
   if (result) {
     adoptThread(result);
-    $<HTMLInputElement>("new-project").value = "";
-    $<HTMLInputElement>("new-web-path").value = "";
     closeNewPairForm();
     toast("已创建配对");
+    await refresh(true);
+  }
+}
+
+async function pairStart(force = false): Promise<void> {
+  const cid = currentConversationId();
+  if (!cid) return toast("当前未取得 AGY 对话 ID", true);
+  const linked = linkedThread();
+  const result = await callTool<ToolResult>("app_pair_start", {
+    agyConversationId: cid,
+    title: linked ? displayNameOf(linked) : undefined,
+    project: linked?.project,
+    force,
+  });
+  if (isConflictResult(result)) {
+    showConflict(conflictMessage(result), () => void pairStart(true));
+    return;
+  }
+  if (result) {
+    state.showPairing = true;
+    toast("已发起配对，请到 Gemini 网页确认");
+    await refresh(true);
+  }
+}
+
+async function pairAccept(pairId: string, force = false): Promise<void> {
+  if (!pairId) return;
+  const cid = currentConversationId();
+  const result = await callTool<ToolResult>("app_pair_accept", {
+    pairId,
+    agyConversationId: cid,
+    title: linkedThread() ? displayNameOf(linkedThread()) : undefined,
+    force,
+  });
+  if (isConflictResult(result)) {
+    showConflict(conflictMessage(result), () => void pairAccept(pairId, true));
+    return;
+  }
+  if (result) {
+    adoptThread(result);
+    toast("配对已接通");
+    await refresh(true);
+  }
+}
+
+async function pairCancel(pairId?: string): Promise<void> {
+  const cid = currentConversationId();
+  const result = await callTool<ToolResult>("app_pair_cancel", {
+    ...(pairId ? { pairId } : {}),
+    ...(cid ? { agyConversationId: cid } : {}),
+  });
+  if (result) {
+    toast("已取消配对");
+    await refresh(true);
+  }
+}
+
+async function pairQuick(webChatPath: string, title: string, force = false): Promise<void> {
+  const cid = currentConversationId();
+  if (!cid) return toast("当前未取得 AGY 对话 ID", true);
+  if (!webChatPath) return toast("该网页尚未上报路径", true);
+  const result = await callTool<ToolResult>("app_pair_quick", {
+    agyConversationId: cid,
+    webChatPath,
+    title: title || undefined,
+    force,
+  });
+  if (isConflictResult(result)) {
+    showConflict(conflictMessage(result), () => void pairQuick(webChatPath, title, true));
+    return;
+  }
+  if (result) {
+    adoptThread(result);
+    toast("已接通网页");
+    await refresh(true);
+  }
+}
+
+function confirmRebindTab(webChatPath: string, title: string): void {
+  showConflict(`该网页已连其他链接，确认改绑到本对话？`, () => void pairQuick(webChatPath, title, true));
+}
+
+async function renameThread(thread: ThreadInfo | null, title: string): Promise<void> {
+  if (!state.connected) return toast("未连接宿主", true);
+  if (!thread || !title.trim()) return toast("请输入新的链接名称", true);
+  const result = await callTool<ToolResult>("app_rename_thread", { threadId: thread.threadId, title: title.trim() });
+  if (result) {
+    state.showRename = false;
+    state.heroRename = false;
+    toast("链接名称已更新");
+    await refresh(true);
+  }
+}
+
+async function deleteThread(thread: ThreadInfo | null): Promise<void> {
+  if (!state.connected) return toast("未连接宿主", true);
+  if (!thread) return toast("请先选择链接", true);
+  const result = await callTool<ToolResult>("app_delete_thread", { threadId: thread.threadId });
+  if (result) {
+    state.showDelete = false;
+    state.heroDelete = false;
+    if (state.selectedThreadId === thread.threadId) state.selectedThreadId = "";
+    toast("链接已删除");
     await refresh(true);
   }
 }
@@ -1222,14 +1555,93 @@ function bindEvents(): void {
   $("btn-link").addEventListener("click", () => void linkConversation());
   $("btn-unlink-agy").addEventListener("click", () => void unlinkAgy());
   $("btn-reset-relay").addEventListener("click", () => void resetRelay());
-  $("btn-toggle-new").addEventListener("click", () => {
-    const form = $<HTMLFormElement>("new-pair-form");
-    form.hidden = !form.hidden;
-    const toggle = $<HTMLButtonElement>("btn-toggle-new");
-    toggle.textContent = form.hidden ? "＋ 新建配对" : "− 收起新建";
-    toggle.setAttribute("aria-expanded", String(!form.hidden));
-    if (!form.hidden) $<HTMLInputElement>("new-project").focus();
+
+  $("btn-hero-rename").addEventListener("click", () => {
+    state.heroRename = true;
+    state.heroDelete = false;
+    renderHero();
   });
+  $("btn-hero-unlink").addEventListener("click", () => void unlinkAgyThread(linkedThread()));
+  $("btn-hero-delete").addEventListener("click", () => {
+    state.heroDelete = true;
+    state.heroRename = false;
+    renderHero();
+  });
+  $("btn-show-pair").addEventListener("click", () => {
+    state.showPairing = true;
+    renderPairing();
+  });
+  $("btn-hero-rename-save").addEventListener("click", () =>
+    void renameThread(linkedThread(), $<HTMLInputElement>("hero-rename-input").value));
+  $("btn-hero-rename-cancel").addEventListener("click", () => {
+    state.heroRename = false;
+    renderHero();
+  });
+  $("btn-hero-delete-confirm").addEventListener("click", () => void deleteThread(linkedThread()));
+  $("btn-hero-delete-cancel").addEventListener("click", () => {
+    state.heroDelete = false;
+    renderHero();
+  });
+
+  $("btn-rename-thread").addEventListener("click", () => {
+    state.showRename = true;
+    state.showDelete = false;
+    renderThreads();
+  });
+  $("btn-rename-save").addEventListener("click", () =>
+    void renameThread(selectedThread(), $<HTMLInputElement>("rename-input").value));
+  $("btn-rename-cancel").addEventListener("click", () => {
+    state.showRename = false;
+    renderThreads();
+  });
+  $("btn-delete-thread").addEventListener("click", () => {
+    state.showDelete = true;
+    state.showRename = false;
+    renderThreads();
+  });
+  $("btn-delete-confirm").addEventListener("click", () => void deleteThread(selectedThread()));
+  $("btn-delete-cancel").addEventListener("click", () => {
+    state.showDelete = false;
+    renderThreads();
+  });
+
+  $("pair-card").addEventListener("click", (event) => {
+    const target = (event.target as HTMLElement).closest<HTMLElement>(
+      "[data-web-accept],[data-tab-quick],[data-tab-rebind],[data-pair-start],[data-pair-cancel],[data-conflict-confirm],[data-conflict-cancel]",
+    );
+    if (!target) return;
+    const ds = target.dataset;
+    if (ds.webAccept) void pairAccept(ds.webAccept);
+    if (ds.tabQuick) void pairQuick(ds.tabQuick, ds.tabTitle || "");
+    if (ds.tabRebind) confirmRebindTab(ds.tabRebind, ds.tabTitle || "");
+    if (ds.pairStart) void pairStart();
+    if (ds.pairCancel) void pairCancel(ds.pairCancel);
+    if (ds.conflictConfirm) {
+      const retry = state.pendingConflict?.retry;
+      state.pendingConflict = null;
+      renderPairing();
+      if (retry) retry();
+    }
+    if (ds.conflictCancel) {
+      state.pendingConflict = null;
+      renderPairing();
+    }
+  });
+
+  $("foreign-banner").addEventListener("click", (event) => {
+    const target = (event.target as HTMLElement).closest<HTMLElement>("[data-foreign-action]");
+    if (!target) return;
+    if (target.dataset.foreignAction === "switch") {
+      const linked = linkedThread();
+      if (linked) {
+        state.selectedThreadId = linked.threadId;
+        renderAll();
+      }
+    } else {
+      void linkConversation();
+    }
+  });
+
   $("new-pair-form").addEventListener("submit", (event) => {
     event.preventDefault();
     void createPair();
@@ -1286,7 +1698,11 @@ function bindEvents(): void {
 
   $("thread-select").addEventListener("change", (event) => {
     state.selectedThreadId = (event.target as HTMLSelectElement).value;
+    state.showRename = false;
+    state.showDelete = false;
     renderThreads();
+    renderHero();
+    renderPairing();
     renderHeader();
     renderMessages();
     void maybeAutoDeliver();

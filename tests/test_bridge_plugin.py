@@ -3,9 +3,10 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
-import tempfile
 import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 import unittest
@@ -159,8 +160,10 @@ class BridgePluginTests(unittest.TestCase):
         cls.thread.join(timeout=3)
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.data = Path(self.temp.name)
+        # Use an inherited-ACL workspace directory instead of tempfile's 0o700
+        # TemporaryDirectory, which the confined test runner cannot traverse.
+        self.data = Path(__file__).resolve().parents[1] / ".tmp-bridge-tests" / f"case-{uuid.uuid4().hex}"
+        self.data.mkdir(parents=True, exist_ok=False)
         os.environ["GEMINI_WEB_WORKFLOW_DATA_DIR"] = str(self.data)
         self.token = "a" * 64
         (self.data / "hub-runtime.json").write_text(json.dumps({
@@ -180,7 +183,11 @@ class BridgePluginTests(unittest.TestCase):
 
     def tearDown(self):
         os.environ.pop("GEMINI_WEB_WORKFLOW_DATA_DIR", None)
-        self.temp.cleanup()
+        shutil.rmtree(self.data, ignore_errors=True)
+        try:
+            self.data.parent.rmdir()
+        except OSError:
+            pass
 
     def call(self, name, **arguments):
         return json.loads(self.ctx.mcp.tools[name](**arguments))

@@ -152,9 +152,49 @@ input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
 .auto-warn{margin:2px 0 6px;padding:5px 8px;border-radius:7px;font-size:10.5px;color:var(--warn);background:color-mix(in srgb,var(--warn) 9%,transparent);border:1px solid color-mix(in srgb,var(--warn) 26%,transparent)}
 .thread-bar{display:flex;align-items:center;gap:6px;margin-bottom:8px}
 .thread-bar select{flex:1 1 auto;min-width:0}
-.thread-tools{display:flex;justify-content:flex-end;gap:6px;margin:-2px 0 6px}
-.new-pair{display:grid;grid-template-columns:1fr;gap:5px;margin:0 0 8px;padding:7px;border:1px dashed var(--line);border-radius:8px;background:var(--bg-soft)}
-.new-pair[hidden]{display:none}
+.conn-hero{border:1px solid color-mix(in srgb,var(--ok) 38%,var(--line));border-radius:9px;background:color-mix(in srgb,var(--ok) 8%,var(--bg-soft));padding:8px 9px;margin-bottom:8px}
+.conn-hero.partial{border-color:color-mix(in srgb,var(--warn) 45%,var(--line));background:color-mix(in srgb,var(--warn) 8%,var(--bg-soft))}
+.hero-row{display:flex;align-items:flex-start;gap:7px;flex-wrap:wrap}
+.hero-icon{font-size:15px;line-height:1}
+.hero-copy{min-width:0;flex:1 1 170px}
+.hero-copy b{display:block;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hero-copy small{display:block;font-size:10px;color:var(--ink-soft);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hero-copy .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.hero-actions{display:flex;gap:4px;flex-wrap:wrap;margin-left:auto}
+.hero-actions .btn{padding:2px 6px;font-size:10px}
+.inline-edit{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:6px;padding:6px;border:1px solid var(--line);border-radius:7px;background:var(--bg)}
+.inline-edit[hidden]{display:none}
+.inline-edit input{flex:1 1 140px;min-width:0;min-height:27px;font-size:11px}
+.inline-edit.danger{border-color:color-mix(in srgb,var(--bad) 40%,var(--line));background:color-mix(in srgb,var(--bad) 7%,var(--bg))}
+.pair-card{border:1px solid var(--line);border-radius:9px;background:var(--bg-soft);padding:8px 9px;margin-bottom:8px}
+.pair-card[hidden]{display:none}
+.pair-head{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--ink-soft);margin-bottom:5px}
+.pair-head b{font-size:11.5px;color:var(--ink)}
+.pair-head .badge{margin-left:auto}
+.pair-block{margin:6px 0}
+.pair-banner{padding:7px 8px;border-radius:7px;font-size:11px;border:1px solid color-mix(in srgb,var(--ok) 42%,var(--line));background:color-mix(in srgb,var(--ok) 10%,var(--bg));color:var(--ok);margin:5px 0;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.pair-banner[hidden]{display:none}
+.pair-banner .btn{margin-left:auto;padding:2px 7px;font-size:10px}
+.pair-beacon{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:6px 0;padding:6px 7px;border:1px dashed color-mix(in srgb,var(--warn) 35%,var(--line));border-radius:7px;font-size:10.5px;color:var(--warn)}
+.pair-beacon .btn{padding:2px 7px;font-size:10px}
+.live-tab{display:flex;align-items:center;gap:6px;padding:4px 6px;border-bottom:1px dashed color-mix(in srgb,var(--line) 70%,transparent);font-size:11px}
+.live-tab:last-child{border-bottom:0}
+.live-tab .live-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.live-tab .btn{padding:1px 6px;font-size:9.5px;min-height:0}
+.live-tab .badge{padding:1px 6px;font-size:9.5px}
+.pair-hint{font-size:10px;color:var(--ink-soft);margin:4px 0 0}
+.conflict-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:5px 0;padding:6px 8px;border:1px solid color-mix(in srgb,var(--warn) 45%,var(--line));border-radius:7px;background:color-mix(in srgb,var(--warn) 9%,var(--bg));color:var(--warn);font-size:10.5px}
+.conflict-bar[hidden]{display:none}
+.conflict-bar .btn{padding:2px 7px;font-size:10px}
+.foreign-banner{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:5px 0 7px;padding:6px 8px;border:1px solid color-mix(in srgb,var(--warn) 40%,var(--line));border-radius:7px;background:color-mix(in srgb,var(--warn) 9%,var(--bg));color:var(--warn);font-size:10.5px}
+.foreign-banner[hidden]{display:none}
+.foreign-banner .btn{padding:2px 7px;font-size:10px}
+.link-actions{display:flex;gap:5px;margin:-3px 0 7px}
+.link-actions .btn{padding:2px 7px;font-size:10px}
+.manual-pair{margin-top:7px;border-top:1px dashed var(--line);padding-top:6px}
+.manual-pair summary{cursor:pointer;font-size:10px;color:var(--ink-soft);outline:none}
+.manual-pair[open] summary{color:var(--accent)}
+.new-pair{display:grid;grid-template-columns:1fr;gap:5px;margin:6px 0 0;padding:7px;border:1px dashed var(--line);border-radius:8px;background:var(--bg)}
 .new-pair input{min-height:28px;font-size:11px}
 .new-pair .btn{min-height:28px}
 @media (min-width:640px){.new-pair{grid-template-columns:1fr 1.6fr auto;align-items:center}}
@@ -312,19 +352,73 @@ input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
         <div><h2 id="h-threads">联通线程与消息时间线</h2><p>Web ⇄ AGY 交接记录与手动投递</p></div>
         <div class="head-extra"><span class="badge" id="thread-count">0 线程</span></div>
       </div>
+      <div class="conn-hero" id="conn-hero" hidden>
+        <div class="hero-row">
+          <span class="hero-icon" id="hero-icon">🟢</span>
+          <div class="hero-copy">
+            <b id="hero-title">—</b>
+            <small id="hero-sub"></small>
+            <small class="mono" id="hero-path"></small>
+          </div>
+          <div class="hero-actions">
+            <button id="btn-hero-rename" class="btn btn-sm btn-ghost" type="button">✏️ 改名</button>
+            <button id="btn-hero-unlink" class="btn btn-sm btn-ghost" type="button">解绑本对话</button>
+            <button id="btn-hero-delete" class="btn btn-sm btn-danger" type="button">🗑️ 删除</button>
+            <button id="btn-show-pair" class="btn btn-sm btn-ghost" type="button">＋ 配对新网页</button>
+          </div>
+        </div>
+        <div class="inline-edit" id="hero-rename-form" hidden>
+          <input id="hero-rename-input" placeholder="链接名称" aria-label="链接名称">
+          <button id="btn-hero-rename-save" class="btn btn-sm btn-primary" type="button">保存</button>
+          <button id="btn-hero-rename-cancel" class="btn btn-sm btn-ghost" type="button">取消</button>
+        </div>
+        <div class="inline-edit danger" id="hero-delete-form" hidden>
+          <span id="hero-delete-text"></span>
+          <button id="btn-hero-delete-confirm" class="btn btn-sm btn-danger" type="button">确认删除</button>
+          <button id="btn-hero-delete-cancel" class="btn btn-sm btn-ghost" type="button">取消</button>
+        </div>
+      </div>
+
+      <div class="pair-card" id="pair-card">
+        <div class="pair-head"><b>1:1 配对</b><span class="badge">AGY 侧</span></div>
+        <div class="pair-banner" id="web-pending-banner" hidden></div>
+        <div class="pair-block">
+          <div class="pair-head">在线 Gemini 网页 <span class="badge" id="live-tabs-count">0</span></div>
+          <div id="live-tabs-list"></div>
+          <p class="pair-hint" id="live-tabs-hint">打开任意 Gemini 网页后会自动出现在这里，或点击下方「发起配对」。</p>
+        </div>
+        <div class="pair-beacon" id="pair-beacon"></div>
+        <div class="conflict-bar" id="conflict-bar" hidden></div>
+        <details class="manual-pair">
+          <summary>手动新建/粘贴网页链接</summary>
+          <form id="new-pair-form" class="new-pair">
+            <input id="new-project" placeholder="项目名（如 antigravity）" aria-label="新配对项目名">
+            <input id="new-web-path" placeholder="粘贴 https://gemini.google.com/app/... 或留空去网页点绑定" aria-label="Gemini 网页路径">
+            <button id="btn-create-link" class="btn btn-sm btn-primary" type="submit">创建并联通</button>
+          </form>
+        </details>
+      </div>
+
       <div class="thread-bar">
-        <label class="sr" for="thread-select">选择线程</label>
-        <select id="thread-select"><option value="">正在读取线程…</option></select>
-        <span class="badge" id="thread-linked" hidden>已联通</span>
+        <label class="sr" for="thread-select">选择链接</label>
+        <select id="thread-select"><option value="">正在读取链接…</option></select>
+        <span class="badge" id="thread-linked" hidden>已联通本对话</span>
       </div>
-      <div class="thread-tools">
-        <button id="btn-toggle-new" class="btn btn-sm btn-ghost" type="button" aria-expanded="false">＋ 新建配对</button>
+      <div class="link-actions">
+        <button id="btn-rename-thread" class="btn btn-sm btn-ghost" type="button">✏️ 改名</button>
+        <button id="btn-delete-thread" class="btn btn-sm btn-ghost" type="button">🗑️ 删除</button>
       </div>
-      <form id="new-pair-form" class="new-pair" hidden>
-        <input id="new-project" placeholder="项目名（如 antigravity）" aria-label="新配对项目名">
-        <input id="new-web-path" placeholder="可选：粘贴 https://gemini.google.com/app/... 或留空去网页点绑定" aria-label="Gemini 网页路径（可选）">
-        <button id="btn-create-link" class="btn btn-sm btn-primary" type="submit">创建并联通</button>
+      <form id="rename-form" class="inline-edit" hidden>
+        <input id="rename-input" placeholder="链接名称" aria-label="链接名称">
+        <button id="btn-rename-save" class="btn btn-sm btn-primary" type="button">保存</button>
+        <button id="btn-rename-cancel" class="btn btn-sm btn-ghost" type="button">取消</button>
       </form>
+      <div class="conflict-bar" id="delete-confirm" hidden>
+        <span id="delete-text"></span>
+        <button id="btn-delete-confirm" class="btn btn-sm btn-danger" type="button">确认删除</button>
+        <button id="btn-delete-cancel" class="btn btn-sm btn-ghost" type="button">取消</button>
+      </div>
+      <div class="foreign-banner" id="foreign-banner" hidden></div>
       <div class="thread-card" id="thread-card">
         <div class="tc-top">
           <span class="badge accent" id="tc-project">—</span>
@@ -381,7 +475,7 @@ input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
   </main>
 
   <footer class="foot">
-    <span>SEP-1865 · MCP Apps · panel v0.4.0</span>
+    <span>SEP-1865 · MCP Apps · panel v0.4.1</span>
     <span id="conn-state">○ 正在连接</span>
     <span id="last-updated">尚未同步</span>
     <span id="build-stamp">__BUILD_STAMP__</span>

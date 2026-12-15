@@ -1,15 +1,19 @@
 import { createServer } from 'node:http';
-import { randomBytes, timingSafeEqual, createHash } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual, createHash } from 'node:crypto';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { WorkflowStore, PLUGIN_ROOT, resolveDataDir, publicThread, atomicWriteFile } from './store.mjs';
+import { WorkflowStore, PLUGIN_ROOT, resolveDataDir, publicThread, normalizeWebChatPath, atomicWriteFile } from './store.mjs';
 import { createAgyClient } from './agy-client.mjs';
 import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, renderReceipt } from './protocol.mjs';
 import { isRateLimitText } from './quota.mjs';
 import { maybeSyncAgyReduxQuota } from './agy-quota-reader.mjs';
 
-const VERSION = '0.4.0';
+const VERSION = '0.4.1';
+const WEB_PRESENCE_TTL_MS = 20_000;
+const AGY_PRESENCE_TTL_MS = 30_000;
+const PAIR_TTL_MS = 120_000;
+const MAX_PENDING_PAIRS = 10;
 const BRIDGE_RUNTIME = join(
   process.env.LOCALAPPDATA || join(process.env.USERPROFILE || '', 'AppData', 'Local'),
   'GeminiBridge',
@@ -102,6 +106,13 @@ function geminiWebChatPathError(value) {
   return '';
 }
 
+function sanitizePresenceTitle(value) {
+  let title = String(value ?? '').trim();
+  title = title.replace(/\s*(?:\||-|–|—)?\s*Google Gemini\s*$/i, '').trim();
+  title = title.replace(/\s*(?:\||-|–|—)\s*$/, '').trim();
+  return title.slice(0, 80);
+}
+
 function buildAgyPrompt({ task, thread, routing }) {
   const sections = [
     '[GEMINI WEB WORKFLOW] You are the Antigravity execution side of a Web/Agy handoff.',
@@ -152,6 +163,115 @@ export function createHubServer(options = {}) {
     getCsrfToken: () => runtimeCsrfToken,
   });
   let bridgeCache = { at: 0, value: { connected: false, error: 'not probed' } };
+  const webPresence = new Map();
+  const agyPresence = new Map();
+  const pendingPairs = new Map();
+
+  function prunePresence(now = Date.now()) {
+    for (const [key, entry] of webPresence) {
+      if (now - Number(entry.lastSeenAt) > WEB_PRESENCE_TTL_MS) webPresence.delete(key);
+    }
+    for (const [key, entry] of agyPresence) {
+      if (now - Number(entry.lastSeenAt) > AGY_PRESENCE_TTL_MS) agyPresence.delete(key);
+    }
+  }
+
+  function prunePendingPairs(now = Date.now()) {
+    for (const [pairId, pair] of pendingPairs) {
+      if (!Number.isFinite(Date.parse(pair.expiresAt)) || Date.parse(pair.expiresAt) <= now) pendingPairs.delete(pairId);
+    }
+  }
+
+  function upsertWebPresence(webChatPath, title = '', now = Date.now()) {
+    const normalized = normalizeWebChatPath(webChatPath);
+    if (!normalized) return null;
+    const entry = { webChatPath: normalized, title: sanitizePresenceTitle(title), lastSeenAt: now };
+    webPresence.set(normalized, entry);
+    return entry;
+  }
+
+  function upsertAgyPresence(conversationId, title = '', project = '', now = Date.now()) {
+    const id = String(conversationId || '').trim();
+    if (!id) return null;
+    const entry = {
+      conversationId: id,
+      title: sanitizePresenceTitle(title),
+      project: sanitizePresenceTitle(project),
+      lastSeenAt: now,
+    };
+    agyPresence.set(id, entry);
+    return entry;
+  }
+
+  function buildPresenceSnapshot() {
+    prunePresence();
+    const threads = store.getThreads();
+    const webTabs = [...webPresence.values()]
+      .map((entry) => {
+        const bound = threads.find((thread) => Boolean(thread.webChatPath)
+          && normalizeWebChatPath(thread.webChatPath) === entry.webChatPath);
+        return {
+          ...entry,
+          boundThreadId: bound?.id || null,
+          boundThreadTitle: bound?.displayName || bound?.title || null,
+        };
+      })
+      .sort((left, right) => Number(right.lastSeenAt) - Number(left.lastSeenAt));
+    const agySessions = [...agyPresence.values()]
+      .map((entry) => {
+        const bound = threads.find((thread) => thread.agyConversationId === entry.conversationId);
+        return {
+          ...entry,
+          boundThreadId: bound?.id || null,
+          boundThreadTitle: bound?.displayName || bound?.title || null,
+        };
+      })
+      .sort((left, right) => Number(right.lastSeenAt) - Number(left.lastSeenAt));
+    return { webTabs, agySessions };
+  }
+
+  function getPendingPairsSnapshot() {
+    prunePendingPairs();
+    return [...pendingPairs.values()]
+      .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
+      .map((pair) => ({ ...pair }));
+  }
+
+  function addPendingPair(pair) {
+    prunePendingPairs();
+    while (pendingPairs.size >= MAX_PENDING_PAIRS) {
+      const oldest = [...pendingPairs.values()].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))[0];
+      if (!oldest) break;
+      pendingPairs.delete(oldest.pairId);
+    }
+    pendingPairs.set(pair.pairId, pair);
+  }
+
+  function removePendingPairs({ pairId = '', agyConversationId = '', webChatPath = '' } = {}) {
+    const id = String(pairId || '').trim();
+    const conversationId = String(agyConversationId || '').trim();
+    const normalizedWeb = normalizeWebChatPath(webChatPath);
+    let cancelled = 0;
+    for (const [candidateId, pair] of pendingPairs) {
+      const matches = (id && candidateId === id)
+        || (conversationId && pair.agyConversationId === conversationId)
+        || (normalizedWeb && pair.webChatPath === normalizedWeb);
+      if (matches) {
+        pendingPairs.delete(candidateId);
+        cancelled += 1;
+      }
+    }
+    return cancelled;
+  }
+
+  function conflictPayload(conflict, message = 'Binding conflict') {
+    return {
+      ok: false,
+      status: 409,
+      ...conflict,
+      error: message,
+    };
+  }
 
   async function bridgeStatus(force = false) {
     if (!force && Date.now() - bridgeCache.at < 5000) return bridgeCache.value;
@@ -228,6 +348,19 @@ export function createHubServer(options = {}) {
 
     if (req.method === 'GET' && pathname === '/api/state') {
       void maybeSyncAgyReduxQuota(store);
+      const requestedWebPath = url.searchParams.get('webChatPath') || '';
+      if (requestedWebPath && !geminiWebChatPathError(requestedWebPath)) {
+        const normalized = normalizeWebChatPath(requestedWebPath);
+        if (normalized) upsertWebPresence(normalized, url.searchParams.get('webChatTitle') || '');
+      }
+      const requestedConversationId = String(url.searchParams.get('agyConversationId') || '').trim();
+      if (requestedConversationId) {
+        upsertAgyPresence(
+          requestedConversationId,
+          url.searchParams.get('agyTitle') || '',
+          url.searchParams.get('agyProject') || '',
+        );
+      }
       const snapshot = store.snapshot({
         view: url.searchParams.get('view') || '',
         to: url.searchParams.get('to') || 'agy',
@@ -240,6 +373,8 @@ export function createHubServer(options = {}) {
       snapshot.hubOnline = true;
       snapshot.hubPort = server.address()?.port || req.socket.localPort || 0;
       snapshot.currentConversationId = null;
+      snapshot.presence = buildPresenceSnapshot();
+      snapshot.pendingPairs = getPendingPairsSnapshot();
       json(res, 200, { ok: true, ...snapshot });
       return;
     }
@@ -337,7 +472,263 @@ export function createHubServer(options = {}) {
         hubPid: process.pid,
         conversationId: body.conversationId,
       });
+      if (body.conversationId) {
+        upsertAgyPresence(
+          body.conversationId,
+          body.agyTitle || body.title || '',
+          body.agyProject || body.project || '',
+        );
+      }
       json(res, 200, { ok: true, registration });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/presence/heartbeat') {
+      const body = await readBody(req);
+      const side = body.side === 'web' ? 'web' : body.side === 'agy' ? 'agy' : '';
+      if (!side) {
+        json(res, 400, { ok: false, error: "side must be 'web' or 'agy'" });
+        return;
+      }
+      const title = sanitizePresenceTitle(body.title);
+      if (side === 'web') {
+        const webChatPathError = geminiWebChatPathError(body.webChatPath);
+        if (webChatPathError) {
+          json(res, 400, { ok: false, error: webChatPathError });
+          return;
+        }
+        const normalized = normalizeWebChatPath(body.webChatPath);
+        if (!normalized) {
+          json(res, 400, { ok: false, error: 'Valid Gemini webChatPath is required' });
+          return;
+        }
+        upsertWebPresence(normalized, title);
+      } else {
+        const conversationId = String(body.agyConversationId || '').trim();
+        if (!conversationId) {
+          json(res, 400, { ok: false, error: 'agyConversationId is required' });
+          return;
+        }
+        upsertAgyPresence(conversationId, title, body.project || '');
+      }
+      json(res, 200, {
+        ok: true,
+        presence: buildPresenceSnapshot(),
+        pendingPairs: getPendingPairsSnapshot(),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/threads/rename') {
+      const body = await readBody(req);
+      const thread = store.renameThread({
+        threadId: body.threadId,
+        title: body.title,
+        project: body.project,
+      });
+      json(res, 200, { ok: true, thread });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/threads/delete') {
+      const body = await readBody(req);
+      const existing = store.findThread({ threadId: body.threadId });
+      const result = store.deleteThread({ threadId: body.threadId });
+      if (existing) {
+        removePendingPairs({
+          agyConversationId: existing.agyConversationId,
+          webChatPath: existing.webChatPath,
+        });
+      }
+      json(res, 200, result);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/pair/start') {
+      const body = await readBody(req);
+      const side = body.side === 'web' ? 'web' : body.side === 'agy' ? 'agy' : '';
+      if (!side) {
+        json(res, 400, { ok: false, error: "side must be 'web' or 'agy'" });
+        return;
+      }
+      let agyConversationId = '';
+      let webChatPath = '';
+      let title = sanitizePresenceTitle(body.title);
+      if (side === 'agy') {
+        agyConversationId = String(body.agyConversationId || '').trim();
+        if (!agyConversationId) {
+          json(res, 400, { ok: false, error: 'agyConversationId is required' });
+          return;
+        }
+      } else {
+        const webChatPathError = geminiWebChatPathError(body.webChatPath);
+        if (webChatPathError) {
+          json(res, 400, { ok: false, error: webChatPathError });
+          return;
+        }
+        webChatPath = normalizeWebChatPath(body.webChatPath);
+        if (!webChatPath) {
+          json(res, 400, { ok: false, error: 'Valid Gemini webChatPath is required' });
+          return;
+        }
+        title = title || webPresence.get(webChatPath)?.title || '';
+      }
+      if (body.force !== true) {
+        const conflict = store.findBindingConflict({ agyConversationId, webChatPath });
+        if (conflict) {
+          json(res, 409, conflictPayload(conflict, `Binding conflict: ${conflict.existingThreadTitle} is already linked`));
+          return;
+        }
+      }
+      if (side === 'agy') removePendingPairs({ agyConversationId });
+      else removePendingPairs({ webChatPath });
+      const now = Date.now();
+      const pair = {
+        pairId: randomUUID(),
+        side,
+        agyConversationId,
+        webChatPath,
+        title,
+        project: String(body.project || '').trim(),
+        projectRoot: String(body.projectRoot || '').trim(),
+        createdAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + PAIR_TTL_MS).toISOString(),
+      };
+      addPendingPair(pair);
+      if (side === 'agy') upsertAgyPresence(agyConversationId, title, pair.project, now);
+      else upsertWebPresence(webChatPath, title, now);
+      json(res, 201, { ok: true, pair, pendingPairs: getPendingPairsSnapshot() });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/pair/accept') {
+      const body = await readBody(req);
+      const pairId = String(body.pairId || '').trim();
+      prunePendingPairs();
+      const pair = pendingPairs.get(pairId);
+      if (!pair) {
+        json(res, 404, { ok: false, error: 'Pairing request not found or expired' });
+        return;
+      }
+      const side = body.side === 'web' ? 'web' : body.side === 'agy' ? 'agy' : '';
+      if (!side) {
+        json(res, 400, { ok: false, error: "side must be 'web' or 'agy'" });
+        return;
+      }
+      if (side === pair.side) {
+        json(res, 400, { ok: false, error: 'Acceptor must join from the opposite side' });
+        return;
+      }
+      let agyConversationId = '';
+      let webChatPath = '';
+      if (side === 'agy') {
+        agyConversationId = String(body.agyConversationId || pair.agyConversationId || '').trim();
+        webChatPath = pair.webChatPath || normalizeWebChatPath(body.webChatPath);
+      } else {
+        const webChatPathError = geminiWebChatPathError(body.webChatPath);
+        if (webChatPathError) {
+          json(res, 400, { ok: false, error: webChatPathError });
+          return;
+        }
+        webChatPath = normalizeWebChatPath(body.webChatPath);
+        agyConversationId = pair.agyConversationId || String(body.agyConversationId || '').trim();
+      }
+      if (!agyConversationId || !webChatPath) {
+        json(res, 400, { ok: false, error: 'Both agyConversationId and webChatPath are required to pair' });
+        return;
+      }
+      if (body.force !== true) {
+        const conflict = store.findBindingConflict({ agyConversationId, webChatPath });
+        if (conflict) {
+          json(res, 409, conflictPayload(conflict, `Binding conflict: ${conflict.existingThreadTitle} is already linked`));
+          return;
+        }
+      }
+      const acceptorTitle = sanitizePresenceTitle(body.title);
+      const webTitle = side === 'web' ? acceptorTitle : pair.side === 'web' ? pair.title : '';
+      const threadTitle = webTitle || acceptorTitle || sanitizePresenceTitle(pair.title);
+      const threadProject = String(body.project || pair.project || threadTitle || 'workspace').trim() || 'workspace';
+      const thread = store.linkThread({
+        createNew: true,
+        agyConversationId,
+        webChatPath,
+        title: threadTitle,
+        project: threadProject,
+        projectRoot: body.projectRoot || pair.projectRoot || '',
+      });
+      removePendingPairs({ pairId });
+      removePendingPairs({ agyConversationId });
+      removePendingPairs({ webChatPath });
+      json(res, 200, { ok: true, thread: publicThread(thread), pendingPairs: getPendingPairsSnapshot() });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/pair/cancel') {
+      const body = await readBody(req);
+      const cancelled = removePendingPairs({
+        pairId: body.pairId,
+        agyConversationId: body.agyConversationId,
+        webChatPath: body.webChatPath,
+      });
+      json(res, 200, { ok: true, cancelled, pendingPairs: getPendingPairsSnapshot() });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/pair/quick') {
+      const body = await readBody(req);
+      const agyConversationId = String(body.agyConversationId || '').trim();
+      if (!agyConversationId) {
+        json(res, 400, { ok: false, error: 'agyConversationId is required' });
+        return;
+      }
+      const webChatPathError = geminiWebChatPathError(body.webChatPath);
+      if (webChatPathError) {
+        json(res, 400, { ok: false, error: webChatPathError });
+        return;
+      }
+      const webChatPath = normalizeWebChatPath(body.webChatPath);
+      if (!webChatPath) {
+        json(res, 400, { ok: false, error: 'Valid Gemini webChatPath is required' });
+        return;
+      }
+      const existing = store.state.threads.find((thread) => thread.agyConversationId === agyConversationId
+        && Boolean(thread.webChatPath)
+        && normalizeWebChatPath(thread.webChatPath) === webChatPath);
+      if (existing) {
+        removePendingPairs({ agyConversationId, webChatPath });
+        json(res, 200, {
+          ok: true,
+          thread: publicThread(existing),
+          alreadyLinked: true,
+          pendingPairs: getPendingPairsSnapshot(),
+        });
+        return;
+      }
+      if (body.force !== true) {
+        const conflict = store.findBindingConflict({ agyConversationId, webChatPath });
+        if (conflict) {
+          json(res, 409, conflictPayload(conflict, `Binding conflict: ${conflict.existingThreadTitle} is already linked`));
+          return;
+        }
+      }
+      const project = String(body.project || '').trim();
+      const shortPath = webChatPath.split('/').filter(Boolean).pop() || '';
+      const threadTitle = sanitizePresenceTitle(body.title)
+        || webPresence.get(webChatPath)?.title
+        || project
+        || shortPath;
+      const thread = store.linkThread({
+        createNew: true,
+        agyConversationId,
+        webChatPath,
+        title: threadTitle,
+        project: project || threadTitle || 'workspace',
+        projectRoot: body.projectRoot || '',
+      });
+      removePendingPairs({ agyConversationId, webChatPath });
+      upsertWebPresence(webChatPath, threadTitle);
+      upsertAgyPresence(agyConversationId, threadTitle, project);
+      json(res, 201, { ok: true, thread: publicThread(thread), pendingPairs: getPendingPairsSnapshot() });
       return;
     }
 
@@ -356,6 +747,7 @@ export function createHubServer(options = {}) {
       }
       const result = store.upsertThread({
         threadId: body.threadId,
+        title: body.title,
         project: body.project,
         projectRoot: body.projectRoot,
         webChatPath: body.webChatPath,
@@ -383,11 +775,14 @@ export function createHubServer(options = {}) {
       const thread = store.linkThread({
         threadId: body.threadId,
         webChatPath: body.webChatPath,
+        title: body.title,
         project: body.project,
         projectRoot: body.projectRoot,
         agyConversationId: body.agyConversationId,
         agyMode: body.agyMode,
         createNew: body.createNew === true,
+        strictConflict: Boolean(body.strictConflict),
+        force: Boolean(body.force),
       });
       json(res, 200, {
         ok: true,
@@ -404,9 +799,12 @@ export function createHubServer(options = {}) {
       const result = store.bindWebChat({
         threadId: body.threadId,
         webChatPath: body.webChatPath,
+        title: body.title,
         project: body.project,
         projectRoot: body.projectRoot,
         createNew: body.createNew === true,
+        strictConflict: Boolean(body.strictConflict),
+        force: Boolean(body.force),
       });
       json(res, result.created ? 201 : 200, {
         ok: true,
@@ -755,7 +1153,10 @@ export function createHubServer(options = {}) {
 
   const server = createServer((req, res) => {
     handle(req, res).catch((error) => {
-      json(res, Number(error?.status) || 500, { ok: false, error: String(error?.message || error) });
+      const status = Number(error?.status) || 500;
+      const payload = { ok: false, error: String(error?.message || error) };
+      if (status === 409 && error?.conflict) Object.assign(payload, { status, ...error.conflict });
+      json(res, status, payload);
     });
   });
   server.store = store;

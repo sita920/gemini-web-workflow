@@ -88,6 +88,7 @@ async function hubRequest(path, { method = "GET", body, _retried = false } = {})
       }
     }
     if (!response.ok) {
+      if (response.status === 409 && data && data.conflict === true) return data;
       const message = data?.error || data?.message || text.slice(0, 400) || `HTTP ${response.status}`;
       throw Object.assign(new Error(String(message)), { code: `http_${response.status}` });
     }
@@ -128,6 +129,20 @@ function normalizeGeminiPath(value) {
   }
 }
 
+function optionalText(value) {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function geminiPathFrom(message, sender) {
+  const explicit = typeof message.webChatPath === "string" ? message.webChatPath : "";
+  const senderUrl = String(sender?.tab?.url || sender?.url || "");
+  const webChatPath = normalizeGeminiPath(explicit || senderUrl);
+  if (!webChatPath || webChatPath === "/") {
+    throw Object.assign(new Error("A Gemini chat pathname is required."), { code: "invalid_request" });
+  }
+  return webChatPath;
+}
+
 async function handleWorkflowMessage(message, sender = {}) {
   const op = String(message?.op || "");
   switch (op) {
@@ -145,6 +160,7 @@ async function handleWorkflowMessage(message, sender = {}) {
         to: message.to,
         threadId: message.threadId,
         webChatPath: message.webChatPath,
+        webChatTitle: message.webChatTitle,
         limit: compact ? (message.limit ?? 5) : message.limit,
         maxBodyChars: compact ? (message.maxBodyChars ?? 800) : message.maxBodyChars,
       });
@@ -185,12 +201,7 @@ async function handleWorkflowMessage(message, sender = {}) {
         body: { stopped: message.stopped !== false },
       });
     case "bind_web": {
-      const explicit = typeof message.webChatPath === "string" ? message.webChatPath : "";
-      const senderUrl = String(sender?.tab?.url || sender?.url || "");
-      const webChatPath = normalizeGeminiPath(explicit || senderUrl);
-      if (!webChatPath || webChatPath === "/") {
-        throw Object.assign(new Error("A Gemini chat pathname is required."), { code: "invalid_request" });
-      }
+      const webChatPath = geminiPathFrom(message, sender);
       return hubRequest("/api/threads/bind-web", {
         method: "POST",
         body: {
@@ -198,6 +209,8 @@ async function handleWorkflowMessage(message, sender = {}) {
           webChatPath,
           ...(typeof message.project === "string" && message.project.trim() ? { project: message.project.trim() } : {}),
           ...(message.createNew === true ? { createNew: true } : {}),
+          strictConflict: Boolean(message.strictConflict),
+          force: Boolean(message.force),
         },
       });
     }
@@ -208,6 +221,80 @@ async function handleWorkflowMessage(message, sender = {}) {
       return hubRequest("/api/threads/unlink", {
         method: "POST",
         body: { threadId, target },
+      });
+    }
+    case "rename_thread": {
+      const threadId = typeof message.threadId === "string" ? message.threadId.trim() : "";
+      const title = typeof message.title === "string" ? message.title.trim() : "";
+      if (!threadId || !title) {
+        throw Object.assign(new Error("threadId and title are required."), { code: "invalid_request" });
+      }
+      return hubRequest("/api/threads/rename", {
+        method: "POST",
+        body: { threadId, title, ...(optionalText(message.project) ? { project: optionalText(message.project) } : {}) },
+      });
+    }
+    case "delete_thread": {
+      const threadId = typeof message.threadId === "string" ? message.threadId.trim() : "";
+      if (!threadId) throw Object.assign(new Error("threadId is required."), { code: "invalid_request" });
+      return hubRequest("/api/threads/delete", { method: "POST", body: { threadId } });
+    }
+    case "pair_start": {
+      const webChatPath = geminiPathFrom(message, sender);
+      return hubRequest("/api/pair/start", {
+        method: "POST",
+        body: {
+          side: "web",
+          webChatPath,
+          ...(optionalText(message.title) ? { title: optionalText(message.title) } : {}),
+          ...(optionalText(message.project) ? { project: optionalText(message.project) } : {}),
+          ...(optionalText(message.projectRoot) ? { projectRoot: optionalText(message.projectRoot) } : {}),
+          force: Boolean(message.force),
+        },
+      });
+    }
+    case "pair_accept": {
+      const pairId = typeof message.pairId === "string" ? message.pairId.trim() : "";
+      if (!pairId) throw Object.assign(new Error("pairId is required."), { code: "invalid_request" });
+      const webChatPath = geminiPathFrom(message, sender);
+      return hubRequest("/api/pair/accept", {
+        method: "POST",
+        body: {
+          side: "web",
+          pairId,
+          webChatPath,
+          ...(optionalText(message.title) ? { title: optionalText(message.title) } : {}),
+          force: Boolean(message.force),
+        },
+      });
+    }
+    case "pair_cancel": {
+      const pairId = typeof message.pairId === "string" ? message.pairId.trim() : "";
+      const webChatPath = normalizeGeminiPath(message.webChatPath || "");
+      return hubRequest("/api/pair/cancel", {
+        method: "POST",
+        body: {
+          ...(pairId ? { pairId } : {}),
+          ...(webChatPath && webChatPath !== "/" ? { webChatPath } : {}),
+        },
+      });
+    }
+    case "pair_quick": {
+      const agyConversationId = typeof message.agyConversationId === "string" ? message.agyConversationId.trim() : "";
+      if (!agyConversationId) {
+        throw Object.assign(new Error("agyConversationId is required."), { code: "invalid_request" });
+      }
+      const webChatPath = geminiPathFrom(message, sender);
+      return hubRequest("/api/pair/quick", {
+        method: "POST",
+        body: {
+          agyConversationId,
+          webChatPath,
+          ...(optionalText(message.title) ? { title: optionalText(message.title) } : {}),
+          ...(optionalText(message.project) ? { project: optionalText(message.project) } : {}),
+          ...(optionalText(message.projectRoot) ? { projectRoot: optionalText(message.projectRoot) } : {}),
+          force: Boolean(message.force),
+        },
       });
     }
     case "send": {
@@ -272,7 +359,13 @@ ext?.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
     return false;
   }
   handleWorkflowMessage(message, sender)
-    .then((data) => sendResponse({ ok: true, data }))
+    .then((data) => {
+      if (data && typeof data === "object" && data.conflict === true && Number(data.status) === 409) {
+        sendResponse({ ...data, ok: false, status: 409, conflict: true });
+        return;
+      }
+      sendResponse({ ok: true, data });
+    })
     .catch((error) => sendResponse({
       ok: false,
       error: { code: error?.code || "unknown", message: error?.message || String(error) },

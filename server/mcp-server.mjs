@@ -10,7 +10,7 @@ const DATA_DIR = resolve(process.env.GEMINI_WEB_WORKFLOW_DATA_DIR || join(PLUGIN
 const RUNTIME_FILE = join(DATA_DIR, 'hub-runtime.json');
 const HUB_PORT = Number(process.env.GEMINI_WEB_WORKFLOW_PORT || 47665);
 const RESOURCE_URI = 'ui://gemini-web-workflow/panel.html';
-const SERVER_INFO = { name: 'gemini-web-workflow', version: '0.4.0' };
+const SERVER_INFO = { name: 'gemini-web-workflow', version: '0.4.1' };
 
 const FALLBACK_PANEL = `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -98,6 +98,9 @@ async function hubFetch(path, { method = 'GET', body, timeout = 4000 } = {}) {
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
+    if (response.status === 409 && data?.conflict === true) {
+      return { ok: false, status: 409, ...data, error: data.error || 'Binding conflict' };
+    }
     const error = new Error(data?.error || `Hub HTTP ${response.status}`);
     error.status = response.status;
     error.data = data;
@@ -191,6 +194,8 @@ const tools = [
         agyConversationId: { type: 'string' },
         agyMode: { type: 'string' },
         createNew: { type: 'boolean', description: 'Always create a fresh thread for this conversation instead of reusing an existing one' },
+        strictConflict: { type: 'boolean', description: 'Return 409 instead of silently moving an existing link' },
+        force: { type: 'boolean', description: 'Override a strictConflict guard' },
       },
       additionalProperties: false,
     },
@@ -216,6 +221,38 @@ const tools = [
     handler: async (args) => {
       const data = await hubFetch('/api/threads/unlink', { method: 'POST', body: args });
       return toolResult(data, { text: `Unlinked ${data.unlinked || 'both'} side from thread ${data.thread?.id || ''}.` });
+    },
+  },
+  {
+    name: 'workflow_rename_thread',
+    description: 'Rename a workflow thread and optionally update its project label.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        threadId: { type: 'string' },
+        title: { type: 'string' },
+        project: { type: 'string' },
+      },
+      required: ['threadId', 'title'],
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const data = await hubFetch('/api/threads/rename', { method: 'POST', body: args });
+      return toolResult(data, { text: `Renamed thread to ${data.thread?.title || args.title}.` });
+    },
+  },
+  {
+    name: 'workflow_delete_thread',
+    description: 'Delete a workflow thread and its messages and leases.',
+    inputSchema: {
+      type: 'object',
+      properties: { threadId: { type: 'string' } },
+      required: ['threadId'],
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const data = await hubFetch('/api/threads/delete', { method: 'POST', body: args });
+      return toolResult(data, { text: `Deleted thread ${data.deletedThreadId || args.threadId}.` });
     },
   },
   {
@@ -433,11 +470,25 @@ const tools = [
   },
   {
     name: 'app_get_snapshot',
-    description: 'App-only: fetch the full workflow snapshot for the panel.',
-    inputSchema: emptySchema,
+    description: 'App-only: fetch the full workflow snapshot for the panel, refreshing live AGY presence when identifiers are supplied.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agyConversationId: { type: 'string' },
+        agyTitle: { type: 'string' },
+        agyProject: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
     _meta: appMeta,
-    handler: async () => {
-      const state = await hubFetch('/api/state');
+    handler: async (args) => {
+      const params = new URLSearchParams();
+      for (const key of ['agyConversationId', 'agyTitle', 'agyProject']) {
+        if (args[key]) params.set(key, args[key]);
+      }
+      const query = params.toString();
+      const suffix = query ? `?${query}` : '';
+      const state = await hubFetch(`/api/state${suffix}`);
       state.currentConversationId = process.env.ANTIGRAVITY_CONVERSATION_ID || null;
       state.lastHookConversationId = state.lsRegistration?.conversationId || null;
       return toolResult(state, { text: 'Snapshot loaded.' });
@@ -494,6 +545,8 @@ const tools = [
         agyConversationId: { type: 'string' },
         agyMode: { type: 'string' },
         createNew: { type: 'boolean', description: 'Always create a fresh thread for this conversation' },
+        strictConflict: { type: 'boolean' },
+        force: { type: 'boolean' },
       },
       additionalProperties: false,
     },
@@ -516,6 +569,8 @@ const tools = [
         project: { type: 'string' },
         projectRoot: { type: 'string' },
         createNew: { type: 'boolean' },
+        strictConflict: { type: 'boolean' },
+        force: { type: 'boolean' },
       },
       required: ['webChatPath'],
       additionalProperties: false,
@@ -546,6 +601,122 @@ const tools = [
     handler: async (args) => {
       const data = await hubFetch('/api/threads/unlink', { method: 'POST', body: args });
       return toolResult(data, { text: `Unlinked ${data.unlinked || 'both'} side from thread ${data.thread?.id || ''}.` });
+    },
+  },
+  {
+    name: 'app_rename_thread',
+    description: 'App-only: rename a workflow thread and optionally update its project.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        threadId: { type: 'string' },
+        title: { type: 'string' },
+        project: { type: 'string' },
+      },
+      required: ['threadId', 'title'],
+      additionalProperties: false,
+    },
+    _meta: appMeta,
+    handler: async (args) => {
+      const data = await hubFetch('/api/threads/rename', { method: 'POST', body: args });
+      return toolResult(data, { text: `Renamed thread to ${data.thread?.title || args.title}.` });
+    },
+  },
+  {
+    name: 'app_delete_thread',
+    description: 'App-only: delete a workflow thread with its messages and leases.',
+    inputSchema: {
+      type: 'object',
+      properties: { threadId: { type: 'string' } },
+      required: ['threadId'],
+      additionalProperties: false,
+    },
+    _meta: appMeta,
+    handler: async (args) => {
+      const data = await hubFetch('/api/threads/delete', { method: 'POST', body: args });
+      return toolResult(data, { text: `Deleted thread ${data.deletedThreadId || args.threadId}.` });
+    },
+  },
+  {
+    name: 'app_pair_start',
+    description: 'App-only: start a 1-click pairing beacon from this AGY conversation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agyConversationId: { type: 'string' },
+        title: { type: 'string' },
+        project: { type: 'string' },
+        projectRoot: { type: 'string' },
+        force: { type: 'boolean' },
+      },
+      required: ['agyConversationId'],
+      additionalProperties: false,
+    },
+    _meta: appMeta,
+    handler: async (args) => {
+      const data = await hubFetch('/api/pair/start', { method: 'POST', body: { ...args, side: 'agy' } });
+      return toolResult(data, { text: `Pairing request ${data.pair?.pairId || ''} ready.` });
+    },
+  },
+  {
+    name: 'app_pair_accept',
+    description: 'App-only: accept a pending pairing request from the AGY side.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pairId: { type: 'string' },
+        agyConversationId: { type: 'string' },
+        title: { type: 'string' },
+        project: { type: 'string' },
+        projectRoot: { type: 'string' },
+        force: { type: 'boolean' },
+      },
+      required: ['pairId', 'agyConversationId'],
+      additionalProperties: false,
+    },
+    _meta: appMeta,
+    handler: async (args) => {
+      const data = await hubFetch('/api/pair/accept', { method: 'POST', body: { ...args, side: 'agy' } });
+      return toolResult(data, { text: `Paired thread ${data.thread?.id || ''}.` });
+    },
+  },
+  {
+    name: 'app_pair_cancel',
+    description: 'App-only: cancel a pending pairing request.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pairId: { type: 'string' },
+        agyConversationId: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    _meta: appMeta,
+    handler: async (args) => {
+      const data = await hubFetch('/api/pair/cancel', { method: 'POST', body: args });
+      return toolResult(data, { text: `Cancelled ${data.cancelled || 0} pairing request(s).` });
+    },
+  },
+  {
+    name: 'app_pair_quick',
+    description: 'App-only: instantly pair this AGY conversation with a Gemini Web chat (409-safe).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agyConversationId: { type: 'string' },
+        webChatPath: { type: 'string' },
+        title: { type: 'string' },
+        project: { type: 'string' },
+        projectRoot: { type: 'string' },
+        force: { type: 'boolean' },
+      },
+      required: ['agyConversationId', 'webChatPath'],
+      additionalProperties: false,
+    },
+    _meta: appMeta,
+    handler: async (args) => {
+      const data = await hubFetch('/api/pair/quick', { method: 'POST', body: args });
+      return toolResult(data, { text: data.alreadyLinked ? 'Already paired.' : `Paired thread ${data.thread?.id || ''}.` });
     },
   },
   {

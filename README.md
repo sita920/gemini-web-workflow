@@ -1,4 +1,4 @@
-# Gemini Web Workflow (v0.4.0)
+# Gemini Web Workflow (v0.4.1)
 
 ## Overview
 
@@ -55,6 +55,14 @@ No manual quota forms, no fragile browser DOM scraping, and no direct Language S
 - `lsRegistration.csrfToken` stays in Hub memory only (never persisted to `workflow-state.json` or exposed via APIs).
 - `workflow_config.json` is excluded from `web_accessible_resources`; `host_permissions` is narrowed to the configured loopback port.
 - Emergency stop returns HTTP `423` on mutating endpoints while keeping status, ack, and lease release operational.
+
+## v0.4.1 Foolproof 1-Click Pairing & Link Management
+
+- **Live presence**: the Hub keeps in-memory Web-tab (20s TTL) and AGY-session (30s TTL) heartbeats, annotates each entry with its bound thread, and exposes them as `presence` on both full and compact `/api/state` responses. Presence is never persisted to `workflow-state.json`.
+- **Bidirectional pairing beacon**: `POST /api/pair/start` → `POST /api/pair/accept` pairs an online Web tab with an AGY conversation from either side; `POST /api/pair/cancel` clears pending requests (120s TTL, max 10).
+- **One-click quick pairing**: `POST /api/pair/quick` creates a fresh 1:1 thread from `agyConversationId + webChatPath`, is idempotent when both are already linked, and returns `409 conflict:true` metadata when either side is already owned by another thread.
+- **Anti-overwrite protection**: `strictConflict:true` on `link-agy` / `bind-web` (and the MCP app tools) returns structured 409 conflict payloads instead of silently stealing a link; `force:true` explicitly overrides the guard and moves the binding.
+- **Link rename/delete**: `workflow_rename_thread` / `app_rename_thread` update `title` + `displayName` (1–80 chars); `workflow_delete_thread` / `app_delete_thread` remove a thread with its messages and leases. App-only pairing tools: `app_pair_start`, `app_pair_accept`, `app_pair_cancel`, `app_pair_quick`.
 
 ## v0.4.0 Multi-Conversation 1:1 Free Linking
 

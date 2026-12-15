@@ -189,10 +189,24 @@ function newestFirst(a, b) {
   return new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime();
 }
 
+export function cleanThreadTitle(value) {
+  return String(value ?? '').trim().slice(0, 80);
+}
+
+export function threadDisplayName(thread) {
+  if (!thread) return '';
+  return cleanThreadTitle(thread.title)
+    || String(thread.project || '').trim()
+    || String(thread.id || thread.threadId || '').slice(0, 8);
+}
+
 export function publicThread(thread) {
   if (!thread) return null;
+  const title = cleanThreadTitle(thread.title);
   return {
     ...thread,
+    title,
+    displayName: threadDisplayName(thread),
     threadId: thread.id,
     roleAgreement: thread.roleAgreement || (thread.agyConversationId ? 'agreed' : 'pending'),
     roleBrief: buildRoleBrief(thread),
@@ -200,6 +214,13 @@ export function publicThread(thread) {
     autoRelayCount: Number(thread.autoRelayCount) || 0,
     autoRelayLimitReached: Boolean(thread.autoRelayLimitReached),
   };
+}
+
+function bindingConflictError(conflict) {
+  const error = new Error(`Binding conflict: ${conflict.existingThreadTitle || conflict.existingThreadId} is already linked`);
+  error.status = 409;
+  error.conflict = conflict;
+  return error;
 }
 
 export class WorkflowStore {
@@ -419,10 +440,67 @@ export class WorkflowStore {
     return null;
   }
 
+  findBindingConflict({ threadId = '', agyConversationId = '', webChatPath = '' } = {}) {
+    const id = String(threadId || '').trim();
+    const conversationId = String(agyConversationId || '').trim();
+    const normalizedWeb = normalizeWebChatPath(webChatPath);
+    const agyThread = conversationId
+      ? this.state.threads.find((thread) => (thread.id || thread.threadId) !== id
+        && String(thread.agyConversationId || '') === conversationId)
+      : null;
+    const webThread = normalizedWeb
+      ? this.state.threads.find((thread) => (thread.id || thread.threadId) !== id && Boolean(thread.webChatPath)
+        && normalizeWebChatPath(thread.webChatPath) === normalizedWeb)
+      : null;
+    if (!agyThread && !webThread) return null;
+    const conflictSide = agyThread && webThread ? 'both' : agyThread ? 'agy' : 'web';
+    const existing = agyThread || webThread;
+    return {
+      conflict: true,
+      conflictSide,
+      existingThreadId: existing.id || existing.threadId,
+      existingThreadTitle: threadDisplayName(existing),
+      ...(agyThread ? { existingAgyThreadId: agyThread.id || agyThread.threadId } : {}),
+      ...(webThread ? { existingWebThreadId: webThread.id || webThread.threadId } : {}),
+    };
+  }
+
+  renameThread({ threadId = '', title = '', project = '' } = {}) {
+    const id = String(threadId || '').trim();
+    const thread = this.state.threads.find((item) => item.id === id);
+    if (!thread) throw { status: 404, message: 'Thread not found' };
+    const cleanTitle = cleanThreadTitle(title);
+    if (!cleanTitle) throw { status: 400, message: 'title must be 1..80 characters' };
+    thread.title = cleanTitle;
+    const cleanProject = typeof project === 'string' ? project.trim() : '';
+    if (cleanProject) thread.project = cleanProject;
+    thread.updatedAt = nowIso();
+    this.save();
+    this.event('thread_renamed', { threadId: id, title: cleanTitle, project: thread.project || '' });
+    return publicThread(thread);
+  }
+
+  deleteThread({ threadId = '' } = {}) {
+    const id = String(threadId || '').trim();
+    const thread = this.state.threads.find((item) => item.id === id);
+    if (!thread) throw { status: 404, message: 'Thread not found' };
+    const beforeMessages = this.state.messages.length;
+    const beforeLeases = this.state.leases.length;
+    this.state.threads = this.state.threads.filter((item) => item.id !== id);
+    this.state.messages = this.state.messages.filter((message) => message.threadId !== id);
+    this.state.leases = this.state.leases.filter((lease) => lease.threadId !== id);
+    const removedMessages = beforeMessages - this.state.messages.length;
+    const releasedLeases = beforeLeases - this.state.leases.length;
+    this.save();
+    this.event('thread_deleted', { threadId: id, removedMessages, releasedLeases });
+    return { ok: true, deletedThreadId: id, removedMessages, releasedLeases };
+  }
+
   createThread(input = {}) {
     const at = nowIso();
     const thread = {
       id: input.threadId || randomUUID(),
+      title: cleanThreadTitle(input.title),
       project: String(input.project || '').trim(),
       projectRoot: String(input.projectRoot || '').trim(),
       webChatPath: String(input.webChatPath || '').trim(),
@@ -455,6 +533,9 @@ export class WorkflowStore {
     for (const field of fields) {
       if (input[field] !== undefined && input[field] !== null && input[field] !== '') thread[field] = input[field];
     }
+    if (input.title !== undefined && input.title !== null && cleanThreadTitle(input.title)) {
+      thread.title = cleanThreadTitle(input.title);
+    }
     if (input.agyConversationId && !thread.linkedAt) thread.linkedAt = nowIso();
     if (!thread.webScope) thread.webScope = DEFAULT_WEB_SCOPE;
     if (!thread.agyScope) thread.agyScope = DEFAULT_AGY_SCOPE;
@@ -470,6 +551,19 @@ export class WorkflowStore {
     const hasWebInput = input.webChatPath !== undefined && input.webChatPath !== null;
     const normalizedWeb = hasWebInput ? normalizeWebChatPath(input.webChatPath) : '';
     const createNew = input.createNew === true;
+    if (input.strictConflict === true && input.force !== true) {
+      const target = createNew ? null : this.findThread({
+        threadId: input.threadId,
+        webChatPath: hasWebInput ? normalizedWeb : undefined,
+        agyConversationId: input.agyConversationId,
+      });
+      const conflict = this.findBindingConflict({
+        threadId: createNew ? '' : String(input.threadId || target?.id || '').trim(),
+        agyConversationId: input.agyConversationId,
+        webChatPath: normalizedWeb,
+      });
+      if (conflict) throw bindingConflictError(conflict);
+    }
     let thread;
     let created;
     if (createNew) {
@@ -520,7 +614,7 @@ export class WorkflowStore {
     return thread;
   }
 
-  bindWebChat({ threadId = '', webChatPath = '', project = '', projectRoot = '', createNew = false } = {}) {
+  bindWebChat({ threadId = '', webChatPath = '', project = '', projectRoot = '', title = '', createNew = false, strictConflict = false, force = false } = {}) {
     const rawPath = typeof webChatPath === 'string' ? webChatPath.trim() : '';
     if (/^https?:\/\//i.test(rawPath)) {
       let parsed;
@@ -548,6 +642,14 @@ export class WorkflowStore {
         && normalizeWebChatPath(item.webChatPath) === normPath) || null;
     }
 
+    if (strictConflict && !force) {
+      const conflict = this.findBindingConflict({
+        threadId: createNew ? '' : String(id || thread?.id || '').trim(),
+        webChatPath: normPath,
+      });
+      if (conflict) throw bindingConflictError(conflict);
+    }
+
     const applyExclusivity = () => {
       for (const other of this.state.threads) {
         if (other === thread) continue;
@@ -561,6 +663,7 @@ export class WorkflowStore {
     if (thread) {
       applyExclusivity();
       thread.webChatPath = normPath;
+      if (cleanThreadTitle(title)) thread.title = cleanThreadTitle(title);
       if (project && !thread.project) thread.project = String(project).trim();
       if (projectRoot && !thread.projectRoot) thread.projectRoot = String(projectRoot).trim();
       thread.updatedAt = at;
@@ -571,6 +674,7 @@ export class WorkflowStore {
 
     applyExclusivity();
     thread = this.createThread({
+      title,
       project: project || 'gemini-web',
       projectRoot,
       webChatPath: normPath,
@@ -954,6 +1058,8 @@ export class WorkflowStore {
     return {
       id: thread.id,
       threadId: thread.id,
+      title: cleanThreadTitle(thread.title),
+      displayName: threadDisplayName(thread),
       project: thread.project,
       projectRoot: thread.projectRoot,
       webChatPath: thread.webChatPath,
