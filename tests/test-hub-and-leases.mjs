@@ -523,15 +523,25 @@ try {
   const costStore = new WorkflowStore({ dataDir: join(root, 'cost-data'), agySnapshotPath: costSnap });
   costStore.calibrateQuota({ agy: { pct5h: 67, pctWeekly: 67, source: 'manual' } });
   assert.equal(costStore.state.quota.agy.lastSnapshotCostUsd, null);
-  writeFileSync(costSnap, JSON.stringify({ updatedAtMs: Date.now(), activeConversation: { sessionCostUsd: 50 } }));
+  writeFileSync(costSnap, JSON.stringify({ updatedAtMs: Date.now(), activeConversation: { cascadeId: 'sess-a', sessionCostUsd: 50 } }));
   const firstCost = costStore.getRouting();
   assert.equal(firstCost.agy.effectivePct, 67);
   assert.equal(costStore.state.quota.agy.burn5h.length, 0);
-  writeFileSync(costSnap, JSON.stringify({ updatedAtMs: Date.now(), activeConversation: { sessionCostUsd: 52 } }));
+  writeFileSync(costSnap, JSON.stringify({ updatedAtMs: Date.now(), activeConversation: { cascadeId: 'sess-a', sessionCostUsd: 52 } }));
   const secondCost = costStore.getRouting();
   assert.equal(secondCost.agy.pct5h, 67);
   assert.equal(secondCost.agy.pctWeekly, 67);
   assert.equal(secondCost.agy.effectivePct, 62);
+  writeFileSync(costSnap, JSON.stringify({ updatedAtMs: Date.now(), activeConversation: { cascadeId: 'sess-b', sessionCostUsd: 180 } }));
+  const switchedSession = costStore.getRouting();
+  assert.equal(switchedSession.agy.effectivePct, 62);
+  assert.equal(switchedSession.agy.lastSnapshotCascadeId ?? costStore.state.quota.agy.lastSnapshotCascadeId, 'sess-b');
+  costStore.calibrateQuota({ agy: { pct5h: 96, pctWeekly: 62.3, source: 'agy_redux' } });
+  writeFileSync(costSnap, JSON.stringify({ updatedAtMs: Date.now(), activeConversation: { cascadeId: 'sess-b', sessionCostUsd: 260 } }));
+  const reduxProtected = costStore.getRouting();
+  assert.equal(reduxProtected.agy.pct5h, 96);
+  assert.equal(reduxProtected.agy.pctWeekly, 62.3);
+  assert.equal(reduxProtected.agy.effectivePct, 62.3);
 
   const linkedHandshake = await api('/api/threads/handshake', {
     method: 'POST',

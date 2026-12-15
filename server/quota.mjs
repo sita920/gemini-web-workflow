@@ -283,16 +283,22 @@ export function applyAgySnapshotCost(quota, snapshot, now = Date.now()) {
   ensureDualQuota(quota);
   if (!snapshot?.available || !Number.isFinite(Number(snapshot.sessionCostUsd))) return false;
   const current = Number(snapshot.sessionCostUsd);
+  const cascadeId = String(snapshot.cascadeId || '').trim();
+  const prevCascadeId = String(quota.agy.lastSnapshotCascadeId || '').trim();
   const last = quota.agy.lastSnapshotCostUsd;
   const lastNumber = last === null || last === undefined ? null : Number(last);
-  // First observation or a reset baseline anchors cost with zero burn. A lower
-  // cumulative cost means a new session; re-anchor without charging history.
-  const delta = lastNumber === null ? 0 : current >= lastNumber ? current - lastNumber : 0;
-  if (delta > 0) {
-    recordQuotaBurn(quota, 'agy', '5h', delta * (Number(process.env.GWW_AGY_COST_BURN_5H_PCT) || 2.5), now);
-    recordQuotaBurn(quota, 'agy', 'weekly', delta * (Number(process.env.GWW_AGY_COST_BURN_WEEKLY_PCT) || 0.5), now);
+  const sameSession = !cascadeId || !prevCascadeId || cascadeId === prevCascadeId;
+  // Anchor baseline without charging when switching conversations or observing the first/reset value.
+  // Also skip synthetic cost-delta burn once agy_redux provides direct quota percentages.
+  const delta = sameSession && lastNumber !== null && current >= lastNumber ? current - lastNumber : 0;
+  if (delta > 0 && quota.agy.source !== 'agy_redux') {
+    const rate5h = Number(process.env.GWW_AGY_COST_BURN_5H_PCT) || 2.5;
+    const rateWeekly = Number(process.env.GWW_AGY_COST_BURN_WEEKLY_PCT) || 0.5;
+    recordQuotaBurn(quota, 'agy', '5h', Math.min(25, delta * rate5h), now);
+    recordQuotaBurn(quota, 'agy', 'weekly', Math.min(10, delta * rateWeekly), now);
   }
   quota.agy.lastSnapshotCostUsd = current;
+  if (cascadeId) quota.agy.lastSnapshotCascadeId = cascadeId;
   return true;
 }
 
