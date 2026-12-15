@@ -21,11 +21,11 @@ export function createAgyClient(options = {}) {
     return { ok: true, baseUrl, csrfToken: String(csrf || '') };
   }
 
-  async function post(method, body) {
+  async function post(method, body, { requestTimeoutMs = timeoutMs } = {}) {
     const connection = await resolveConnection();
     if (!connection.ok) return connection;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timer = setTimeout(() => controller.abort(), Math.max(250, Number(requestTimeoutMs) || timeoutMs));
     try {
       const response = await fetch(`${connection.baseUrl}${SERVICE}/${method}`, {
         method: 'POST',
@@ -33,6 +33,7 @@ export function createAgyClient(options = {}) {
           'Content-Type': 'application/json',
           'Connect-Protocol-Version': '1',
           'x-antigravity-csrf-token': connection.csrfToken,
+          'x-codeium-csrf-token': connection.csrfToken,
         },
         body: JSON.stringify(body || {}),
         signal: controller.signal,
@@ -73,8 +74,28 @@ export function createAgyClient(options = {}) {
     getConversation(conversationId) {
       return post('GetConversation', { conversationId: String(conversationId || suppliedId || '') });
     },
-    listConversations(opts = {}) {
-      return post('ListConversations', { pageSize: 20, ...opts });
+    async listConversations({ pageSize = 25, includeArchived = false } = {}) {
+      const connection = await resolveConnection();
+      if (!connection.ok || !connection.csrfToken) {
+        return { ok: false, conversations: [], error: 'missing_ls_credentials' };
+      }
+      const result = await post(
+        'ListConversations',
+        { pageSize: Number(pageSize) || 25, includeArchived: Boolean(includeArchived) },
+        { requestTimeoutMs: 1500 },
+      );
+      if (!result.ok) {
+        return { ok: false, conversations: [], error: result.error || 'list_conversations_failed' };
+      }
+      const conversations = (Array.isArray(result.data?.conversations) ? result.data.conversations : [])
+        .map((conversation) => ({
+          conversationId: String(conversation?.id || '').trim(),
+          title: String(conversation?.annotations?.title || conversation?.state?.summary || '').trim(),
+          runState: String(conversation?.state?.runState || ''),
+          updatedAt: conversation?.state?.updateTime || conversation?.metadata?.createTime || '',
+        }))
+        .filter((conversation) => conversation.conversationId);
+      return { ok: true, conversations };
     },
   };
 }

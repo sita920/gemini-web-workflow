@@ -10,7 +10,7 @@ const DATA_DIR = resolve(process.env.GEMINI_WEB_WORKFLOW_DATA_DIR || join(PLUGIN
 const RUNTIME_FILE = join(DATA_DIR, 'hub-runtime.json');
 const HUB_PORT = Number(process.env.GEMINI_WEB_WORKFLOW_PORT || 47665);
 const RESOURCE_URI = 'ui://gemini-web-workflow/panel.html';
-const SERVER_INFO = { name: 'gemini-web-workflow', version: '0.4.1' };
+const SERVER_INFO = { name: 'gemini-web-workflow', version: '0.4.2' };
 
 const FALLBACK_PANEL = `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -107,6 +107,40 @@ async function hubFetch(path, { method = 'GET', body, timeout = 4000 } = {}) {
     throw error;
   }
   return data;
+}
+
+function extractRequestMeta(params = {}) {
+  const meta = asObject(params?._meta);
+  const extra = asObject(params?.extra);
+  const conversationId = String(
+    params?.conversationId
+    || meta.conversationId
+    || meta.conversation_id
+    || extra.conversationId
+    || extra.conversation_id
+    || '',
+  ).trim();
+  return { ...meta, ...extra, conversationId: conversationId || null };
+}
+
+async function ensureEnvLsRegistered(state) {
+  if (state?.lsRegistration?.hasCsrfToken) return false;
+  const address = String(process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+  const csrfToken = String(process.env.ANTIGRAVITY_CSRF_TOKEN || process.env.ANTIGRAVITY_SERVER_CSRF_TOKEN || '').trim();
+  if (!address || !csrfToken) return false;
+  try {
+    await hubFetch('/api/agy/register-ls', {
+      method: 'POST',
+      body: {
+        lsAddress: address,
+        csrfToken,
+        conversationId: process.env.ANTIGRAVITY_CONVERSATION_ID || '',
+      },
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function toolResult(value, { text, isError = false } = {}) {
@@ -470,26 +504,38 @@ const tools = [
   },
   {
     name: 'app_get_snapshot',
-    description: 'App-only: fetch the full workflow snapshot for the panel, refreshing live AGY presence when identifiers are supplied.',
+    description: 'App-only: fetch the full workflow snapshot for the panel, refreshing live AGY presence and conversation discovery when identifiers are supplied.',
     inputSchema: {
       type: 'object',
       properties: {
         agyConversationId: { type: 'string' },
         agyTitle: { type: 'string' },
         agyProject: { type: 'string' },
+        refreshConversations: { type: 'boolean' },
       },
       additionalProperties: false,
     },
     _meta: appMeta,
-    handler: async (args) => {
+    handler: async (args, context = {}) => {
+      const requestMeta = asObject(context.requestMeta);
+      const explicitConversationId = String(args.agyConversationId || requestMeta.conversationId || '').trim();
       const params = new URLSearchParams();
-      for (const key of ['agyConversationId', 'agyTitle', 'agyProject']) {
+      if (explicitConversationId) params.set('agyConversationId', explicitConversationId);
+      for (const key of ['agyTitle', 'agyProject']) {
         if (args[key]) params.set(key, args[key]);
       }
-      const query = params.toString();
-      const suffix = query ? `?${query}` : '';
-      const state = await hubFetch(`/api/state${suffix}`);
-      state.currentConversationId = process.env.ANTIGRAVITY_CONVERSATION_ID || null;
+      if (args.refreshConversations === true) params.set('refreshConversations', '1');
+      const statePath = () => {
+        const query = params.toString();
+        return query ? `/api/state?${query}` : '/api/state';
+      };
+      let state = await hubFetch(statePath());
+      if (await ensureEnvLsRegistered(state)) {
+        params.set('refreshConversations', '1');
+        state = await hubFetch(statePath());
+      }
+      state.currentConversationId = explicitConversationId || null;
+      state.envConversationId = process.env.ANTIGRAVITY_CONVERSATION_ID || null;
       state.lastHookConversationId = state.lsRegistration?.conversationId || null;
       return toolResult(state, { text: 'Snapshot loaded.' });
     },
@@ -881,7 +927,7 @@ async function handleRpc(message) {
     const tool = toolMap.get(params.name);
     if (!tool) return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${params.name}` } };
     try {
-      const result = await tool.handler(asObject(params.arguments));
+      const result = await tool.handler(asObject(params.arguments), { requestMeta: extractRequestMeta(params) });
       return { jsonrpc: '2.0', id, result };
     } catch (error) {
       const status = error?.status ? ` (HTTP ${error.status})` : '';

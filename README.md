@@ -1,4 +1,4 @@
-# Gemini Web Workflow (v0.4.1)
+# Gemini Web Workflow (v0.4.2)
 
 ## Overview
 
@@ -55,6 +55,11 @@ No manual quota forms, no fragile browser DOM scraping, and no direct Language S
 - `lsRegistration.csrfToken` stays in Hub memory only (never persisted to `workflow-state.json` or exposed via APIs).
 - `workflow_config.json` is excluded from `web_accessible_resources`; `host_permissions` is narrowed to the configured loopback port.
 - Emergency stop returns HTTP `423` on mutating endpoints while keeping status, ack, and lease release operational.
+
+## v0.4.2 Live AGY Conversation Discovery & Per-Window Selector
+
+- The Hub reads `ConversationService/ListConversations` from the local Language Server (10s cache, `refreshConversations=1` bypass) and merges real conversation titles with heartbeat/registration sessions, so every AGY window can select and bind its own conversation instead of inheriting a shared process env.
+- `app_get_snapshot` no longer treats the shared `ANTIGRAVITY_CONVERSATION_ID` as authoritative: `currentConversationId` is explicit-only, with `envConversationId` and `lastHookConversationId` exposed separately; hooks re-register on conversation switches.
 
 ## v0.4.1 Foolproof 1-Click Pairing & Link Management
 

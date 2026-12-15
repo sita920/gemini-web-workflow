@@ -848,7 +848,11 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         await poll();
       } catch (error) {
         if (isConflictError(error)) {
-          showConflict(`此网页已绑定「${conflictTitle(error)}」，确认改绑到该 AGY 对话？`, () => pairQuick(agyConversationId, title, true));
+          const side = String(error?.data?.conflictSide || "");
+          const message = side === "agy"
+            ? `该 AGY 对话已绑定「${conflictTitle(error)}」，请选择其他未绑定的 AGY 对话或确认改绑`
+            : `此网页已绑定「${conflictTitle(error)}」，确认改绑到该 AGY 对话？`;
+          showConflict(message, () => pairQuick(agyConversationId, title, true));
           return;
         }
         state.error = error?.message || String(error);
@@ -978,7 +982,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         return !Number.isFinite(seen) || now - seen < 20000;
       });
       $("pair-agy-list").innerHTML = agySessions.length
-        ? `<div class="muted" style="margin-top:4px">在线未绑定 AGY 对话</div>${agySessions.slice(0, 4).map((session) => {
+        ? `<div class="muted" style="margin-top:4px">在线未绑定 AGY 对话</div>${agySessions.slice(0, 6).map((session) => {
             const name = String(session?.title || session?.project || String(session?.conversationId || "").slice(0, 8) || "AGY对话");
             return `<div class="pair-item"><span class="pair-name">${esc(name)}</span><button class="primary" data-action="pair-quick" data-conv="${esc(session?.conversationId || "")}" data-title="${esc(session?.title || "")}">一键联通</button></div>`;
           }).join("")}`

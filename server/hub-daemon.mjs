@@ -9,11 +9,14 @@ import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, renderRecei
 import { isRateLimitText } from './quota.mjs';
 import { maybeSyncAgyReduxQuota } from './agy-quota-reader.mjs';
 
-const VERSION = '0.4.1';
+const VERSION = '0.4.2';
 const WEB_PRESENCE_TTL_MS = 20_000;
 const AGY_PRESENCE_TTL_MS = 30_000;
 const PAIR_TTL_MS = 120_000;
 const MAX_PENDING_PAIRS = 10;
+const LS_CONVERSATIONS_TTL_MS = 10_000;
+const MAX_RECENT_AGY_SESSIONS = 30;
+const MAX_PRESENCE_AGY_SESSIONS = 25;
 const BRIDGE_RUNTIME = join(
   process.env.LOCALAPPDATA || join(process.env.USERPROFILE || '', 'AppData', 'Local'),
   'GeminiBridge',
@@ -166,6 +169,8 @@ export function createHubServer(options = {}) {
   const webPresence = new Map();
   const agyPresence = new Map();
   const pendingPairs = new Map();
+  let lsConversationsCache = { at: 0, list: [] };
+  const recentAgySessions = new Map();
 
   function prunePresence(now = Date.now()) {
     for (const [key, entry] of webPresence) {
@@ -190,6 +195,28 @@ export function createHubServer(options = {}) {
     return entry;
   }
 
+  function rememberAgySession(entry = {}) {
+    const id = String(entry.conversationId || '').trim();
+    if (!id) return null;
+    const previous = recentAgySessions.get(id) || {};
+    const next = {
+      conversationId: id,
+      title: sanitizePresenceTitle(entry.title || previous.title || ''),
+      project: sanitizePresenceTitle(entry.project || previous.project || ''),
+      runState: String(entry.runState || previous.runState || ''),
+      updatedAt: entry.updatedAt || previous.updatedAt || '',
+      lastSeenAt: Number(entry.lastSeenAt || previous.lastSeenAt || Date.now()),
+    };
+    recentAgySessions.delete(id);
+    recentAgySessions.set(id, next);
+    while (recentAgySessions.size > MAX_RECENT_AGY_SESSIONS) {
+      const oldest = recentAgySessions.keys().next().value;
+      if (!oldest) break;
+      recentAgySessions.delete(oldest);
+    }
+    return next;
+  }
+
   function upsertAgyPresence(conversationId, title = '', project = '', now = Date.now()) {
     const id = String(conversationId || '').trim();
     if (!id) return null;
@@ -200,7 +227,23 @@ export function createHubServer(options = {}) {
       lastSeenAt: now,
     };
     agyPresence.set(id, entry);
+    rememberAgySession(entry);
     return entry;
+  }
+
+  async function refreshLsConversations(force = false) {
+    if (!force && Date.now() - lsConversationsCache.at < LS_CONVERSATIONS_TTL_MS) {
+      return lsConversationsCache.list;
+    }
+    try {
+      const result = await agyClient.listConversations({ pageSize: 25 });
+      if (result?.ok && Array.isArray(result.conversations)) {
+        lsConversationsCache = { at: Date.now(), list: result.conversations };
+      }
+    } catch {
+      // Keep the last successful snapshot when the LS is transiently unavailable.
+    }
+    return lsConversationsCache.list;
   }
 
   function buildPresenceSnapshot() {
@@ -217,7 +260,25 @@ export function createHubServer(options = {}) {
         };
       })
       .sort((left, right) => Number(right.lastSeenAt) - Number(left.lastSeenAt));
-    const agySessions = [...agyPresence.values()]
+
+    const merged = new Map();
+    const mergeAgyEntry = (entry, { preferTitle = false } = {}) => {
+      const id = String(entry?.conversationId || '').trim();
+      if (!id) return;
+      const current = merged.get(id) || { conversationId: id, title: '', project: '', runState: '', updatedAt: '', lastSeenAt: 0 };
+      const title = sanitizePresenceTitle(entry.title);
+      if (title && (preferTitle || !current.title)) current.title = title;
+      if (entry.project) current.project = sanitizePresenceTitle(entry.project);
+      if (entry.runState) current.runState = String(entry.runState);
+      if (entry.updatedAt) current.updatedAt = entry.updatedAt;
+      if (entry.lastSeenAt) current.lastSeenAt = Math.max(Number(current.lastSeenAt) || 0, Number(entry.lastSeenAt) || 0);
+      merged.set(id, current);
+    };
+    for (const entry of recentAgySessions.values()) mergeAgyEntry(entry);
+    for (const entry of agyPresence.values()) mergeAgyEntry(entry);
+    for (const entry of lsConversationsCache.list) mergeAgyEntry(entry, { preferTitle: true });
+
+    const agySessions = [...merged.values()]
       .map((entry) => {
         const bound = threads.find((thread) => thread.agyConversationId === entry.conversationId);
         return {
@@ -226,7 +287,12 @@ export function createHubServer(options = {}) {
           boundThreadTitle: bound?.displayName || bound?.title || null,
         };
       })
-      .sort((left, right) => Number(right.lastSeenAt) - Number(left.lastSeenAt));
+      .sort((left, right) => {
+        const leftTime = Date.parse(left.updatedAt || '') || Number(left.lastSeenAt) || 0;
+        const rightTime = Date.parse(right.updatedAt || '') || Number(right.lastSeenAt) || 0;
+        return rightTime - leftTime;
+      })
+      .slice(0, MAX_PRESENCE_AGY_SESSIONS);
     return { webTabs, agySessions };
   }
 
@@ -361,6 +427,8 @@ export function createHubServer(options = {}) {
           url.searchParams.get('agyProject') || '',
         );
       }
+      const refreshConversations = ['1', 'true', 'yes'].includes(String(url.searchParams.get('refreshConversations') || '').toLowerCase());
+      await refreshLsConversations(refreshConversations);
       const snapshot = store.snapshot({
         view: url.searchParams.get('view') || '',
         to: url.searchParams.get('to') || 'agy',
@@ -466,12 +534,18 @@ export function createHubServer(options = {}) {
       }
       runtimeCsrfToken = String(body.csrfToken || '');
       const csrfHash = runtimeCsrfToken ? createHash('sha256').update(runtimeCsrfToken).digest('hex').slice(0, 16) : '';
+      const previousRegistration = store.getLsRegistration();
       const registration = store.registerLs({
         lsAddress: body.lsAddress,
         csrfHash,
         hubPid: process.pid,
         conversationId: body.conversationId,
       });
+      if (!previousRegistration
+        || previousRegistration.lsAddress !== registration.lsAddress
+        || previousRegistration.csrfHash !== registration.csrfHash) {
+        lsConversationsCache.at = 0;
+      }
       if (body.conversationId) {
         upsertAgyPresence(
           body.conversationId,

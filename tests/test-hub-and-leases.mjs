@@ -152,7 +152,18 @@ assert.equal(normalizeWebChatPath('https://gemini.google.com/app/abc/?tab=chat#l
 assert.equal(normalizeWebChatPath('https://gemini.google.com/'), '');
 
 const store = new WorkflowStore({ dataDir, bridgeMemoryDir: bridgeDir, agySnapshotPath: join(root, 'no-agy-snapshot.json') });
-const server = createHubServer({ store, token: TOKEN });
+let mockConversations = [];
+let mockListCalls = 0;
+const mockAgyClient = {
+  async listConversations() {
+    mockListCalls += 1;
+    return { ok: true, conversations: mockConversations };
+  },
+  async createConversation() {
+    return { ok: false, error: 'mock LS does not create conversations' };
+  },
+};
+const server = createHubServer({ store, token: TOKEN, agyClient: mockAgyClient });
 await new Promise((resolvePromise, reject) => {
   server.once('error', reject);
   server.listen(0, '127.0.0.1', resolvePromise);
@@ -906,6 +917,41 @@ try {
   assert.equal(heartbeatAgy.status, 200);
   assert.ok(heartbeatAgy.json.presence.agySessions.some((entry) => entry.conversationId === 'conv-heartbeat'));
   assert.equal((await api('/api/presence/heartbeat', { method: 'POST', body: { side: 'web', webChatPath: '/' } })).status, 400);
+
+  mockConversations = [
+    { conversationId: 'conv-multi-b', title: 'Live Multi B', runState: 'idle', updatedAt: '2026-12-15T12:20:00.000Z' },
+    { conversationId: 'conv-live-new', title: 'Live New', runState: 'running', updatedAt: '2026-12-15T12:21:00.000Z' },
+    { conversationId: 'conv-heartbeat', title: 'Live Heartbeat', runState: 'idle', updatedAt: '2026-12-15T12:19:00.000Z' },
+  ];
+  mockListCalls = 0;
+  const discovered = await api('/api/state?refreshConversations=1');
+  assert.equal(discovered.status, 200);
+  const discoveredById = new Map(discovered.json.presence.agySessions.map((entry) => [entry.conversationId, entry]));
+  assert.equal(discoveredById.get('conv-multi-b').title, 'Live Multi B');
+  assert.equal(discoveredById.get('conv-multi-b').boundThreadId, convAThreadId);
+  assert.equal(discoveredById.get('conv-multi-b').boundThreadTitle, 'multi-a');
+  assert.equal(discoveredById.get('conv-live-new').title, 'Live New');
+  assert.equal(discoveredById.get('conv-live-new').runState, 'running');
+  assert.equal(discoveredById.get('conv-live-new').boundThreadId, null);
+  assert.equal(discoveredById.get('conv-heartbeat').title, 'Live Heartbeat');
+  assert.equal(mockListCalls, 1);
+  const cachedDiscovery = await api('/api/state?view=compact&to=web');
+  assert.equal(cachedDiscovery.status, 200);
+  assert.equal(mockListCalls, 1, '10s conversation cache should avoid a second LS query');
+
+  const windowA = await api('/api/pair/quick', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-window-a', webChatPath: '/app/window-a', title: 'Window A' },
+  });
+  const windowB = await api('/api/pair/quick', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-window-b', webChatPath: '/app/window-b', title: 'Window B' },
+  });
+  assert.equal(windowA.status, 201);
+  assert.equal(windowB.status, 201);
+  assert.notEqual(windowA.json.thread.id, windowB.json.thread.id);
+  assert.equal(windowA.json.thread.agyConversationId, 'conv-window-a');
+  assert.equal(windowB.json.thread.agyConversationId, 'conv-window-b');
 
   const renamed = await api('/api/threads/rename', {
     method: 'POST',

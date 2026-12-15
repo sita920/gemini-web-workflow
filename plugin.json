@@ -1,8 +1,8 @@
 {
   "name": "gemini-web-workflow",
   "displayName": "Gemini Web Workflow",
-  "version": "0.4.1",
-  "description": "Bilateral Gemini Web + Antigravity workflow with foolproof 1-click pairing, live presence, 409 anti-overwrite guards, link rename/delete, capability-driven boundaries, and secure local MCP tools.",
+  "version": "0.4.2",
+  "description": "Bilateral Gemini Web + Antigravity workflow with live AGY conversation discovery, per-window pairing, 409 anti-overwrite guards, link rename/delete, capability-driven boundaries, and secure local MCP tools.",
   "keywords": [
     "gemini",
     "antigravity",

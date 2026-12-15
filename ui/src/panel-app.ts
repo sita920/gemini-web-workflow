@@ -55,6 +55,8 @@ interface PresenceAgySession {
   conversationId: string;
   title?: string;
   project?: string;
+  runState?: string;
+  updatedAt?: string | number;
   lastSeenAt?: string | number;
   boundThreadId?: string | null;
   boundThreadTitle?: string | null;
@@ -135,6 +137,8 @@ interface Snapshot {
   activeLeases: LeaseInfo[];
   recentMessages: MessageInfo[];
   currentConversationId: string | null;
+  lastHookConversationId?: string | null;
+  envConversationId?: string | null;
   view?: string;
   routing?: RoutingInfo;
   presence?: { webTabs?: PresenceWebTab[]; agySessions?: PresenceAgySession[] };
@@ -146,6 +150,7 @@ type ToolResult = {
   error?: string;
   status?: number;
   conflict?: boolean;
+  conflictSide?: "agy" | "web" | string;
   existingThreadId?: string;
   existingThreadTitle?: string;
   deletedThreadId?: string;
@@ -243,6 +248,8 @@ const state = {
   snapshot: null as Snapshot | null,
   selectedThreadId: "",
   panelConversationId: "",
+  selectedAgyConvId: "",
+  userPickedAgyConv: false,
   showPairing: false,
   showRename: false,
   showDelete: false,
@@ -291,8 +298,27 @@ function hostConversationId(): string {
   return (candidates.find((v) => typeof v === "string" && v.trim()) as string | undefined) ?? "";
 }
 
+function exactConversationId(): string {
+  return text(hostConversationId() || state.panelConversationId).trim();
+}
+
+function activeAgyConversationId(): string {
+  const exact = exactConversationId();
+  if (exact) return exact;
+  if (state.userPickedAgyConv && state.selectedAgyConvId) return state.selectedAgyConvId;
+  const sessions = state.snapshot?.presence?.agySessions ?? [];
+  const lastHook = text(state.snapshot?.lastHookConversationId).trim();
+  const hookSession = lastHook ? sessions.find((s) => text(s.conversationId) === lastHook) : null;
+  if (hookSession && !hookSession.boundThreadId) return lastHook;
+  const unbound = sessions
+    .filter((s) => !s.boundThreadId && text(s.conversationId))
+    .sort((a, b) => toMillis(b.updatedAt ?? b.lastSeenAt) - toMillis(a.updatedAt ?? a.lastSeenAt));
+  if (unbound.length) return unbound[0].conversationId;
+  return lastHook || text(sessions[0]?.conversationId);
+}
+
 function currentConversationId(): string {
-  return text(hostConversationId() || state.panelConversationId || state.snapshot?.currentConversationId).trim();
+  return activeAgyConversationId();
 }
 
 function displayNameOf(thread: ThreadInfo | null | undefined): string {
@@ -320,7 +346,12 @@ function showConflict(message: string, retry: () => void): void {
 
 function conflictMessage(result: ToolResult | null): string {
   const existing = text(result?.existingThreadTitle || (result?.thread as Record<string, unknown> | undefined)?.displayName);
-  return existing ? `该网页已连「${existing}」，确认改绑到本对话？` : "该网页已连其他链接，确认改绑到本对话？";
+  if (text(result?.conflictSide) === "agy") {
+    return `所选 AGY 对话已连到「${existing || "其他链接"}」。请在上方「目标 AGY 对话」切换为其他未绑定对话，或点此强制改绑。`;
+  }
+  return existing
+    ? `该 Gemini 网页已连到「${existing}」，确认改绑到当前选中的 AGY 对话吗？`
+    : "该 Gemini 网页已连到其他链接，确认改绑到当前选中的 AGY 对话吗？";
 }
 
 function detectSurface(): Surface {
@@ -634,6 +665,33 @@ function renderThreads(): void {
   noteBtn.title = !state.connected ? "未连接宿主" : !thread ? "请先选择线程" : "发送便签给 Web Gemini";
 }
 
+function renderAgyConvPicker(): void {
+  const select = $<HTMLSelectElement>("agy-conv-select");
+  const sessions = state.snapshot?.presence?.agySessions ?? [];
+  const active = activeAgyConversationId();
+  const options = sessions.map((session) => {
+    const title = text(session.title || session.project || text(session.conversationId).slice(0, 8)) || "AGY 对话";
+    const status = session.boundThreadId
+      ? `🔒 已连「${text(session.boundThreadTitle) || "其他链接"}」`
+      : "🟢 未绑定";
+    return `<option value="${esc(session.conversationId)}">${esc(`${status} · ${title}`)}</option>`;
+  });
+  if (active && !sessions.some((s) => text(s.conversationId) === active)) {
+    options.push(`<option value="${esc(active)}">🟡 当前对话 · ${esc(active.slice(0, 12))}</option>`);
+  }
+  const html = options.length
+    ? options.join("")
+    : `<option value="">暂无在线对话（在目标 AGY 窗口发一句消息后点刷新）</option>`;
+  if (select.dataset.sig !== html) {
+    select.innerHTML = html;
+    select.dataset.sig = html;
+  }
+  select.value = active;
+  select.disabled = !options.length;
+  const refreshBtn = $<HTMLButtonElement>("btn-refresh-convs");
+  refreshBtn.disabled = !state.connected;
+}
+
 function renderHero(): void {
   const linked = linkedThread();
   const hero = $("conn-hero");
@@ -789,7 +847,7 @@ function canDeliver(): { ok: boolean; reason: string } {
   if (!state.connected) return { ok: false, reason: "未连接宿主" };
   if (state.surface !== "aux_pane") return { ok: false, reason: "全局视图没有归属对话，请在 AUX_PANE 中投递" };
   if (!hostCaps()?.message) return { ok: false, reason: "宿主未授予 ui/message 能力" };
-  if (!text(state.snapshot?.currentConversationId).trim()) return { ok: false, reason: "当前视图尚未绑定对话" };
+  if (!activeAgyConversationId()) return { ok: false, reason: "当前视图尚未绑定对话" };
   return { ok: true, reason: "" };
 }
 
@@ -918,6 +976,7 @@ function renderBanner(): void {
 function renderAll(): void {
   renderEmergency();
   syncSettingsUI();
+  renderAgyConvPicker();
   renderThreads();
   renderHero();
   renderPairing();
@@ -947,10 +1006,7 @@ function normalizeSnapshot(raw: unknown): Snapshot | null {
     text(
       hostConversationId()
       || state.panelConversationId
-      || data.currentConversationId
-      || data.conversationId
-      || data.lastHookConversationId
-      || (data.lsRegistration as Record<string, unknown> | undefined)?.conversationId,
+      || data.currentConversationId,
     ).trim() || null;
 
   const threads = (Array.isArray(data.threads) ? data.threads : [])
@@ -1036,6 +1092,8 @@ function normalizeSnapshot(raw: unknown): Snapshot | null {
         }
       : { webTabs: [], agySessions: [] },
     pendingPairs: Array.isArray(data.pendingPairs) ? (data.pendingPairs as PendingPair[]) : [],
+    lastHookConversationId: text(data.lastHookConversationId) || null,
+    envConversationId: text(data.envConversationId) || null,
   };
 }
 
@@ -1095,20 +1153,16 @@ function applySnapshot(raw: unknown): void {
   void maybeAutoDeliver();
 }
 
-async function refresh(manual = false): Promise<void> {
+async function refresh(forceRefresh = false): Promise<void> {
   if (!state.connected || state.polling) return;
   state.polling = true;
   $<HTMLButtonElement>("btn-refresh").disabled = true;
   try {
     if (!hostCaps()?.serverTools) throw new Error("宿主未启用 serverTools 能力");
-    const agyConversationId = currentConversationId();
-    const linked = linkedThread();
+    const exact = exactConversationId();
     const snapshotArgs: Record<string, unknown> = {};
-    if (agyConversationId) snapshotArgs.agyConversationId = agyConversationId;
-    if (linked) {
-      snapshotArgs.agyTitle = displayNameOf(linked);
-      if (linked.project) snapshotArgs.agyProject = linked.project;
-    }
+    if (exact) snapshotArgs.agyConversationId = exact;
+    if (forceRefresh) snapshotArgs.refreshConversations = true;
     const result = await app.callServerTool({ name: "app_get_snapshot", arguments: snapshotArgs });
     if (result.isError) throw new Error(text(result.content?.[0]?.text) || "app_get_snapshot 返回错误");
     const snapshot = result.structuredContent as Snapshot | undefined;
@@ -1117,7 +1171,7 @@ async function refresh(manual = false): Promise<void> {
   } catch (error) {
     state.lastSyncError = failMessage(error);
     renderBanner();
-    if (manual) toast(`同步失败：${state.lastSyncError}`, true);
+    if (forceRefresh) toast(`同步失败：${state.lastSyncError}`, true);
   } finally {
     state.polling = false;
     $<HTMLButtonElement>("btn-refresh").disabled = false;
@@ -1571,6 +1625,25 @@ function bindEvents(): void {
     state.showPairing = true;
     renderPairing();
   });
+  $("btn-show-pair-top").addEventListener("click", () => {
+    state.showPairing = true;
+    renderAgyConvPicker();
+    renderPairing();
+  });
+  $("agy-conv-select").addEventListener("change", (event) => {
+    const value = (event.target as HTMLSelectElement).value;
+    state.selectedAgyConvId = value;
+    state.userPickedAgyConv = true;
+    const session = (state.snapshot?.presence?.agySessions ?? []).find((s) => text(s.conversationId) === value);
+    if (session?.boundThreadId) {
+      state.selectedThreadId = session.boundThreadId;
+      state.showPairing = false;
+    } else {
+      state.showPairing = true;
+    }
+    renderAll();
+  });
+  $("btn-refresh-convs").addEventListener("click", () => void refresh(true));
   $("btn-hero-rename-save").addEventListener("click", () =>
     void renameThread(linkedThread(), $<HTMLInputElement>("hero-rename-input").value));
   $("btn-hero-rename-cancel").addEventListener("click", () => {

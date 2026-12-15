@@ -317,6 +317,7 @@ try {
   assert.equal(sendTool.inputSchema.properties.payloadJson.type, 'string');
   const appTool = listed.tools.find((tool) => tool.name === 'app_get_snapshot');
   assert.deepEqual(appTool._meta.ui.visibility, ['app']);
+  assert.equal(appTool.inputSchema.properties.refreshConversations.type, 'boolean');
   const linkTool = listed.tools.find((tool) => tool.name === 'workflow_link_session');
   assert.equal(linkTool.inputSchema.properties.createNew.type, 'boolean');
   assert.equal(linkTool.inputSchema.properties.projectRoot.type, 'string');
@@ -528,6 +529,10 @@ try {
   assert.match(resource.contents[0].text, /Gemini Web Workflow/);
   assert.ok(resource.contents[0].text.length > 100_000, 'resources/read must return the real bundled panel (>100KB)');
 
+  const anonymousSnapshot = await rpc.request('tools/call', { name: 'app_get_snapshot', arguments: {} });
+  assert.equal(anonymousSnapshot.structuredContent.currentConversationId, null);
+  assert.equal(anonymousSnapshot.structuredContent.envConversationId, 'conv-host-mcp');
+  assert.equal(anonymousSnapshot.structuredContent.lastHookConversationId, 'conv-unlinked');
   const snapshot = await rpc.request('tools/call', {
     name: 'app_get_snapshot',
     arguments: { agyConversationId: 'conv-snapshot-live', agyTitle: 'Snapshot AGY', agyProject: 'snap-project' },
@@ -535,13 +540,32 @@ try {
   assert.equal(snapshot.structuredContent.hubOnline, true);
   assert.ok(snapshot.structuredContent.hubPort > 0);
   assert.ok(snapshot.structuredContent.threads.some((thread) => thread.threadId === threadId));
-  assert.equal(snapshot.structuredContent.currentConversationId, 'conv-host-mcp');
+  assert.equal(snapshot.structuredContent.currentConversationId, 'conv-snapshot-live');
+  assert.equal(snapshot.structuredContent.envConversationId, 'conv-host-mcp');
   assert.equal(snapshot.structuredContent.lastHookConversationId, 'conv-unlinked');
   assert.equal(snapshot.structuredContent.lsRegistration.conversationId, 'conv-unlinked');
   const liveAgy = snapshot.structuredContent.presence.agySessions.find((entry) => entry.conversationId === 'conv-snapshot-live');
   assert.ok(liveAgy);
   assert.equal(liveAgy.title, 'Snapshot AGY');
   assert.equal(liveAgy.project, 'snap-project');
+  const metaSnapshot = await rpc.request('tools/call', {
+    name: 'app_get_snapshot',
+    arguments: {},
+    _meta: { conversationId: 'conv-meta-panel' },
+  });
+  assert.equal(metaSnapshot.structuredContent.currentConversationId, 'conv-meta-panel');
+  await runHook(
+    { conversationId: 'conv-hook-1', artifactDirectoryPath: root },
+    { ANTIGRAVITY_LS_ADDRESS: 'http://127.0.0.1:59999', ANTIGRAVITY_CSRF_TOKEN: changedCsrf },
+  );
+  const switchedState = await api('/api/state');
+  assert.equal(switchedState.json.lsRegistration.conversationId, 'conv-hook-1');
+  const switchedUpdated = switchedState.json.lsRegistration.updatedAt;
+  await runHook(
+    { conversationId: 'conv-hook-1', artifactDirectoryPath: root },
+    { ANTIGRAVITY_LS_ADDRESS: 'http://127.0.0.1:59999', ANTIGRAVITY_CSRF_TOKEN: changedCsrf },
+  );
+  assert.equal((await api('/api/state')).json.lsRegistration.updatedAt, switchedUpdated);
   const leaseId = snapshot.structuredContent.activeLeases[0]?.leaseId;
   assert.ok(leaseId);
 

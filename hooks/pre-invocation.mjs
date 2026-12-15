@@ -53,9 +53,11 @@ async function syncLsRegistration(state, conversationId) {
     const runtime = JSON.parse(readFileSync(RUNTIME_FILE, 'utf-8'));
     const csrfHash = createHash('sha256').update(csrfToken).digest('hex').slice(0, 16);
     const registration = state?.lsRegistration;
+    const effectiveConversationId = String(conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
     if (registration?.lsAddress === lsAddress
       && registration?.csrfHash === csrfHash
-      && Number(registration?.hubPid) === Number(runtime?.pid)) return;
+      && Number(registration?.hubPid) === Number(runtime?.pid)
+      && String(registration?.conversationId || '') === effectiveConversationId) return;
     const port = Number(runtime?.port);
     if (!Number.isInteger(port) || port < 1 || port > 65535 || !runtime?.token) return;
     await fetch(`http://127.0.0.1:${port}/api/agy/register-ls`, {
@@ -64,7 +66,7 @@ async function syncLsRegistration(state, conversationId) {
         'Content-Type': 'application/json',
         'X-Workflow-Token': String(runtime.token),
       },
-      body: JSON.stringify({ lsAddress, csrfToken, conversationId: conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '' }),
+      body: JSON.stringify({ lsAddress, csrfToken, conversationId: effectiveConversationId }),
       signal: AbortSignal.timeout(400),
     });
   } catch {

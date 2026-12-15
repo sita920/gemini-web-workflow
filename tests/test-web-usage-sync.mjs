@@ -17,7 +17,7 @@ const webMount = path.join(here, "..", "web-mount");
 const relaySource = readFileSync(path.join(webMount, "workflow_relay.js"), "utf8").replace(/export\s*\{\s*\}\s*;?\s*$/, "");
 const relayContext = {
   location: { pathname: "/app", hash: "" },
-  document: { readyState: "loading", addEventListener() {} },
+  document: { readyState: "loading", addEventListener() {}, title: "My Chat - Gemini", querySelectorAll: () => [] },
   sessionStorage: { getItem: () => null, setItem() {} },
   console,
   setTimeout,
@@ -28,6 +28,9 @@ vm.runInContext(relaySource, relayContext);
 
 const parse = relayContext.parseWebUsageText;
 assert.equal(typeof parse, "function", "parseWebUsageText must be exposed for tests");
+assert.equal(relayContext.getCurrentChatTitle(), "My Chat");
+relayContext.document.title = "Google Gemini";
+assert.equal(relayContext.getCurrentChatTitle(), "");
 
 const cases = [
   ["5小时 剩余 33%，每周 剩余 57%", 33, 57],
@@ -114,7 +117,7 @@ async function fetchMock(input, init = {}) {
     return {
       ok: true,
       status: 200,
-      json: async () => ({ port: 9999, token: "test-token" }),
+      json: async () => ({ port: 9999, token: "unit-test-token" }),
       text: async () => "",
     };
   }
