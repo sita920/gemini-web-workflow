@@ -251,6 +251,7 @@ const state = {
   selectedAgyConvId: "",
   userPickedAgyConv: false,
   showPairing: false,
+  manageExpanded: false,
   showRename: false,
   showDelete: false,
   heroRename: false,
@@ -695,8 +696,10 @@ function renderAgyConvPicker(): void {
 function renderHero(): void {
   const linked = linkedThread();
   const hero = $("conn-hero");
+  const drawer = $("conn-manage-drawer");
   if (!linked) {
     hero.hidden = true;
+    drawer.hidden = true;
     return;
   }
   const hasWeb = Boolean(text(linked.webChatPath).trim());
@@ -704,9 +707,21 @@ function renderHero(): void {
   hero.classList.toggle("partial", !hasWeb);
   $("hero-icon").textContent = hasWeb ? "🟢" : "🟡";
   $("hero-title").textContent = displayNameOf(linked);
-  $("hero-sub").textContent = hasWeb ? "双端已通 · 1:1 配对" : "仅连本对话，待连网页";
-  const pathEl = $("hero-path");
-  pathEl.textContent = text(linked.webChatPath) || "未绑定网页";
+  $("hero-sub").textContent = hasWeb ? "双端已通" : "待连网页";
+  const rawPath = text(linked.webChatPath);
+  let displayPath = rawPath || "未绑定网页";
+  try {
+    if (rawPath) displayPath = new URL(rawPath, "https://gemini.google.com").pathname;
+  } catch {
+    /* keep raw */
+  }
+  $("hero-path").textContent = displayPath;
+  const manageBtn = $<HTMLButtonElement>("btn-manage-conn");
+  $("manage-label").textContent = state.manageExpanded ? "收起管理 ▴" : "管理连接 ▾";
+  manageBtn.setAttribute("aria-expanded", String(state.manageExpanded));
+  const alertDot = $("manage-alert-dot");
+  alertDot.hidden = !(activePairs().length > 0 || state.pendingConflict);
+  drawer.hidden = !state.manageExpanded;
   const renameForm = $<HTMLElement>("hero-rename-form");
   renameForm.hidden = !state.heroRename;
   if (state.heroRename) {
@@ -722,7 +737,8 @@ function renderPairing(): void {
   const linked = linkedThread();
   const card = $("pair-card");
   const webPairs = activePairs().filter((p) => p.side === "web");
-  card.hidden = Boolean(linked) && !state.showPairing && !webPairs.length && !state.pendingConflict;
+  const fullyLinked = Boolean(linked && text(linked.webChatPath).trim());
+  card.hidden = fullyLinked && !state.showPairing && !webPairs.length && !state.pendingConflict;
 
   const banner = $("web-pending-banner");
   banner.hidden = webPairs.length === 0;
@@ -1261,6 +1277,8 @@ async function linkConversation(force = false): Promise<void> {
   }
   if (result) {
     adoptThread(result);
+    state.manageExpanded = false;
+    state.showPairing = false;
     toast("已联通当前对话");
     await refresh(true);
   }
@@ -1350,6 +1368,8 @@ async function createPair(force = false): Promise<void> {
   }
   if (result) {
     adoptThread(result);
+    state.manageExpanded = false;
+    state.showPairing = false;
     closeNewPairForm();
     toast("已创建配对");
     await refresh(true);
@@ -1392,6 +1412,8 @@ async function pairAccept(pairId: string, force = false): Promise<void> {
   }
   if (result) {
     adoptThread(result);
+    state.manageExpanded = false;
+    state.showPairing = false;
     toast("配对已接通");
     await refresh(true);
   }
@@ -1425,6 +1447,8 @@ async function pairQuick(webChatPath: string, title: string, force = false): Pro
   }
   if (result) {
     adoptThread(result);
+    state.manageExpanded = false;
+    state.showPairing = false;
     toast("已接通网页");
     await refresh(true);
   }
@@ -1627,8 +1651,14 @@ function bindEvents(): void {
   });
   $("btn-show-pair-top").addEventListener("click", () => {
     state.showPairing = true;
+    state.manageExpanded = false;
+    renderHero();
     renderAgyConvPicker();
     renderPairing();
+  });
+  $("btn-manage-conn").addEventListener("click", () => {
+    state.manageExpanded = !state.manageExpanded;
+    renderHero();
   });
   $("agy-conv-select").addEventListener("change", (event) => {
     const value = (event.target as HTMLSelectElement).value;
@@ -1639,6 +1669,7 @@ function bindEvents(): void {
       state.selectedThreadId = session.boundThreadId;
       state.showPairing = false;
     } else {
+      state.selectedThreadId = "";
       state.showPairing = true;
     }
     renderAll();
