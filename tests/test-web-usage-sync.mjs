@@ -48,7 +48,51 @@ assert.equal(parse(""), null);
 const withReset = parse("5小时 剩余 42%，每周 剩余 61%。5小时重置时间 2026-02-01T10:00:00Z");
 assert.ok(withReset);
 assert.equal(withReset.pct5h, 42);
+assert.equal(withReset.pctWeekly, 61);
 assert.equal(withReset.reset5hAt, "2026-02-01T10:00:00Z");
+
+// Real Gemini Web multi-line "用量限额" card layout + Chinese reset timestamps + bottom bar noise
+const fixedNow = new Date(2026, 11, 15, 14, 46, 0, 0).getTime();
+const realZhPage = [
+  "用量限额 PRO",
+  "方案的用量限额决定你在一段时间内可享受的 Gemini 用量。",
+  "刚刚更新",
+  "当前用量",
+  "已使用 56%",
+  "重置时间：16:04",
+  "每周限额",
+  "重置时间：12月18日2:04",
+  "已使用 47%",
+  "使用 AI Ultra，用量限额是原来的 5 倍",
+  "额外用量",
+  "已关闭 >",
+  "12K · 1%",
+].join("\n");
+const parsedZh = parse(realZhPage, fixedNow);
+assert.ok(parsedZh, "must parse real multi-line Gemini Web usage page");
+assert.equal(parsedZh.pct5h, 44);
+assert.equal(parsedZh.pctWeekly, 53);
+assert.equal(parsedZh.reset5hAt, new Date(2026, 11, 15, 16, 4, 0, 0).toISOString());
+assert.equal(parsedZh.resetWeeklyAt, new Date(2026, 11, 18, 2, 4, 0, 0).toISOString());
+
+// English multi-line layout
+const realEnPage = [
+  "Usage limits",
+  "Current usage",
+  "56% used",
+  "Resets at 4:04 PM",
+  "Weekly limit",
+  "Resets Dec 18, 2:04 AM",
+  "47% used",
+  "Extra usage",
+  "12K · 1%",
+].join("\n");
+const parsedEn = parse(realEnPage, fixedNow);
+assert.ok(parsedEn, "must parse English multi-line usage page");
+assert.equal(parsedEn.pct5h, 44);
+assert.equal(parsedEn.pctWeekly, 53);
+assert.equal(parsedEn.reset5hAt, new Date(2026, 11, 15, 16, 4, 0, 0).toISOString());
+assert.equal(parsedEn.resetWeeklyAt, new Date(2026, 11, 18, 2, 4, 0, 0).toISOString());
 
 /* ---------------------------------------------------- bridge op tests */
 

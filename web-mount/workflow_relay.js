@@ -12,35 +12,121 @@ const DEFAULT_SETTINGS = {
   leaseTtlMinutes: 30,
 };
 
-const USAGE_PATH_RE = /settings|usage|quota|plan|billing/i;
-const USAGE_KEYWORD_RE = /用量|额度|5\s*小时|每周|Usage|5[\s-]*hour|Weekly/i;
+const USAGE_PATH_RE = /settings|usage|quota|plan|billing|limits|subscriptions?/i;
+const USAGE_HEADING_RE = /用量限额|用量限額|用量设置|当前用量|每周限额|Usage\s+limits?|Current\s+usage|Weekly\s+limit/i;
+const USAGE_KEYWORD_RE = /用量|限额|限額|额度|當前用量|当前用量|5\s*小时|每周|本周|Usage|Current\s+usage|5[\s-]*hour|Weekly/i;
+const USAGE_RESET_RE = /重置|刷新|恢复|恢復|reset|refresh/i;
+const USAGE_BREAK_RE = /额外用量|額外用量|用量设置|用量設定|升级|升級|AI\s*Ultra|Extra\s+usage|Usage\s+settings|Upgrade/i;
+const USAGE_CONTEXT_NOISE_RE = /\b\d+(?:\.\d+)?\s*[kKmM]\s*[·•|/]\s*\d{1,3}(?:\.\d+)?\s*%/;
 const USAGE_SYNC_COOLDOWN_MS = 60000;
+const EN_MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
 
-function parseWebUsageText(text) {
+function adjustMeridiemHour(hour, meridiem) {
+  const tag = String(meridiem || "").trim().toLowerCase();
+  if ((tag === "pm" || tag === "下午") && hour < 12) return hour + 12;
+  if ((tag === "am" || tag === "上午") && hour === 12) return 0;
+  return hour;
+}
+
+function parseWebResetTime(segment, nowMs = Date.now()) {
+  const isoMatch = segment.match(/\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b/);
+  if (isoMatch && Number.isFinite(Date.parse(isoMatch[0]))) return isoMatch[0];
+  if (!USAGE_RESET_RE.test(segment)) return "";
+  const base = new Date(nowMs);
+  const zhDate = segment.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*(上午|下午|AM|PM)?\s*(\d{1,2}):(\d{2})/i);
+  if (zhDate) {
+    const month = Number(zhDate[1]);
+    const day = Number(zhDate[2]);
+    const hour = adjustMeridiemHour(Number(zhDate[4]), zhDate[3]);
+    const minute = Number(zhDate[5]);
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+      let candidate = new Date(base.getFullYear(), month - 1, day, hour, minute, 0, 0);
+      if (candidate.getTime() < nowMs - 180 * 86400_000) {
+        candidate = new Date(base.getFullYear() + 1, month - 1, day, hour, minute, 0, 0);
+      }
+      if (Number.isFinite(candidate.getTime())) return candidate.toISOString();
+    }
+  }
+  const enDate = segment.match(/\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?(?:,?\s*(?:at\s*)?(\d{1,2}):(\d{2})\s*(AM|PM)?)?/i);
+  if (enDate) {
+    const month = EN_MONTHS[enDate[1].slice(0, 3).toLowerCase()];
+    const day = Number(enDate[2]);
+    const year = enDate[3] ? Number(enDate[3]) : base.getFullYear();
+    const hour = enDate[4] !== undefined ? adjustMeridiemHour(Number(enDate[4]), enDate[6]) : 0;
+    const minute = enDate[5] !== undefined ? Number(enDate[5]) : 0;
+    if (month !== undefined && day >= 1 && day <= 31 && hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+      let candidate = new Date(year, month, day, hour, minute, 0, 0);
+      if (!enDate[3] && candidate.getTime() < nowMs - 180 * 86400_000) {
+        candidate = new Date(year + 1, month, day, hour, minute, 0, 0);
+      }
+      if (Number.isFinite(candidate.getTime())) return candidate.toISOString();
+    }
+  }
+  const timeOnly = segment.match(/(上午|下午)?\s*(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
+  if (timeOnly) {
+    const hour = adjustMeridiemHour(Number(timeOnly[2]), timeOnly[1] || timeOnly[4]);
+    const minute = Number(timeOnly[3]);
+    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+      let candidate = new Date(base.getFullYear(), base.getMonth(), base.getDate(), hour, minute, 0, 0);
+      if (candidate.getTime() <= nowMs - 60_000) {
+        candidate = new Date(candidate.getTime() + 86400_000);
+      }
+      if (Number.isFinite(candidate.getTime())) return candidate.toISOString();
+    }
+  }
+  return "";
+}
+
+function parseWebUsageText(text, nowMs = Date.now()) {
   const source = String(text || "");
   if (!source.trim()) return null;
-  const segments = source.split(/[\n\r,，;；|]+/).map((part) => part.trim()).filter(Boolean);
-  const dateRe = /\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b/;
+  const segments = source.split(/[\n\r，;；。|]+|,(?!\s*(?:at\s*)?\d{1,2}:\d{2}|\s*\d{4}\b)/i).map((part) => part.trim()).filter(Boolean);
   let pct5h = null;
   let pctWeekly = null;
   let reset5hAt = "";
   let resetWeeklyAt = "";
+  let activeWindow = null;
+  let linesSinceWindow = 0;
   for (const segment of segments) {
+    if (USAGE_BREAK_RE.test(segment)) {
+      activeWindow = null;
+      linesSinceWindow = 0;
+      continue;
+    }
     const lower = segment.toLowerCase();
-    let windowKind = null;
-    if (/(^|[^0-9])5\s*(?:小时|hours?|hrs?|h(?![a-z0-9]))/.test(lower) || /5[\s-]*hour/.test(lower)) windowKind = "h";
-    else if (/每周|每週|weekly|7\s*(?:天|days?)|week/.test(lower)) windowKind = "w";
-    if (!windowKind) continue;
-    const match = segment.match(/(\d{1,3}(?:\.\d+)?)\s*%/);
-    const dateMatch = segment.match(dateRe);
-    const resetAt = dateMatch && Number.isFinite(Date.parse(dateMatch[0])) ? dateMatch[0] : "";
+    let explicitWindow = null;
+    if (
+      /(^|[^0-9])5\s*(?:小时|小時|hours?|hrs?|h(?![a-z0-9]))/.test(lower)
+      || /5[\s-]*hour/.test(lower)
+      || /当前用量|當前用量|当前限额|current\s*(?:usage|limit)|session\s*(?:usage|limit)/i.test(segment)
+    ) {
+      explicitWindow = "h";
+    } else if (/每周|每週|本周限额|本週限額|周限额|週限額|weekly|7\s*(?:天|days?)|\bweek\b/.test(lower)) {
+      explicitWindow = "w";
+    }
+    if (explicitWindow) {
+      activeWindow = explicitWindow;
+      linesSinceWindow = 0;
+    } else if (activeWindow) {
+      linesSinceWindow += 1;
+      if (linesSinceWindow > 5) {
+        activeWindow = null;
+        continue;
+      }
+    } else {
+      continue;
+    }
+    const windowKind = activeWindow;
+    const resetAt = parseWebResetTime(segment, nowMs);
     if (windowKind === "h" && resetAt && !reset5hAt) reset5hAt = resetAt;
     if (windowKind === "w" && resetAt && !resetWeeklyAt) resetWeeklyAt = resetAt;
+    if (USAGE_CONTEXT_NOISE_RE.test(segment)) continue;
+    const match = segment.match(/(\d{1,3}(?:\.\d+)?)\s*%/);
     if (!match) continue;
     let pct = Number(match[1]);
     if (!Number.isFinite(pct) || pct < 0 || pct > 100) continue;
     const used = /(已用|已使用|使用率|used|consumed)/i.test(segment);
-    const remaining = /(剩余|可用|left|remaining|available)/i.test(segment);
+    const remaining = /(剩余|剩餘|可用|left|remaining|available)/i.test(segment);
     if (used && !remaining) pct = 100 - pct;
     pct = Math.round(Math.min(100, Math.max(0, pct)) * 10) / 10;
     if (windowKind === "h") {
@@ -368,13 +454,27 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
 
     function usageSurfaceText() {
       const path = `${location.pathname || ""}${location.hash || ""}`;
+      const mainEl = document.querySelector("main, [role='main']");
+      const mainVisible = mainEl && visible(mainEl) ? mainEl : null;
       if (USAGE_PATH_RE.test(path)) {
+        const mainText = mainVisible ? (mainVisible.innerText || mainVisible.textContent || "") : "";
+        if (USAGE_KEYWORD_RE.test(mainText)) return mainText;
         return document.body ? (document.body.innerText || document.body.textContent || "") : "";
       }
       const candidates = document.querySelectorAll('[role="dialog"], mat-dialog-container, [aria-modal="true"]');
       for (const element of candidates) {
         if (!visible(element)) continue;
         const text = element.innerText || element.textContent || "";
+        if (USAGE_KEYWORD_RE.test(text)) return text;
+      }
+      const headings = document.querySelectorAll('h1, h2, h3, [role="heading"]');
+      for (const heading of headings) {
+        if (!visible(heading)) continue;
+        if (heading.closest('message-content, model-response, user-query, .markdown, .conversation-container')) continue;
+        const hText = (heading.innerText || heading.textContent || "").trim();
+        if (!hText || hText.length > 60 || !USAGE_HEADING_RE.test(hText)) continue;
+        const container = mainVisible || heading.closest("section, article") || document.body;
+        const text = container ? (container.innerText || container.textContent || "") : "";
         if (USAGE_KEYWORD_RE.test(text)) return text;
       }
       return "";
@@ -398,7 +498,10 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         if (parsed.pctWeekly !== null) web.pctWeekly = parsed.pctWeekly;
         if (parsed.reset5hAt) web.reset5hAt = parsed.reset5hAt;
         if (parsed.resetWeeklyAt) web.resetWeeklyAt = parsed.resetWeeklyAt;
-        runtimeSend({ channel: WORKFLOW_CHANNEL, op: "calibrate_quota", web }).catch(() => {});
+        runtimeSend({ channel: WORKFLOW_CHANNEL, op: "calibrate_quota", web }).catch(() => {
+          state.lastUsageSig = "";
+          state.lastUsageSyncAt = 0;
+        });
       } catch {
         /* passive usage sync must never break the capsule */
       }
