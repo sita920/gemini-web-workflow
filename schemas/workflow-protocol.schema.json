@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sita920/gemini-web-workflow/schemas/workflow-protocol.schema.json",
+  "title": "Gemini Web Workflow Protocol Contract",
+  "type": "object",
+  "properties": {
+    "messageBudgets": {
+      "type": "object",
+      "required": ["normal", "report", "maxBodyChars", "receiptMaxChars"],
+      "properties": {
+        "normal": { "const": 500 },
+        "report": { "const": 1500 },
+        "maxBodyChars": { "const": 8000 },
+        "receiptMaxChars": { "const": 2400 }
+      },
+      "additionalProperties": false
+    },
+    "noReplyKinds": {
+      "type": "array",
+      "items": { "enum": ["fyi", "ack", "progress", "closed"] }
+    },
+    "settings": {
+      "type": "object",
+      "properties": {
+        "autoRelayEnabled": { "type": "boolean" },
+        "autoRelayMaxTurns": { "type": "integer", "minimum": 1, "maximum": 20 },
+        "autoRelayCooldownSec": { "type": "integer", "minimum": 0 },
+        "autoWakeAgyPane": { "type": "boolean" },
+        "defaultAgyModel": { "type": "string" },
+        "leaseTtlMinutes": { "type": "integer", "minimum": 1 },
+        "syncBridgeMemory": { "type": "boolean" },
+        "emergencyStopped": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

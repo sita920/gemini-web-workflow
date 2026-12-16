@@ -3,6 +3,26 @@ import { createHash } from 'node:crypto';
 export const MAX_MESSAGE_BODY_CHARS = 8000;
 export const RECEIPT_MAX_CHARS = 2400;
 export const DEFAULT_IDLE_MS = 2500;
+export const MESSAGE_BUDGETS = Object.freeze({ normal: 500, report: 1500 });
+export const REPORT_MESSAGE_KINDS = new Set(['task_report', 'review']);
+
+/**
+ * @typedef {{ bucket: 'normal'|'report', limit: number, actual: number, overBudget: boolean }} MessageBudgetResult
+ */
+
+/**
+ * Evaluate message length against protocol budgets (single source of truth
+ * replacing duplicated prose limits across AGENTS.md and SKILL.md files).
+ * @param {string} kind
+ * @param {string} body
+ * @returns {MessageBudgetResult}
+ */
+export function evaluateMessageBudget(kind, body) {
+  const bucket = REPORT_MESSAGE_KINDS.has(String(kind || '').toLowerCase()) ? 'report' : 'normal';
+  const limit = MESSAGE_BUDGETS[bucket];
+  const actual = String(body || '').length;
+  return { bucket, limit, actual, overBudget: actual > limit };
+}
 export const DEFAULT_WEB_SCOPE = '架构/调研/审阅 + 自估能力90%安全区内自闭环开发(文档/配置/可控改码与单测/常规commit与push，留~10%余量，禁派小活，改前check+claim_lease，重活交接附目标/验收/锚点)';
 export const DEFAULT_AGY_SCOPE = '仅接通用3问速判重活(多轮改建调排障/跨模块并行或重型回归/长驻服务重启与受限本地环境，遇误派小活可退回，改前claim_lease，完成complete_task释放)';
 export const DEFAULT_ROLE_CHARTER = 'Web:架构/调研/审阅+90%能力安全区内自闭环开发(文档/配置/可控改码与单测/常规commit与push,留~10%余量,禁派小活,改前占租约,重活交接附目标/验收/锚点)。AGY:仅接通用3问速判重活(多轮改建调排障/跨模块并行或重型回归/长驻服务重启与受限本地环境),遇误派小活可退回。双端错峰commit/push；额度仅作整包倾斜。≤500/≤1500字；禁终态/礼貌往返。';

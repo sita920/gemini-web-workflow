@@ -8,6 +8,7 @@ import {
   DEFAULT_AGY_SCOPE,
   DEFAULT_ROLE_CHARTER,
   CHARTER_HASH,
+  evaluateMessageBudget,
   inferNeedsReply,
   buildRoleBrief,
   renderReceipt,
@@ -801,8 +802,17 @@ export class WorkflowStore {
       this.recordWebBurn(now, false);
     }
     if (message.from === 'agy') this.recordAgyTaskBurn(now, false);
+    const budget = evaluateMessageBudget(kind, body);
     this.save();
-    this.event('message.sent', { messageId: message.id, threadId: message.threadId, from: message.from, to: message.to, kind: message.kind });
+    this.event('message.sent', {
+      messageId: message.id,
+      threadId: message.threadId,
+      from: message.from,
+      to: message.to,
+      kind: message.kind,
+      bodyChars: budget.actual,
+      overBudget: budget.overBudget,
+    });
     return message;
   }
 
