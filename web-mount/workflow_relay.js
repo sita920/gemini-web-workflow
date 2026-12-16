@@ -369,24 +369,56 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     return null;
   }
 
-  function loadBriefedPaths() {
+  const BRIEF_REMIND_TURNS = 15;
+  const BRIEF_REMIND_MS = 2 * 60 * 60 * 1000;
+
+  function loadBriefState(now = Date.now()) {
     try {
       const storage = briefStorage();
       const raw = storage ? storage.getItem(BRIEFED_PATHS_KEY) : null;
-      const list = raw ? JSON.parse(raw) : [];
-      return Array.isArray(list) ? list.filter((item) => typeof item === "string") : [];
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const migrated = {};
+        for (const key of parsed) {
+          if (typeof key === "string" && key) migrated[key] = { turns: 0, lastAt: now };
+        }
+        return migrated;
+      }
+      if (parsed && typeof parsed === "object") {
+        const clean = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          if (v && typeof v === "object") {
+            clean[k] = { turns: Number(v.turns) || 0, lastAt: Number(v.lastAt) || 0 };
+          }
+        }
+        return clean;
+      }
+      return {};
     } catch {
-      return [];
+      return {};
     }
   }
 
-  function saveBriefedPaths(paths) {
+  function saveBriefState(map) {
     try {
       const storage = briefStorage();
-      if (storage) storage.setItem(BRIEFED_PATHS_KEY, JSON.stringify([...paths]));
+      if (!storage) return;
+      const entries = Object.entries(map || {});
+      const trimmed = entries.length > 60
+        ? entries.sort((a, b) => (Number(a[1]?.lastAt) || 0) - (Number(b[1]?.lastAt) || 0)).slice(-30)
+        : entries;
+      storage.setItem(BRIEFED_PATHS_KEY, JSON.stringify(Object.fromEntries(trimmed)));
     } catch {
       /* storage unavailable */
     }
+  }
+
+  function shouldInjectWebBrief(entry, { now = Date.now(), maxTurns = BRIEF_REMIND_TURNS, maxAgeMs = BRIEF_REMIND_MS } = {}) {
+    if (!entry || typeof entry !== "object" || !Number(entry.lastAt)) return true;
+    if ((Number(entry.turns) || 0) >= maxTurns) return true;
+    if (now - Number(entry.lastAt) >= maxAgeMs) return true;
+    return false;
   }
 
   function toMs(value) {
@@ -596,7 +628,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       routing: null,
       webMountHash: "",
       loadedShellHash: "",
-      briefedPaths: new Set(loadBriefedPaths()),
+      briefedMap: loadBriefState(),
       lastUsageSyncAt: 0,
       lastUsageSig: "",
     };
@@ -686,17 +718,20 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       const line = String(state.relayPolicy?.charterLine || CHARTER_LINE).trim();
       if (!line) return "";
       const key = briefKey();
-      return state.briefedPaths.has(key) ? "" : `${line}\n`;
+      return shouldInjectWebBrief(state.briefedMap[key]) ? `${line}\n` : "";
     }
 
-    function markBriefed() {
+    function markBriefed(now = Date.now()) {
       const key = briefKey();
-      if (state.briefedPaths.has(key)) return;
-      state.briefedPaths.add(key);
-      if (state.briefedPaths.size > 60) {
-        state.briefedPaths = new Set([...state.briefedPaths].slice(-30));
-      }
-      saveBriefedPaths(state.briefedPaths);
+      state.briefedMap[key] = { turns: 0, lastAt: now };
+      saveBriefState(state.briefedMap);
+    }
+
+    function bumpBriefTurn(now = Date.now()) {
+      const key = briefKey();
+      const prev = state.briefedMap[key] || { turns: 0, lastAt: now };
+      state.briefedMap[key] = { turns: (Number(prev.turns) || 0) + 1, lastAt: Number(prev.lastAt) || now };
+      saveBriefState(state.briefedMap);
     }
 
     function insertReceipt(message, prebuiltText = "") {
@@ -1541,14 +1576,24 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       const composer = findComposer();
       if (!composer) return false;
       const raw = composerText(composer);
-      if (pageAlreadyBriefed(state.threadId)) {
-        markBriefed();
+      if (!raw.trim()) return false;
+      const now = Date.now();
+      const key = briefKey();
+      const entry = state.briefedMap[key];
+      if (!entry && pageAlreadyBriefed(state.threadId)) {
+        state.briefedMap[key] = { turns: 1, lastAt: now };
+        saveBriefState(state.briefedMap);
+        return false;
+      }
+      const needsBrief = shouldInjectWebBrief(entry, { now });
+      if (!needsBrief) {
+        bumpBriefTurn(now);
         return false;
       }
       const result = prependWebFirstTurnHeader(raw, {
         thread: state.thread,
         relayPolicy: state.relayPolicy,
-        alreadyBriefed: state.briefedPaths.has(briefKey()),
+        alreadyBriefed: false,
       });
       if (result.alreadyHasHeader) {
         markBriefed();
@@ -1620,7 +1665,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     const tid = String(thread.threadId || thread.id || "").trim();
     const agyId = String(thread.agyConversationId || "").trim();
     if (!tid || !agyId) return "";
-    return `[AGY已联·th:${tid} 默认Web直接自办，非明确重活勿派AGY]`;
+    return `[AGY已联·th:${tid} 常规Web自闭环；多轮改建调/重回归/重启受限环境派AGY，查路由调agy_workflow_status]`;
   }
 
   function prependWebFirstTurnHeader(rawText, { thread, relayPolicy, alreadyBriefed = false } = {}) {
@@ -1641,6 +1686,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
   globalThis.chooseThreadForPage = chooseThreadForPage;
   globalThis.buildWebFirstTurnHeader = buildWebFirstTurnHeader;
   globalThis.prependWebFirstTurnHeader = prependWebFirstTurnHeader;
+  globalThis.shouldInjectWebBrief = shouldInjectWebBrief;
   globalThis.createConnectionStability = () => {
     let connected = false;
     let disconnectStreak = 0;

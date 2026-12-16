@@ -475,8 +475,8 @@ const firstTurn = relayContext.prependWebFirstTurnHeader("帮我排查一个构�
   alreadyBriefed: false,
 });
 assert.equal(firstTurn.injected, true);
-assert.equal(firstTurn.text, "[AGY已联·th:th-live-1 默认Web直接自办，非明确重活勿派AGY]\n帮我排查一个构建问题");
-assert.ok(firstTurn.header.length <= 80, "first-turn header must stay compact");
+assert.equal(firstTurn.text, "[AGY已联·th:th-live-1 常规Web自闭环；多轮改建调/重回归/重启受限环境派AGY，查路由调agy_workflow_status]\n帮我排查一个构建问题");
+assert.ok(firstTurn.header.length <= 100, "first-turn header must stay compact");
 const secondTurn = relayContext.prependWebFirstTurnHeader("继续下一个任务", {
   thread: pairedActive,
   alreadyBriefed: true,
@@ -488,11 +488,17 @@ const completedTurn = relayContext.prependWebFirstTurnHeader("已完成线程不
   alreadyBriefed: false,
 });
 assert.equal(completedTurn.injected, false);
-const dupTurn = relayContext.prependWebFirstTurnHeader("[AGY已联·th:th-live-1 默认Web直接自办，非明确重活勿派AGY]\n原文", {
+const dupTurn = relayContext.prependWebFirstTurnHeader("[AGY已联·th:th-live-1 常规Web自闭环；多轮改建调/重回归/重启受限环境派AGY，查路由调agy_workflow_status]\n原文", {
   thread: pairedActive,
   alreadyBriefed: false,
 });
 assert.equal(dupTurn.injected, false);
 assert.equal(dupTurn.alreadyHasHeader, true);
+
+assert.equal(typeof relayContext.shouldInjectWebBrief, "function", "shouldInjectWebBrief must be exposed for tests");
+assert.equal(relayContext.shouldInjectWebBrief(undefined, { now: 1000 }), true, "first turn must inject");
+assert.equal(relayContext.shouldInjectWebBrief({ turns: 14, lastAt: 1000 }, { now: 2000 }), false, "under 15 turns and 2h must not inject");
+assert.equal(relayContext.shouldInjectWebBrief({ turns: 15, lastAt: 1000 }, { now: 2000 }), true, "at 15 turns must re-inject");
+assert.equal(relayContext.shouldInjectWebBrief({ turns: 1, lastAt: 1000 }, { now: 1000 + 2 * 60 * 60 * 1000 }), true, "after 2h must re-inject");
 
 console.log("✔ test-web-usage-sync: all assertions passed");
