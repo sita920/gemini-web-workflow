@@ -118,6 +118,215 @@ export function discoverCdpPort() {
   return 0;
 }
 
+const FOCUS_PROBE_EXPRESSION = 'document.hasFocus() ? 2 : (document.visibilityState === "visible" ? 1 : 0)';
+
+function emptyFocusedWindow() {
+  return { ok: false, focusedConversationId: null, panelConversationId: null, windowCount: 0, windows: [] };
+}
+
+function safeDecode(value) {
+  let current = String(value || '');
+  for (let index = 0; index < 2; index += 1) {
+    try {
+      const next = decodeURIComponent(current);
+      if (next === current) break;
+      current = next;
+    } catch {
+      break;
+    }
+  }
+  return current;
+}
+
+export function parseAgyConversationFromUrl(url) {
+  const raw = typeof url === 'string' ? url : '';
+  if (!raw || !/^https?:\/\//i.test(raw)) return null;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  const match = parsed.pathname.match(/\/c\/([0-9a-f]{8}-[0-9a-f-]{27,64}|[a-z0-9_-]{8,64})/i);
+  if (!match) return null;
+  const tab = safeDecode(parsed.searchParams.get('tab') || '');
+  return {
+    conversationId: match[1],
+    hasWorkflowPanel: tab.includes('mcp_app__gemini-web-workflow'),
+  };
+}
+
+export function cleanAgyWindowTitle(rawTitle, workspace = '') {
+  let title = String(rawTitle || '').replace(/\s+/g, ' ').trim();
+  const cleanWorkspace = String(workspace || '').replace(/\s+/g, ' ').trim();
+  for (let index = 0; index < 4; index += 1) {
+    let next = title;
+    next = next.replace(/\s+-\s+Antigravity(?:\s+IDE)?\s*$/i, '');
+    next = next.replace(/\s+-\s+Outside of Project\s*$/i, '');
+    if (cleanWorkspace) {
+      const escaped = cleanWorkspace.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      next = next.replace(new RegExp(`\\s+-\\s+${escaped}\\s*$`, 'i'), '');
+    }
+    if (next === title) break;
+    title = next;
+  }
+  return title.trim().slice(0, 80);
+}
+
+function evaluateFocusInTarget(wsUrl, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    let ws = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try { if (ws) ws.close(); } catch {}
+      resolve(value);
+    };
+    try {
+      ws = new WebSocket(wsUrl);
+      timer = setTimeout(() => finish(0), timeoutMs);
+      ws.addEventListener('open', () => {
+        try {
+          ws.send(JSON.stringify({
+            id: 1,
+            method: 'Runtime.evaluate',
+            params: { expression: FOCUS_PROBE_EXPRESSION, returnByValue: true, awaitPromise: false },
+          }));
+        } catch {
+          finish(0);
+        }
+      });
+      ws.addEventListener('message', (event) => {
+        try {
+          const message = JSON.parse(String(event.data));
+          if (message.id !== 1) return;
+          const score = Number(message.result?.result?.value);
+          finish(Number.isFinite(score) ? score : 0);
+        } catch {
+          finish(0);
+        }
+      });
+      ws.addEventListener('error', () => finish(0));
+      ws.addEventListener('close', () => { if (!settled) finish(0); });
+    } catch {
+      finish(0);
+    }
+  });
+}
+
+async function scoreFocusTarget(target, timeoutMs, options = {}) {
+  const hook = options.evalFocusImpl;
+  if (typeof hook !== 'function') {
+    if (!target.webSocketDebuggerUrl) return 0;
+    return evaluateFocusInTarget(target.webSocketDebuggerUrl, timeoutMs);
+  }
+  const tryCall = async (first) => {
+    try {
+      const value = await hook(first, timeoutMs);
+      const score = Number(value);
+      return Number.isFinite(score) ? score : null;
+    } catch {
+      return null;
+    }
+  };
+  let score = await tryCall(target.webSocketDebuggerUrl);
+  if (score === null) score = await tryCall(target);
+  return score ?? 0;
+}
+
+export async function readFocusedAgyWindow(options = {}) {
+  const fetchImpl = typeof options.fetchImpl === 'function' ? options.fetchImpl : fetch;
+  const timeoutMs = Math.max(50, Number(options.timeoutMs) || 600);
+  const port = Number(options.port) || discoverCdpPort(options);
+  if (!port) return emptyFocusedWindow();
+  let targets;
+  try {
+    const response = await fetchImpl(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!response?.ok) return emptyFocusedWindow();
+    targets = await response.json();
+  } catch {
+    return emptyFocusedWindow();
+  }
+  const pages = (Array.isArray(targets) ? targets : [])
+    .filter((target) => target?.type === 'page')
+    .map((target) => {
+      const parsed = parseAgyConversationFromUrl(target.url);
+      if (!parsed) return null;
+      let workspace = '';
+      try { workspace = new URL(target.url).searchParams.get('project') || ''; } catch {}
+      return {
+        ...parsed,
+        title: cleanAgyWindowTitle(target.title, workspace),
+        target,
+      };
+    })
+    .filter(Boolean);
+  if (!pages.length) return emptyFocusedWindow();
+  if (pages.length === 1) {
+    const page = pages[0];
+    return {
+      ok: true,
+      focusedConversationId: page.conversationId,
+      panelConversationId: page.hasWorkflowPanel ? page.conversationId : null,
+      windowCount: 1,
+      windows: [{
+        conversationId: page.conversationId,
+        title: page.title,
+        hasWorkflowPanel: page.hasWorkflowPanel,
+        focused: true,
+      }],
+    };
+  }
+  const scored = await Promise.all(pages.map(async (page) => ({
+    page,
+    score: page.target.webSocketDebuggerUrl || typeof options.evalFocusImpl === 'function'
+      ? await scoreFocusTarget(page.target, 400, options)
+      : 0,
+  })));
+  scored.sort((left, right) => {
+    if (right.score !== left.score) return right.score - left.score;
+    return Number(right.page.hasWorkflowPanel) - Number(left.page.hasWorkflowPanel);
+  });
+  const focused = scored[0]?.page || pages[0];
+  const panelPages = pages.filter((page) => page.hasWorkflowPanel);
+  const panelConversationId = focused.hasWorkflowPanel
+    ? focused.conversationId
+    : (panelPages.length === 1 ? panelPages[0].conversationId : null);
+  return {
+    ok: true,
+    focusedConversationId: focused.conversationId,
+    panelConversationId,
+    windowCount: pages.length,
+    windows: pages.map((page) => ({
+      conversationId: page.conversationId,
+      title: page.title,
+      hasWorkflowPanel: page.hasWorkflowPanel,
+      focused: page === focused,
+    })),
+  };
+}
+
+export function createFocusedWindowReader(options = {}) {
+  const ttlMs = Math.max(0, Number(options.ttlMs) || 1200);
+  const disabled = options.disableCdpWindowProbe === true || process.env.GWW_DISABLE_CDP_WINDOW === '1';
+  let cache = { at: 0, value: null };
+  return async function readFocusedWindow(force = false) {
+    if (disabled) return emptyFocusedWindow();
+    if (!force && cache.value && Date.now() - cache.at < ttlMs) return cache.value;
+    let value;
+    try {
+      value = await readFocusedAgyWindow(options);
+    } catch {
+      value = emptyFocusedWindow();
+    }
+    cache = { at: Date.now(), value };
+    return value;
+  };
+}
+
 const REDUX_QUOTA_EXPRESSION = `(() => {
   const isStore = (st) => { try { const s = st && st.getState && st.getState(); return !!(s && s.modelQuotaApi && s.modelQuotaApi.queries && typeof s.modelQuotaApi.queries === 'object'); } catch { return false; } };
   const storeFromProps = (props) => {

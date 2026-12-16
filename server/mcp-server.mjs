@@ -130,18 +130,36 @@ function extractRequestMeta(extra = {}, request = {}) {
   return { ...meta, ...paramsExtra, ...explicitExtra, conversationId };
 }
 
+function envConversationId() {
+  return String(process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
+}
+
+async function resolveHookConversationId(fallback = '') {
+  const envId = envConversationId();
+  if (envId) return envId;
+  const fallbackId = String(fallback || '').trim();
+  if (fallbackId) return fallbackId;
+  try {
+    const current = await hubFetch('/api/state?view=compact');
+    return String(current?.lsRegistration?.conversationId || current?.lastHookConversationId || '').trim();
+  } catch {
+    return '';
+  }
+}
+
 async function ensureEnvLsRegistered(state) {
   if (state?.lsRegistration?.hasCsrfToken) return false;
   const address = String(process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
   const csrfToken = String(process.env.ANTIGRAVITY_CSRF_TOKEN || process.env.ANTIGRAVITY_SERVER_CSRF_TOKEN || '').trim();
   if (!address || !csrfToken) return false;
+  const existingHookId = String(state?.lsRegistration?.conversationId || state?.lastHookConversationId || '').trim();
   try {
     await hubFetch('/api/agy/register-ls', {
       method: 'POST',
       body: {
         lsAddress: address,
         csrfToken,
-        conversationId: process.env.ANTIGRAVITY_CONVERSATION_ID || '',
+        conversationId: await resolveHookConversationId(existingHookId),
       },
     });
     return true;
@@ -560,13 +578,27 @@ const tools = [
         return query ? `/api/state?${query}` : '/api/state';
       };
       let state = await hubFetch(statePath());
+      const preservedHookId = String(state?.lsRegistration?.conversationId || state?.lastHookConversationId || '').trim();
       if (await ensureEnvLsRegistered(state)) {
         params.set('refreshConversations', '1');
         state = await hubFetch(statePath());
       }
+      const envId = envConversationId();
       state.currentConversationId = explicitConversationId || null;
-      state.envConversationId = process.env.ANTIGRAVITY_CONVERSATION_ID || null;
-      state.lastHookConversationId = state.lsRegistration?.conversationId || null;
+      state.envConversationId = envId || null;
+      const hookId = String(state.lsRegistration?.conversationId || '').trim();
+      state.lastHookConversationId = hookId || (envId ? '' : preservedHookId) || null;
+      state.focusedConversationId = String(state.focusedConversationId || '').trim() || null;
+      state.panelConversationId = String(state.panelConversationId || '').trim() || null;
+      state.cdpWindowCount = Number.isFinite(Number(state.cdpWindowCount)) ? Number(state.cdpWindowCount) : 0;
+      state.openWindows = (Array.isArray(state.openWindows) ? state.openWindows : [])
+        .map((entry) => ({
+          conversationId: String(entry?.conversationId || '').trim(),
+          title: String(entry?.title || ''),
+          hasWorkflowPanel: Boolean(entry?.hasWorkflowPanel),
+          focused: Boolean(entry?.focused),
+        }))
+        .filter((entry) => entry.conversationId);
       return toolResult(state, { text: 'Snapshot loaded.' });
     },
   },
@@ -983,7 +1015,7 @@ async function registerLsOnStartup() {
       body: {
         lsAddress: address,
         csrfToken: csrfToken || '',
-        conversationId: process.env.ANTIGRAVITY_CONVERSATION_ID || '',
+        conversationId: await resolveHookConversationId(),
       },
     });
   } catch {

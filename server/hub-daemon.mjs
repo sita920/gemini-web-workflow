@@ -7,7 +7,7 @@ import { WorkflowStore, PLUGIN_ROOT, resolveDataDir, publicThread, normalizeWebC
 import { createAgyClient } from './agy-client.mjs';
 import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, renderReceipt } from './protocol.mjs';
 import { isRateLimitText } from './quota.mjs';
-import { maybeSyncAgyReduxQuota } from './agy-quota-reader.mjs';
+import { maybeSyncAgyReduxQuota, createFocusedWindowReader } from './agy-quota-reader.mjs';
 
 const VERSION = '0.4.2';
 const WEB_PRESENCE_TTL_MS = 20_000;
@@ -174,6 +174,59 @@ export function createHubServer(options = {}) {
   const lsEndpoints = new Map();
   const recentAgySessions = new Map();
   const injectedAgyClient = options.agyClient || null;
+  const readFocusedWindow = typeof options.readFocusedWindow === 'function'
+    ? options.readFocusedWindow
+    : createFocusedWindowReader({ disableCdpWindowProbe: options.disableCdpWindowProbe === true });
+  let lastFocusedWindow = { ok: false, focusedConversationId: null, panelConversationId: null, windowCount: 0, windows: [] };
+
+  async function getFocusedWindow(force = false) {
+    let value = null;
+    try {
+      value = await new Promise((resolve) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          resolve(null);
+        }, 700);
+        Promise.resolve()
+          .then(() => readFocusedWindow(force === true))
+          .then((result) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(result);
+          }, () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(null);
+          });
+      });
+    } catch {
+      value = null;
+    }
+    const windows = Array.isArray(value?.windows)
+      ? value.windows
+        .map((entry) => ({
+          conversationId: String(entry?.conversationId || '').trim(),
+          title: String(entry?.title || ''),
+          hasWorkflowPanel: Boolean(entry?.hasWorkflowPanel),
+          focused: Boolean(entry?.focused),
+        }))
+        .filter((entry) => entry.conversationId)
+      : [];
+    const focusedConversationId = value?.focusedConversationId ? String(value.focusedConversationId) : null;
+    const panelConversationId = value?.panelConversationId ? String(value.panelConversationId) : null;
+    lastFocusedWindow = {
+      ok: Boolean(value?.ok),
+      focusedConversationId,
+      panelConversationId,
+      windowCount: Number.isFinite(Number(value?.windowCount)) ? Number(value.windowCount) : windows.length,
+      windows,
+    };
+    return lastFocusedWindow;
+  }
 
   function pruneLsEndpoints(now = Date.now()) {
     for (const [address, endpoint] of lsEndpoints) {
@@ -315,7 +368,7 @@ export function createHubServer(options = {}) {
     return lsConversationsCache.list;
   }
 
-  function buildPresenceSnapshot() {
+  function buildPresenceSnapshot(focusedWindow = lastFocusedWindow) {
     prunePresence();
     const threads = store.getThreads();
     const activeThreads = threads.filter(isActiveSlot);
@@ -347,16 +400,24 @@ export function createHubServer(options = {}) {
       if (entry.lastSeenAt) current.lastSeenAt = Math.max(Number(current.lastSeenAt) || 0, Number(entry.lastSeenAt) || 0);
       if (entry.lastHookAt) current.lastHookAt = Math.max(Number(current.lastHookAt) || 0, Number(entry.lastHookAt) || 0);
       if (entry.source && (preferTitle ? (newer || !current.source) : true)) current.source = String(entry.source);
+      if (entry.hasWorkflowPanel !== undefined) current.hasWorkflowPanel = Boolean(entry.hasWorkflowPanel);
       merged.set(id, current);
     };
     for (const entry of recentAgySessions.values()) mergeAgyEntry(entry);
     for (const entry of agyPresence.values()) mergeAgyEntry(entry);
     for (const entry of lsConversationsCache.list) mergeAgyEntry(entry, { preferTitle: true });
+    for (const entry of (focusedWindow?.windows || [])) mergeAgyEntry(entry, { preferTitle: true });
 
     const registration = store.getLsRegistration();
     const hookConversationId = String(registration?.conversationId || '').trim();
     const pinnedIds = new Set();
     if (hookConversationId) pinnedIds.add(hookConversationId);
+    const focusedConversationId = String(focusedWindow?.focusedConversationId || '').trim();
+    if (focusedConversationId) pinnedIds.add(focusedConversationId);
+    for (const entry of (focusedWindow?.windows || [])) {
+      const id = String(entry?.conversationId || '').trim();
+      if (id) pinnedIds.add(id);
+    }
     for (const thread of threads) {
       const boundId = String(thread.agyConversationId || '').trim();
       if (boundId) pinnedIds.add(boundId);
@@ -389,6 +450,8 @@ export function createHubServer(options = {}) {
       const bound = activeThreads.find((thread) => thread.agyConversationId === entry.conversationId);
       return {
         ...entry,
+        hasWorkflowPanel: Boolean(entry.hasWorkflowPanel),
+        focused: Boolean(focusedConversationId && entry.conversationId === focusedConversationId),
         boundThreadId: bound?.id || null,
         boundThreadTitle: bound?.displayName || bound?.title || null,
       };
@@ -531,6 +594,7 @@ export function createHubServer(options = {}) {
       }
       const refreshConversations = ['1', 'true', 'yes'].includes(String(url.searchParams.get('refreshConversations') || '').toLowerCase());
       await refreshLsConversations(refreshConversations);
+      const focusedWindow = await getFocusedWindow(refreshConversations);
       const snapshot = store.snapshot({
         view: url.searchParams.get('view') || '',
         to: url.searchParams.get('to') || 'agy',
@@ -546,7 +610,11 @@ export function createHubServer(options = {}) {
       const registration = store.getLsRegistration();
       snapshot.lastHookConversationId = String(registration?.conversationId || '').trim() || null;
       snapshot.activeHookAt = registration?.updatedAt || null;
-      snapshot.presence = buildPresenceSnapshot();
+      snapshot.focusedConversationId = focusedWindow.focusedConversationId || null;
+      snapshot.panelConversationId = focusedWindow.panelConversationId || null;
+      snapshot.cdpWindowCount = Number(focusedWindow.windowCount) || 0;
+      snapshot.openWindows = focusedWindow.windows;
+      snapshot.presence = buildPresenceSnapshot(focusedWindow);
       snapshot.pendingPairs = getPendingPairsSnapshot();
       json(res, 200, { ok: true, ...snapshot });
       return;

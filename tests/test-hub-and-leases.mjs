@@ -7,7 +7,7 @@ import { createHubServer } from '../server/hub-daemon.mjs';
 import { WorkflowStore, normalizePath, normalizeWebChatPath, pathsOverlap, resolveLeasePath, atomicWriteFile } from '../server/store.mjs';
 import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, DEFAULT_WEB_SCOPE, DEFAULT_AGY_SCOPE, inferNeedsReply, buildRoleBrief, buildRelayPolicy, renderReceipt } from '../server/protocol.mjs';
 import { evaluateRouting } from '../server/quota.mjs';
-import { normalizeReduxQuota, readAgyReduxQuota, resetAgyQuotaReaderCache, maybeSyncAgyReduxQuota } from '../server/agy-quota-reader.mjs';
+import { normalizeReduxQuota, readAgyReduxQuota, resetAgyQuotaReaderCache, maybeSyncAgyReduxQuota, parseAgyConversationFromUrl, readFocusedAgyWindow } from '../server/agy-quota-reader.mjs';
 
 const TOKEN = 'a'.repeat(64);
 process.env.GEMINI_WEB_WORKFLOW_CDP_PORT = '1';
@@ -167,7 +167,13 @@ const mockAgyClient = {
     return { ok: false, error: 'mock LS does not create conversations' };
   },
 };
-const server = createHubServer({ store, token: TOKEN, agyClient: mockAgyClient });
+let focusedWindowFixture = { ok: false, focusedConversationId: null, panelConversationId: null, windowCount: 0, windows: [] };
+const server = createHubServer({
+  store,
+  token: TOKEN,
+  agyClient: mockAgyClient,
+  readFocusedWindow: async () => focusedWindowFixture,
+});
 await new Promise((resolvePromise, reject) => {
   server.once('error', reject);
   server.listen(0, '127.0.0.1', resolvePromise);
@@ -1405,6 +1411,110 @@ try {
   const atomicTarget = join(root, 'atomic.txt');
   atomicWriteFile(atomicTarget, 'ok');
   assert.equal(readFileSync(atomicTarget, 'utf-8'), 'ok');
+
+  // CDP window detection URL parsing + single/multi-window focus selection.
+  const winConvA = '11111111-2222-3333-4444-555555555555';
+  const winConvB = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  assert.deepEqual(
+    parseAgyConversationFromUrl(`https://antigravity.google/c/${winConvA}?tab=mcp_app__gemini-web-workflow`),
+    { conversationId: winConvA, hasWorkflowPanel: true },
+  );
+  assert.deepEqual(parseAgyConversationFromUrl(`https://antigravity.google/c/${winConvB}`), { conversationId: winConvB, hasWorkflowPanel: false });
+  assert.equal(parseAgyConversationFromUrl('https://antigravity.google/c/'), null);
+  assert.equal(parseAgyConversationFromUrl('not-a-url'), null);
+
+  const singleTargets = [{
+    type: 'page',
+    url: `https://antigravity.google/c/${winConvA}?tab=mcp_app__gemini-web-workflow&project=Demo`,
+    title: 'Workflow Window - Antigravity',
+  }];
+  let singleFocusCalls = 0;
+  const singleWindow = await readFocusedAgyWindow({
+    port: 9222,
+    evalFocusImpl: () => { singleFocusCalls += 1; return 2; },
+    fetchImpl: async () => ({ ok: true, json: async () => singleTargets }),
+  });
+  assert.equal(singleFocusCalls, 0, 'single window must use zero-WS fast path');
+  assert.equal(singleWindow.windowCount, 1);
+  assert.equal(singleWindow.focusedConversationId, winConvA);
+  assert.equal(singleWindow.panelConversationId, winConvA);
+  assert.deepEqual(singleWindow.windows, [{
+    conversationId: winConvA, title: 'Workflow Window', hasWorkflowPanel: true, focused: true,
+  }]);
+
+  const multiTargets = [
+    {
+      type: 'page',
+      url: `https://antigravity.google/c/${winConvA}?tab=mcp_app__gemini-web-workflow`,
+      title: 'Window A',
+      webSocketDebuggerUrl: 'ws://window-a',
+    },
+    {
+      type: 'page',
+      url: `https://antigravity.google/c/${winConvB}`,
+      title: 'Window B',
+      webSocketDebuggerUrl: 'ws://window-b',
+    },
+  ];
+  const multiFetch = async () => ({ ok: true, json: async () => multiTargets });
+  const focusedA = await readFocusedAgyWindow({
+    port: 9222,
+    fetchImpl: multiFetch,
+    evalFocusImpl: (target) => (String(target) === 'ws://window-a' ? 2 : 1),
+  });
+  assert.equal(focusedA.windowCount, 2);
+  assert.equal(focusedA.focusedConversationId, winConvA);
+  assert.equal(focusedA.panelConversationId, winConvA);
+  assert.deepEqual(focusedA.windows.map((w) => [w.conversationId, w.focused]), [[winConvA, true], [winConvB, false]]);
+  const focusedB = await readFocusedAgyWindow({
+    port: 9222,
+    fetchImpl: multiFetch,
+    evalFocusImpl: (target) => (String(target) === 'ws://window-b' ? 2 : 1),
+  });
+  assert.equal(focusedB.focusedConversationId, winConvB);
+  assert.equal(focusedB.panelConversationId, winConvA, 'sole panel window remains panelConversationId');
+  assert.deepEqual(focusedB.windows.map((w) => [w.conversationId, w.focused]), [[winConvA, false], [winConvB, true]]);
+
+  // Hub /api/state forwards live window fields and merges windows into presence.
+  focusedWindowFixture = {
+    ok: true,
+    focusedConversationId: winConvA,
+    panelConversationId: winConvA,
+    windowCount: 2,
+    windows: [
+      { conversationId: winConvA, title: 'Window A', hasWorkflowPanel: true, focused: true },
+      { conversationId: winConvB, title: 'Window B', hasWorkflowPanel: false, focused: false },
+    ],
+  };
+  const stateA = await api('/api/state');
+  assert.equal(stateA.json.focusedConversationId, winConvA);
+  assert.equal(stateA.json.panelConversationId, winConvA);
+  assert.equal(stateA.json.cdpWindowCount, 2);
+  assert.equal(stateA.json.openWindows.length, 2);
+  assert.equal(stateA.json.openWindows[0].conversationId, winConvA);
+  const sessionA = stateA.json.presence.agySessions.find((s) => s.conversationId === winConvA);
+  const sessionB = stateA.json.presence.agySessions.find((s) => s.conversationId === winConvB);
+  assert.equal(sessionA.focused, true);
+  assert.equal(sessionA.hasWorkflowPanel, true);
+  assert.equal(sessionB.focused, false);
+  assert.equal(sessionB.hasWorkflowPanel, false);
+
+  focusedWindowFixture = {
+    ok: true,
+    focusedConversationId: winConvB,
+    panelConversationId: winConvA,
+    windowCount: 2,
+    windows: [
+      { conversationId: winConvA, title: 'Window A', hasWorkflowPanel: true, focused: false },
+      { conversationId: winConvB, title: 'Window B', hasWorkflowPanel: false, focused: true },
+    ],
+  };
+  const stateB = await api('/api/state');
+  assert.equal(stateB.json.focusedConversationId, winConvB);
+  assert.equal(stateB.json.panelConversationId, winConvA);
+  assert.equal(stateB.json.presence.agySessions.find((s) => s.conversationId === winConvB).focused, true);
+  assert.equal(stateB.json.presence.agySessions.find((s) => s.conversationId === winConvA).focused, false);
+  focusedWindowFixture = { ok: false, focusedConversationId: null, panelConversationId: null, windowCount: 0, windows: [] };
 
   console.log('test-hub-and-leases: PASS');
 } finally {

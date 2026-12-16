@@ -60,6 +60,15 @@ interface PresenceAgySession {
   lastSeenAt?: string | number;
   boundThreadId?: string | null;
   boundThreadTitle?: string | null;
+  focused?: boolean;
+  hasWorkflowPanel?: boolean;
+}
+
+interface OpenAgyWindow {
+  conversationId: string;
+  title?: string;
+  hasWorkflowPanel?: boolean;
+  focused?: boolean;
 }
 
 interface PendingPair {
@@ -137,6 +146,10 @@ interface Snapshot {
   activeLeases: LeaseInfo[];
   recentMessages: MessageInfo[];
   currentConversationId: string | null;
+  focusedConversationId?: string | null;
+  panelConversationId?: string | null;
+  cdpWindowCount?: number;
+  openWindows?: OpenAgyWindow[];
   lastHookConversationId?: string | null;
   envConversationId?: string | null;
   view?: string;
@@ -252,6 +265,9 @@ const state = {
   hostContextConvId: "",
   selectedAgyConvId: "",
   userPickedAgyConv: false,
+  detectedWindowConvId: "",
+  lastFollowedWindowConvId: "",
+  lastInteractAt: 0,
   showPairing: false,
   manageExpanded: false,
   showRename: false,
@@ -334,9 +350,53 @@ function exactConversationId(): string {
   return text(hostConversationId() || state.panelConversationId || state.snapshot?.currentConversationId).trim();
 }
 
+function agyConversationTitle(id: string): string {
+  const cid = text(id).trim();
+  if (!cid) return "";
+  const sessions = state.snapshot?.presence?.agySessions ?? [];
+  const session = sessions.find((s) => text(s.conversationId).trim() === cid);
+  const win = (state.snapshot?.openWindows ?? []).find((w) => text(w.conversationId).trim() === cid);
+  const title = text(session?.title || win?.title || session?.project).trim();
+  return title || cid.slice(0, 12);
+}
+
+/**
+ * Keeps this panel glued to the Antigravity window it actually lives in.
+ * Single-window installs switch conversations in the sidebar, so CDP is always
+ * authoritative there. With several windows open side-by-side, a background
+ * panel only re-adopts the focused window when it boots, is focused, or was
+ * just interacted with.
+ */
+function syncWindowIdentity(snap: Snapshot): void {
+  const explicit = text(
+    hostConversationId() || state.panelConversationId || snap.currentConversationId || "",
+  ).trim();
+  const cdpId = text(snap.panelConversationId || snap.focusedConversationId || "").trim();
+  const cdpCount = Number(snap.cdpWindowCount || 0);
+  let nextWinId = "";
+  if (cdpId && cdpCount <= 1) {
+    nextWinId = cdpId;
+  } else if (explicit) {
+    nextWinId = explicit;
+  } else if (cdpId) {
+    const fresh = Date.now() - state.lastInteractAt < 5000;
+    const focused = typeof document !== "undefined" && document.hasFocus();
+    if (!state.detectedWindowConvId || focused || fresh) nextWinId = cdpId;
+  }
+  if (!nextWinId) return;
+  if (nextWinId === state.lastFollowedWindowConvId) {
+    if (!state.detectedWindowConvId) state.detectedWindowConvId = nextWinId;
+    return;
+  }
+  state.detectedWindowConvId = nextWinId;
+  state.lastFollowedWindowConvId = nextWinId;
+  state.userPickedAgyConv = false;
+  state.selectedAgyConvId = nextWinId;
+  state.lastActiveConvId = "";
+  syncSelectedThread();
+}
+
 function activeAgyConversationId(): string {
-  const exact = exactConversationId();
-  if (exact) return exact;
   const sessions = state.snapshot?.presence?.agySessions ?? [];
   const threads = state.snapshot?.threads ?? [];
   if (state.userPickedAgyConv && state.selectedAgyConvId) {
@@ -347,17 +407,22 @@ function activeAgyConversationId(): string {
     state.userPickedAgyConv = false;
     state.selectedAgyConvId = "";
   }
+  if (state.detectedWindowConvId) return state.detectedWindowConvId;
   const lastHook = text(state.snapshot?.lastHookConversationId).trim();
-  if (lastHook) return lastHook;
+  if (lastHook && sessions.some((s) => text(s.conversationId) === lastHook)) return lastHook;
   const ordered = sessions
     .filter((s) => text(s.conversationId))
     .sort((a, b) => Math.max(toMillis(b.updatedAt), toMillis(b.lastSeenAt)) - Math.max(toMillis(a.updatedAt), toMillis(a.lastSeenAt)));
-  return text(ordered[0]?.conversationId) || text(sessions[0]?.conversationId);
+  const unbound = ordered.find((s) => !s.boundThreadId);
+  return text(unbound?.conversationId)
+    || text(ordered[0]?.conversationId)
+    || text(sessions[0]?.conversationId)
+    || lastHook;
 }
 
-function agyBindingSource(): "exact" | "picked" | "hook" | "recent" | "none" {
-  if (exactConversationId()) return "exact";
+function agyBindingSource(): "window" | "picked" | "hook" | "recent" | "none" {
   if (state.userPickedAgyConv && state.selectedAgyConvId) return "picked";
+  if (state.detectedWindowConvId) return "window";
   if (text(state.snapshot?.lastHookConversationId).trim()) return "hook";
   if ((state.snapshot?.presence?.agySessions ?? []).some((s) => text(s.conversationId).trim())) return "recent";
   return "none";
@@ -752,7 +817,7 @@ function renderAgyConvPicker(): void {
   const select = $<HTMLSelectElement>("agy-conv-select");
   const sessions = state.snapshot?.presence?.agySessions ?? [];
   const active = activeAgyConversationId();
-  const exact = exactConversationId();
+  const windowId = state.detectedWindowConvId || exactConversationId();
   const lastHook = text(state.snapshot?.lastHookConversationId).trim();
   const source = agyBindingSource();
   const threads = state.snapshot?.threads ?? [];
@@ -766,12 +831,12 @@ function renderAgyConvPicker(): void {
     const status = occupied
       ? `🔒 已连「${text(session.boundThreadTitle) || "其他链接"}」`
       : "🟢 未绑定";
-    const prefix = id === exact ? "📍 当前窗口 · " : id === lastHook ? "⚡ 最近活跃 · " : "";
+    const prefix = id === windowId ? "📍 当前窗口 · " : id === lastHook ? "⚡ 最近活跃 · " : "";
     return `<option value="${esc(id)}">${esc(`${prefix}${status} · ${title}`)}</option>`;
   });
   if (active && !sessions.some((s) => text(s.conversationId) === active)) {
-    const prefix = active === exact ? "📍 当前窗口 · " : active === lastHook ? "⚡ 最近活跃 · " : "";
-    options.push(`<option value="${esc(active)}">${esc(`${prefix}🟡 当前对话 · ${active.slice(0, 12)}`)}</option>`);
+    const prefix = active === windowId ? "📍 当前窗口 · " : active === lastHook ? "⚡ 最近活跃 · " : "";
+    options.push(`<option value="${esc(active)}">${esc(`${prefix}🟡 当前对话 · ${agyConversationTitle(active) || active.slice(0, 12)}`)}</option>`);
   }
   const html = options.length
     ? options.join("")
@@ -782,11 +847,14 @@ function renderAgyConvPicker(): void {
   }
   select.value = active;
   select.disabled = !options.length;
+  select.title = windowId
+    ? `当前窗口：${agyConversationTitle(windowId)}（${windowId}）`
+    : "尚未识别当前 Antigravity 窗口";
   const refreshBtn = $<HTMLButtonElement>("btn-refresh-convs");
   refreshBtn.disabled = !state.connected;
 
   const mode = $("agy-conv-mode");
-  const modeLabel = source === "exact"
+  const modeLabel = source === "window"
     ? "已锁定当前窗口"
     : source === "picked"
       ? "手动指定"
@@ -795,10 +863,17 @@ function renderAgyConvPicker(): void {
         : "";
   mode.hidden = !modeLabel;
   mode.textContent = modeLabel;
-  mode.classList.toggle("ok", source === "exact");
+  mode.classList.toggle("ok", source === "window");
   mode.classList.toggle("warn", source === "picked");
   const followBtn = $<HTMLButtonElement>("btn-follow-active");
-  followBtn.hidden = !(state.userPickedAgyConv && !exact);
+  followBtn.hidden = !(state.userPickedAgyConv && !state.detectedWindowConvId);
+  const followWindowBtn = $<HTMLButtonElement>("btn-follow-window");
+  const showFollowWindow = Boolean(state.detectedWindowConvId && active !== state.detectedWindowConvId);
+  followWindowBtn.hidden = !showFollowWindow;
+  followWindowBtn.disabled = !state.connected;
+  followWindowBtn.title = showFollowWindow
+    ? `回到当前窗口：${agyConversationTitle(state.detectedWindowConvId)}`
+    : "跟随当前 Antigravity 窗口";
 }
 
 function renderHero(): void {
@@ -816,18 +891,17 @@ function renderHero(): void {
   $("hero-icon").textContent = hasWeb ? "🟢" : "🟡";
   $("hero-title").textContent = displayNameOf(linked);
   const bindingSource = agyBindingSource();
-  const bindingMode = bindingSource === "exact"
+  const bindingMode = bindingSource === "window"
     ? "📍 本窗口"
     : bindingSource === "picked"
       ? "🎯 手动指定"
       : "⚡ 跟随最近活跃";
   const activeConv = activeAgyConversationId();
-  const activeSession = (state.snapshot?.presence?.agySessions ?? []).find((s) => text(s.conversationId) === activeConv);
-  const activeTitle = text(activeSession?.title || activeSession?.project || activeConv.slice(0, 10));
+  const activeTitle = agyConversationTitle(activeConv);
   $("hero-sub").textContent = `${hasWeb ? "双端已通" : "待连网页"} · ${bindingMode}${activeConv ? ` · ${activeTitle}` : ""}`;
-  hero.title = `显示 AGY 对话：${activeConv || "未识别"}（${bindingMode}）`;
+  hero.title = `显示 AGY 对话：${activeTitle || "未识别"}${activeConv ? `（${activeConv}）` : ""} · ${bindingMode}`;
   const switchBtn = $<HTMLButtonElement>("btn-hero-switch");
-  switchBtn.hidden = bindingSource === "exact";
+  switchBtn.hidden = bindingSource === "window";
   switchBtn.title = `当前${bindingMode}，点击查看并切换 AGY 对话`;
   const rawPath = text(linked.webChatPath);
   let displayPath = rawPath || "未绑定网页";
@@ -857,6 +931,11 @@ function renderHero(): void {
 function renderPairing(): void {
   const linked = linkedThread();
   const card = $("pair-card");
+  const targetConvId = activeAgyConversationId();
+  const targetTitle = agyConversationTitle(targetConvId);
+  const pairTitle = $("pair-target-title");
+  pairTitle.textContent = targetConvId ? `🎯 ${targetTitle || targetConvId.slice(0, 12)}` : "AGY 侧";
+  pairTitle.title = targetConvId ? `当前目标窗口：${targetTitle} (${targetConvId})` : "尚未识别当前 AGY 窗口";
   const webPairs = activePairs().filter((p) => p.side === "web");
   const fullyLinked = Boolean(
     linked && isActiveSlot(linked) && text(linked.agyConversationId).trim() && text(linked.webChatPath).trim(),
@@ -913,7 +992,7 @@ function renderPairing(): void {
 
   const foreign = $("foreign-banner");
   const selected = selectedThread();
-  const exactId = exactConversationId();
+  const exactId = state.detectedWindowConvId || exactConversationId();
   const currentId = currentConversationId().trim();
   const selectedConvId = text(selected?.agyConversationId).trim();
   const hasExplicitCurrentId = Boolean(exactId);
@@ -1250,6 +1329,22 @@ function normalizeSnapshot(raw: unknown): Snapshot | null {
         }
       : { webTabs: [], agySessions: [] },
     pendingPairs: Array.isArray(data.pendingPairs) ? (data.pendingPairs as PendingPair[]) : [],
+    focusedConversationId: text(data.focusedConversationId).trim() || null,
+    panelConversationId: text(data.panelConversationId).trim() || null,
+    cdpWindowCount: Number(data.cdpWindowCount) || 0,
+    openWindows: Array.isArray(data.openWindows)
+      ? (data.openWindows as unknown[])
+          .map((value) => {
+            const win = (value ?? {}) as Record<string, unknown>;
+            return {
+              conversationId: text(win.conversationId).trim(),
+              title: text(win.title),
+              hasWorkflowPanel: Boolean(win.hasWorkflowPanel),
+              focused: Boolean(win.focused),
+            };
+          })
+          .filter((win) => win.conversationId)
+      : [],
     lastHookConversationId: text(data.lastHookConversationId) || null,
     envConversationId: text(data.envConversationId) || null,
   };
@@ -1306,6 +1401,7 @@ function applySnapshot(raw: unknown): void {
   if (/^(aux|aux_pane|side|conversation)/.test(view)) state.surfaceHint = "aux_pane";
   else if (/^(global|sidebar|standalone)/.test(view)) state.surfaceHint = "global";
   state.surface = detectSurface();
+  syncWindowIdentity(snapshot);
 
   renderAll();
   void maybeAutoDeliver();
@@ -1822,13 +1918,25 @@ function bindEvents(): void {
   $("btn-follow-active").addEventListener("click", () => {
     state.userPickedAgyConv = false;
     state.selectedAgyConvId = "";
+    state.lastActiveConvId = "";
+    syncSelectedThread();
+    renderAll();
+    void refresh(true);
+  });
+  $("btn-follow-window").addEventListener("click", () => {
+    const target = state.detectedWindowConvId;
+    state.userPickedAgyConv = false;
+    state.selectedAgyConvId = target;
+    if (target) state.lastFollowedWindowConvId = target;
+    state.lastActiveConvId = "";
+    syncSelectedThread();
     renderAll();
     void refresh(true);
   });
   $("agy-conv-select").addEventListener("change", (event) => {
     const value = (event.target as HTMLSelectElement).value;
     state.selectedAgyConvId = value;
-    state.userPickedAgyConv = true;
+    state.userPickedAgyConv = value !== state.detectedWindowConvId;
     const linked = linkedThread();
     state.selectedThreadId = linked?.threadId ?? "";
     state.showPairing = !(linked && text(linked.webChatPath).trim());
@@ -2024,14 +2132,27 @@ function bindEvents(): void {
         state.userPickedAgyConv = false;
         state.selectedAgyConvId = "";
         state.pendingConflict = null;
+        if (state.snapshot) syncWindowIdentity(state.snapshot);
+        renderAll();
+        void refresh(true);
       }
-      void refresh(true);
-    }, 1200);
+    }, 600);
   };
-  window.addEventListener("focus", scheduleHostRecheck);
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) scheduleHostRecheck();
+  window.addEventListener("focus", () => {
+    state.lastInteractAt = Date.now();
+    scheduleHostRecheck();
+    void refresh(true);
   });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      state.lastInteractAt = Date.now();
+      scheduleHostRecheck();
+      void refresh(true);
+    }
+  });
+  document.addEventListener("pointerdown", () => { state.lastInteractAt = Date.now(); }, { passive: true });
+  document.addEventListener("keydown", () => { state.lastInteractAt = Date.now(); }, { passive: true });
+  document.addEventListener("mouseenter", () => { state.lastInteractAt = Date.now(); }, { passive: true });
   window.setInterval(tickCountdowns, 1000);
 }
 
@@ -2051,6 +2172,7 @@ function enterPreview(reason?: string): void {
   state.settings = { ...state.snapshot.settings };
   state.emergencyStopped = false;
   state.surface = detectSurface();
+  syncWindowIdentity(state.snapshot);
   state.lastUpdated = Date.now();
   $("btn-link").hidden = true;
   $("btn-unlink-agy").hidden = true;
@@ -2063,6 +2185,7 @@ async function onConnected(): Promise<void> {
   state.connecting = false;
   state.preview = false;
   state.lastSyncError = "";
+  state.lastInteractAt = Date.now();
   applyHostTheme(hostCtx());
   const initialHostId = extractConversationIdFromObject(hostCtx());
   if (initialHostId) state.hostContextConvId = initialHostId;
@@ -2084,9 +2207,13 @@ function registerHandlers(): void {
       const nextPanelConversation = panelConversation.trim();
       if (nextPanelConversation && nextPanelConversation !== state.panelConversationId) {
         state.panelConversationId = nextPanelConversation;
+        state.detectedWindowConvId = nextPanelConversation;
+        state.lastFollowedWindowConvId = nextPanelConversation;
         state.userPickedAgyConv = false;
-        state.selectedAgyConvId = "";
+        state.selectedAgyConvId = nextPanelConversation;
+        state.lastActiveConvId = "";
         state.pendingConflict = null;
+        if (state.snapshot) syncSelectedThread();
       }
     }
     const view = [args.view, args.surface, args.pane].find((v) => typeof v === "string") as string | undefined;
@@ -2134,23 +2261,23 @@ function registerHandlers(): void {
       if (/(global|sidebar|standalone)/.test(normalized)) state.surfaceHint = "global";
       else if (/(aux|side|conversation|chat)/.test(normalized)) state.surfaceHint = "aux_pane";
     }
-    const nextHostId = extractConversationIdFromObject(ctx) || extractConversationIdFromObject(hostCtx());
-    const previousExact = exactConversationId();
+    const ctxId = extractConversationIdFromObject(ctx);
+    const nextHostId = ctxId || extractConversationIdFromObject(hostCtx());
     const previousTracked = state.hostContextConvId;
-    if (nextHostId && (nextHostId !== previousExact || nextHostId !== previousTracked)) {
-      state.hostContextConvId = nextHostId;
+    const previousDetected = state.detectedWindowConvId;
+    const hostChanged = Boolean(nextHostId && nextHostId !== previousTracked);
+    if (nextHostId) state.hostContextConvId = nextHostId;
+    if (hostChanged) {
       state.panelConversationId = "";
       state.userPickedAgyConv = false;
       state.selectedAgyConvId = "";
       state.pendingConflict = null;
-      state.surface = detectSurface();
-      renderAll();
-      void refresh(true);
-      return;
     }
-    if (nextHostId) state.hostContextConvId = nextHostId;
     state.surface = detectSurface();
+    if (state.snapshot) syncWindowIdentity(state.snapshot);
+    const identityChanged = state.detectedWindowConvId !== previousDetected;
     renderAll();
+    if (hostChanged || identityChanged) void refresh(true);
   };
 }
 
@@ -2240,6 +2367,7 @@ function demoSnapshot(): Snapshot {
 }
 
 async function boot(): Promise<void> {
+  state.lastInteractAt = Date.now();
   initialTheme();
   bindEvents();
   renderAll();

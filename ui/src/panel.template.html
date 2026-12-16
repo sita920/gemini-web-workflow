@@ -174,7 +174,7 @@ input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
 .inline-edit.danger{border-color:color-mix(in srgb,var(--bad) 40%,var(--line));background:color-mix(in srgb,var(--bad) 7%,var(--bg))}
 .pair-card{border:1px solid var(--line);border-radius:9px;background:var(--bg-soft);padding:8px 9px;margin-bottom:8px}
 .pair-card[hidden]{display:none}
-.conv-picker{display:flex;align-items:center;gap:5px;margin:0 0 7px;padding-bottom:6px;border-bottom:1px dashed var(--line);min-width:0}
+.conv-picker{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin:0 0 7px;padding-bottom:6px;border-bottom:1px dashed var(--line);min-width:0}
 .conv-picker label{font-size:10.5px;color:var(--ink-soft);white-space:nowrap}
 .conv-picker select{flex:1 1 auto;min-width:0;min-height:28px;font-size:11px}
 .conv-picker .btn{flex:0 0 auto;padding:2px 7px;font-size:10px}
@@ -374,12 +374,13 @@ input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
       <div class="foreign-banner" id="foreign-banner" hidden></div>
 
       <div class="pair-card" id="pair-card">
-        <div class="pair-head"><b>1:1 配对</b><span class="badge">AGY 侧</span></div>
+        <div class="pair-head"><b>1:1 配对</b><span class="badge" id="pair-target-title">AGY 侧</span></div>
         <div class="conv-picker">
           <label for="agy-conv-select">目标 AGY 对话:</label>
           <select id="agy-conv-select"><option value="">暂无在线对话</option></select>
           <span class="badge" id="agy-conv-mode" hidden></span>
           <button id="btn-follow-active" class="btn btn-sm btn-ghost" type="button" hidden title="清除手动指定，改为跟随最近活跃窗口">跟随活跃</button>
+          <button id="btn-follow-window" class="btn btn-sm btn-ghost" type="button" hidden title="回到当前 Antigravity 窗口的对话">跟随窗口</button>
           <button id="btn-refresh-convs" class="btn btn-sm btn-ghost" type="button">刷新</button>
         </div>
         <div class="pair-banner" id="web-pending-banner" hidden></div>

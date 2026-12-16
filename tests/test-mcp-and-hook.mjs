@@ -18,7 +18,21 @@ const TEST_CSRF = ['unit', 'test', 'csrf'].join('-');
 process.env.GEMINI_WEB_WORKFLOW_AGY_SNAPSHOT = join(root, 'no-agy-snapshot.json');
 mkdirSync(dataDir, { recursive: true });
 
-const server = createHubServer({ dataDir, token: TOKEN });
+const focusedWindowFixture = {
+  ok: true,
+  focusedConversationId: 'conv-focused-window-a',
+  panelConversationId: 'conv-focused-window-a',
+  windowCount: 2,
+  windows: [
+    { conversationId: 'conv-focused-window-a', title: 'Focused Window A', hasWorkflowPanel: true, focused: true },
+    { conversationId: 'conv-focused-window-b', title: 'Background Window B', hasWorkflowPanel: false, focused: false },
+  ],
+};
+const server = createHubServer({
+  dataDir,
+  token: TOKEN,
+  readFocusedWindow: async () => focusedWindowFixture,
+});
 await new Promise((resolvePromise, reject) => {
   server.once('error', reject);
   server.listen(0, '127.0.0.1', resolvePromise);
@@ -636,6 +650,13 @@ try {
   assert.equal(snapshot.structuredContent.currentConversationId, 'conv-snapshot-live');
   assert.equal(snapshot.structuredContent.envConversationId, 'conv-host-mcp');
   assert.equal(snapshot.structuredContent.lastHookConversationId, 'conv-unlinked');
+  assert.equal(snapshot.structuredContent.focusedConversationId, 'conv-focused-window-a');
+  assert.equal(snapshot.structuredContent.panelConversationId, 'conv-focused-window-a');
+  assert.equal(snapshot.structuredContent.cdpWindowCount, 2);
+  assert.deepEqual(snapshot.structuredContent.openWindows.map((w) => [w.conversationId, w.focused, w.hasWorkflowPanel]), [
+    ['conv-focused-window-a', true, true],
+    ['conv-focused-window-b', false, false],
+  ]);
   assert.equal(snapshot.structuredContent.lsRegistration.conversationId, 'conv-unlinked');
   const liveAgy = snapshot.structuredContent.presence.agySessions.find((entry) => entry.conversationId === 'conv-snapshot-live');
   assert.ok(liveAgy);
@@ -677,6 +698,14 @@ try {
     { ANTIGRAVITY_LS_ADDRESS: 'http://127.0.0.1:59999', ANTIGRAVITY_CSRF_TOKEN: changedCsrf },
   );
   assert.equal((await api('/api/state')).json.lsRegistration.updatedAt, switchedUpdated);
+  const startupNoEnvConv = await spawnWithFiles(join(PLUGIN_ROOT, 'server', 'mcp-server.mjs'), [], {
+    input: '',
+    env: childEnv({ ANTIGRAVITY_LS_ADDRESS: 'http://127.0.0.1:59999', ANTIGRAVITY_CSRF_TOKEN: changedCsrf }),
+    timeout: 8000,
+  });
+  assert.equal(startupNoEnvConv.code, 0, `startup mcp failed: ${startupNoEnvConv.err}`);
+  const afterStartupState = await api('/api/state');
+  assert.equal(afterStartupState.json.lsRegistration.conversationId, 'conv-hook-1', 'startup env LS registration must keep existing hook conversation');
   const leaseId = snapshot.structuredContent.activeLeases[0]?.leaseId;
   assert.ok(leaseId);
 
