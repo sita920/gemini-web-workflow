@@ -514,6 +514,58 @@ try {
   assert.notEqual(mcpQuickForced.structuredContent.thread.id, mcpQuick.structuredContent.thread.id);
   assert.equal(mcpQuickForced.structuredContent.thread.webChatPath, '/app/mcp-quick');
 
+  const mcpSlotA = await rpc.request('tools/call', {
+    name: 'app_pair_quick',
+    arguments: { agyConversationId: 'conv-mcp-win-a', webChatPath: '/app/mcp-win-a', title: 'MCP Slot A' },
+  });
+  const mcpSlotB = await rpc.request('tools/call', {
+    name: 'app_pair_quick',
+    arguments: { agyConversationId: 'conv-mcp-win-b', webChatPath: '/app/mcp-win-b', title: 'MCP Slot B' },
+  });
+  const mcpSlotAId = mcpSlotA.structuredContent.thread.id;
+  const mcpSlotBId = mcpSlotB.structuredContent.thread.id;
+  assert.notEqual(mcpSlotAId, mcpSlotBId);
+  const mcpCross = await rpc.request('tools/call', {
+    name: 'app_pair_quick',
+    arguments: { agyConversationId: 'conv-mcp-win-a', webChatPath: '/app/mcp-win-b' },
+  });
+  assert.equal(mcpCross.structuredContent.status, 409);
+  assert.equal(mcpCross.structuredContent.conflict, true);
+  assert.equal(mcpCross.structuredContent.conflictSide, 'both');
+  await rpc.request('tools/call', {
+    name: 'workflow_complete_task',
+    arguments: { threadId: mcpSlotAId, summary: 'mcp slot A report', needsReply: false },
+  });
+  const mcpSlotState = await api('/api/state');
+  assert.equal(mcpSlotState.json.presence.webTabs.find((tab) => tab.webChatPath === '/app/mcp-win-a').boundThreadId, null);
+  assert.equal(mcpSlotState.json.presence.agySessions.find((entry) => entry.conversationId === 'conv-mcp-win-a').boundThreadId, null);
+  assert.equal(mcpSlotState.json.presence.webTabs.find((tab) => tab.webChatPath === '/app/mcp-win-b').boundThreadId, mcpSlotBId);
+  assert.equal(mcpSlotState.json.presence.agySessions.find((entry) => entry.conversationId === 'conv-mcp-win-b').boundThreadId, mcpSlotBId);
+  const mcpReport = await api('/api/state?view=compact&to=web&webChatPath=/app/mcp-win-a');
+  assert.equal(mcpReport.json.matchedThreadId, mcpSlotAId);
+  assert.ok(mcpReport.json.inbox.some((message) => message.kind === 'task_report' && message.body.includes('mcp slot A report')));
+  const mcpSlotC = await rpc.request('tools/call', {
+    name: 'app_pair_quick',
+    arguments: { agyConversationId: 'conv-mcp-win-a', webChatPath: '/app/mcp-win-c', title: 'MCP Slot C' },
+  });
+  const mcpSlotCId = mcpSlotC.structuredContent.thread.id;
+  assert.notEqual(mcpSlotCId, mcpSlotAId);
+  const mcpSlotD = await rpc.request('tools/call', {
+    name: 'app_pair_quick',
+    arguments: { agyConversationId: 'conv-mcp-win-d', webChatPath: '/app/mcp-win-a', title: 'MCP Slot D' },
+  });
+  const mcpSlotDId = mcpSlotD.structuredContent.thread.id;
+  assert.notEqual(mcpSlotDId, mcpSlotAId);
+  const mcpNewCompact = await api('/api/state?view=compact&to=web&webChatPath=/app/mcp-win-a');
+  assert.equal(mcpNewCompact.json.matchedThreadId, mcpSlotDId);
+  assert.equal(mcpNewCompact.json.inbox.some((message) => message.kind === 'task_report'), false);
+  const mcpAgyThreads = await api('/api/threads?agyConversationId=conv-mcp-win-a');
+  assert.equal(mcpAgyThreads.json.threads[0].id, mcpSlotCId);
+  assert.ok(mcpAgyThreads.json.threads.some((thread) => thread.id === mcpSlotAId && thread.status === 'completed'));
+  const mcpUnchangedB = await api(`/api/threads?threadId=${mcpSlotBId}`);
+  assert.equal(mcpUnchangedB.json.threads[0].status, 'active');
+  assert.equal(mcpUnchangedB.json.threads[0].webChatPath, '/app/mcp-win-b');
+
   const deleteSource = await api('/api/threads/handshake', {
     method: 'POST',
     body: { project: 'mcp-delete', webChatPath: '/app/mcp-delete', title: 'MCP Delete' },

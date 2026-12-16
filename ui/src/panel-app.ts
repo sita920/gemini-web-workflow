@@ -247,6 +247,7 @@ const state = {
   surfaceHint: null as Surface | null,
   snapshot: null as Snapshot | null,
   selectedThreadId: "",
+  lastActiveConvId: "",
   panelConversationId: "",
   hostContextConvId: "",
   selectedAgyConvId: "",
@@ -497,9 +498,13 @@ function renderHeader(): void {
   const unlinkAgy = $<HTMLButtonElement>("btn-unlink-agy");
   const canLink = state.connected && state.surface === "aux_pane" && !!hostCaps()?.serverTools;
   const thread = selectedThread();
-  const currentId = text(state.snapshot?.currentConversationId).trim();
-  const boundToCurrent = Boolean(thread && currentId && text(thread.agyConversationId) === currentId);
-  const boundToOther = Boolean(thread && thread.agyConversationId && currentId && text(thread.agyConversationId) !== currentId);
+  const currentId = activeAgyConversationId().trim();
+  const boundToCurrent = Boolean(
+    thread && currentId && isActiveSlot(thread) && text(thread.agyConversationId).trim() === currentId,
+  );
+  const boundToOther = Boolean(
+    thread && isActiveSlot(thread) && thread.agyConversationId && currentId && text(thread.agyConversationId).trim() !== currentId,
+  );
   link.hidden = !canLink;
   link.textContent = boundToCurrent ? "已联通本对话" : boundToOther ? "改绑到本对话" : "联通到本对话";
   link.disabled = !canLink || !snap?.hubOnline || !thread || boundToCurrent;
@@ -594,24 +599,53 @@ function sortedThreads(): ThreadInfo[] {
   return [...(state.snapshot?.threads ?? [])].sort((a, b) => toMillis(b.updatedAt) - toMillis(a.updatedAt));
 }
 
+function isActiveSlot(thread: ThreadInfo | null | undefined): boolean {
+  return String(thread?.status || "active").toLowerCase() !== "completed";
+}
+
 function selectedThread(): ThreadInfo | null {
   const threads = sortedThreads();
-  const id = state.selectedThreadId;
-  return threads.find((t) => t.threadId === id) ?? threads[0] ?? null;
+  const picked = state.selectedThreadId
+    ? threads.find((t) => t.threadId === state.selectedThreadId)
+    : null;
+  if (picked) return picked;
+  return linkedThread();
 }
 
 function linkedThread(): ThreadInfo | null {
-  const exact = exactConversationId();
-  if (exact) {
-    const exactMatch = (state.snapshot?.threads ?? []).find((t) => text(t.agyConversationId).trim() === exact);
-    if (exactMatch) return exactMatch;
-  }
-  const cid = currentConversationId();
+  const cid = currentConversationId().trim();
   if (!cid) return null;
-  return (state.snapshot?.threads ?? []).find((t) => text(t.agyConversationId).trim() === cid) ?? null;
+  return sortedThreads().find(
+    (t) => isActiveSlot(t) && text(t.agyConversationId).trim() === cid,
+  ) ?? null;
+}
+
+function syncSelectedThread(): void {
+  const conv = activeAgyConversationId();
+  const changed = conv !== state.lastActiveConvId;
+  state.lastActiveConvId = conv;
+  const threads = sortedThreads();
+  const linked = linkedThread();
+  const validSelected = Boolean(
+    state.selectedThreadId && threads.some((t) => t.threadId === state.selectedThreadId),
+  );
+  if (changed) {
+    state.selectedThreadId = linked?.threadId ?? "";
+    state.showRename = false;
+    state.showDelete = false;
+    state.heroRename = false;
+    state.heroDelete = false;
+    state.pendingConflict = null;
+    if (linked && text(linked.agyConversationId).trim() && text(linked.webChatPath).trim()) {
+      state.showPairing = false;
+    }
+    return;
+  }
+  if (!validSelected) state.selectedThreadId = linked?.threadId ?? "";
 }
 
 function linkStatus(thread: ThreadInfo): string {
+  if (!isActiveSlot(thread)) return "[已完成]";
   const web = Boolean(text(thread.webChatPath).trim());
   const agy = Boolean(text(thread.agyConversationId).trim());
   if (web && agy) return "🟢 双端已通";
@@ -621,25 +655,23 @@ function linkStatus(thread: ThreadInfo): string {
 }
 
 function renderThreads(): void {
+  syncSelectedThread();
   const threads = sortedThreads();
-  const currentId = currentConversationId();
-  const isBoundToCurrent = (t: ThreadInfo): boolean => Boolean(currentId && text(t.agyConversationId) === currentId);
+  const currentId = currentConversationId().trim();
+  const isBoundToCurrent = (t: ThreadInfo): boolean =>
+    Boolean(currentId && isActiveSlot(t) && text(t.agyConversationId).trim() === currentId);
   $("thread-count").textContent = `${threads.length} 链接`;
 
-  if (threads.length && !threads.some((t) => t.threadId === state.selectedThreadId)) {
-    state.selectedThreadId = linkedThread()?.threadId ?? threads[0]!.threadId;
-  }
-  if (!threads.length) state.selectedThreadId = "";
-
   const select = $<HTMLSelectElement>("thread-select");
+  const hasSelection = threads.some((t) => t.threadId === state.selectedThreadId);
   const options = threads.length
-    ? threads
+    ? `${hasSelection ? "" : `<option value="">选择链接查看…</option>`}${threads
         .map((t) => {
           const star = isBoundToCurrent(t) ? "★ " : "";
           const label = `${star}${displayNameOf(t)} · ${linkStatus(t)}`;
           return `<option value="${esc(t.threadId)}">${esc(label)}</option>`;
         })
-        .join("")
+        .join("")}`
     : `<option value="">暂无链接</option>`;
   const signature = options + `|${state.selectedThreadId}`;
   if (select.dataset.sig !== signature) {
@@ -670,6 +702,7 @@ function renderThreads(): void {
   if (thread) {
     const webBound = Boolean(text(thread.webChatPath).trim());
     const agyBound = Boolean(text(thread.agyConversationId).trim());
+    const activeSlot = isActiveSlot(thread);
     $("tc-project").textContent = displayNameOf(thread);
     $("tc-project").title = thread.project || displayNameOf(thread);
     $("tc-status").textContent = statusLabel(thread.status);
@@ -678,9 +711,9 @@ function renderThreads(): void {
     webBadge.textContent = webBound ? "已绑网页" : "未绑网页";
     webBadge.classList.toggle("ok", webBound);
     const agyBadge = $("tc-agy-badge");
-    agyBadge.textContent = linked ? "AGY已联本对话" : agyBound ? "AGY已联其他" : "待AGY联通";
+    agyBadge.textContent = !activeSlot ? "已完成 · 历史" : linked ? "AGY已联本对话" : agyBound ? "AGY已联其他" : "待AGY联通";
     agyBadge.classList.toggle("ok", linked);
-    agyBadge.classList.toggle("warn", Boolean(agyBound && !linked));
+    agyBadge.classList.toggle("warn", Boolean(activeSlot && agyBound && !linked));
     const pathEl = $("tc-path");
     const path = text(thread.webChatPath) || "—";
     const canOpen = /^https?:\/\//i.test(path) && !!hostCaps()?.openLinks;
@@ -722,10 +755,15 @@ function renderAgyConvPicker(): void {
   const exact = exactConversationId();
   const lastHook = text(state.snapshot?.lastHookConversationId).trim();
   const source = agyBindingSource();
+  const threads = state.snapshot?.threads ?? [];
   const options = sessions.map((session) => {
     const id = text(session.conversationId);
     const title = text(session.title || session.project || id.slice(0, 8)) || "AGY 对话";
-    const status = session.boundThreadId
+    const boundThread = session.boundThreadId
+      ? threads.find((t) => t.threadId === session.boundThreadId)
+      : undefined;
+    const occupied = Boolean(session.boundThreadId && (!boundThread || isActiveSlot(boundThread)));
+    const status = occupied
       ? `🔒 已连「${text(session.boundThreadTitle) || "其他链接"}」`
       : "🟢 未绑定";
     const prefix = id === exact ? "📍 当前窗口 · " : id === lastHook ? "⚡ 最近活跃 · " : "";
@@ -820,7 +858,9 @@ function renderPairing(): void {
   const linked = linkedThread();
   const card = $("pair-card");
   const webPairs = activePairs().filter((p) => p.side === "web");
-  const fullyLinked = Boolean(linked && text(linked.webChatPath).trim());
+  const fullyLinked = Boolean(
+    linked && isActiveSlot(linked) && text(linked.agyConversationId).trim() && text(linked.webChatPath).trim(),
+  );
   card.hidden = fullyLinked && !state.showPairing && !webPairs.length && !state.pendingConflict;
 
   const banner = $("web-pending-banner");
@@ -838,12 +878,17 @@ function renderPairing(): void {
   $("live-tabs-count").textContent = String(tabs.length);
   $("live-tabs-hint").hidden = tabs.length > 0;
   const linkedId = linked?.threadId || "";
+  const threads = state.snapshot?.threads ?? [];
   $("live-tabs-list").innerHTML = tabs.map((tab) => {
     const name = String(tab.title || tab.webChatPath || "Gemini 网页");
-    if (tab.boundThreadId && tab.boundThreadId === linkedId) {
+    const boundThread = tab.boundThreadId
+      ? threads.find((t) => t.threadId === tab.boundThreadId)
+      : undefined;
+    const occupied = Boolean(tab.boundThreadId && (!boundThread || isActiveSlot(boundThread)));
+    if (occupied && tab.boundThreadId === linkedId) {
       return `<div class="live-tab"><span class="live-title">${esc(name)}</span><span class="badge ok">🟢 已连本对话</span></div>`;
     }
-    if (tab.boundThreadId) {
+    if (occupied) {
       return `<div class="live-tab"><span class="live-title">${esc(name)}</span><span class="badge">🔒 已连「${esc(tab.boundThreadTitle || "其他链接")}」</span><button class="btn btn-sm btn-ghost" type="button" data-tab-rebind="${esc(tab.webChatPath)}" data-tab-title="${esc(tab.title || "")}">改绑</button></div>`;
     }
     return `<div class="live-tab"><span class="live-title">${esc(name)}</span><button class="btn btn-sm btn-primary" type="button" data-tab-quick="${esc(tab.webChatPath)}" data-tab-title="${esc(tab.title || "")}">一键联通</button></div>`;
@@ -869,11 +914,12 @@ function renderPairing(): void {
   const foreign = $("foreign-banner");
   const selected = selectedThread();
   const exactId = exactConversationId();
-  const currentId = currentConversationId();
+  const currentId = currentConversationId().trim();
   const selectedConvId = text(selected?.agyConversationId).trim();
   const hasExplicitCurrentId = Boolean(exactId);
   const boundToCurrentSelection = Boolean(
     selected
+    && isActiveSlot(selected)
     && ((exactId && selectedConvId === exactId)
       || (linked && selected.threadId === linked.threadId)
       || (!exactId && !linked && currentId && selectedConvId === currentId)),
@@ -895,6 +941,7 @@ function renderPairing(): void {
 
 function statusLabel(status: string): string {
   const key = text(status).toLowerCase();
+  if (key === "completed") return "已完成";
   if (["active", "running", "working"].includes(key)) return "活跃";
   if (["idle", "paused", "waiting"].includes(key)) return key === "idle" ? "空闲" : "等待";
   if (["done", "closed", "archived"].includes(key)) return "已结束";
@@ -1778,14 +1825,9 @@ function bindEvents(): void {
     const value = (event.target as HTMLSelectElement).value;
     state.selectedAgyConvId = value;
     state.userPickedAgyConv = true;
-    const session = (state.snapshot?.presence?.agySessions ?? []).find((s) => text(s.conversationId) === value);
-    if (session?.boundThreadId) {
-      state.selectedThreadId = session.boundThreadId;
-      state.showPairing = false;
-    } else {
-      state.selectedThreadId = "";
-      state.showPairing = true;
-    }
+    const linked = linkedThread();
+    state.selectedThreadId = linked?.threadId ?? "";
+    state.showPairing = !(linked && text(linked.webChatPath).trim());
     renderAll();
   });
   $("btn-refresh-convs").addEventListener("click", () => void refresh(true));

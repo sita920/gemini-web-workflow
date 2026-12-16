@@ -1175,6 +1175,172 @@ try {
   assert.equal((await api(`/api/threads?threadId=${quickThreadId}`)).json.threads[0].webChatPath, '');
   assert.equal(quickForced.json.thread.webChatPath, '/app/quick');
 
+  // Multi-window active slots stay strictly isolated, including cross-side 409s.
+  const slotA = await api('/api/pair/quick', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-slot-a', webChatPath: '/app/slot-a', title: 'Slot A' },
+  });
+  const slotB = await api('/api/pair/quick', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-slot-b', webChatPath: '/app/slot-b', title: 'Slot B' },
+  });
+  assert.equal(slotA.status, 201);
+  assert.equal(slotB.status, 201);
+  const slotAId = slotA.json.thread.id;
+  const slotBId = slotB.json.thread.id;
+  assert.notEqual(slotAId, slotBId);
+  const crossQuick = await api('/api/pair/quick', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-slot-a', webChatPath: '/app/slot-b' },
+  });
+  assert.equal(crossQuick.status, 409);
+  assert.equal(crossQuick.json.conflictSide, 'both');
+  assert.equal(crossQuick.json.existingThreadId, slotAId);
+  const crossAgy = await api('/api/threads/link-agy', {
+    method: 'POST',
+    body: { threadId: slotBId, agyConversationId: 'conv-slot-a', strictConflict: true },
+  });
+  assert.equal(crossAgy.status, 409);
+  assert.equal(crossAgy.json.conflictSide, 'agy');
+  assert.equal(crossAgy.json.existingThreadId, slotAId);
+  const crossWeb = await api('/api/threads/bind-web', {
+    method: 'POST',
+    body: { threadId: slotAId, webChatPath: '/app/slot-b', strictConflict: true },
+  });
+  assert.equal(crossWeb.status, 409);
+  assert.equal(crossWeb.json.conflictSide, 'web');
+  assert.equal(crossWeb.json.existingThreadId, slotBId);
+  assert.equal((await api('/api/pair/start', {
+    method: 'POST',
+    body: { side: 'agy', agyConversationId: 'conv-slot-a' },
+  })).status, 409);
+  assert.equal((await api('/api/pair/start', {
+    method: 'POST',
+    body: { side: 'web', webChatPath: '/app/slot-b' },
+  })).status, 409);
+  const parallelState = await api('/api/state');
+  const parallelWebA = parallelState.json.presence.webTabs.find((tab) => tab.webChatPath === '/app/slot-a');
+  const parallelWebB = parallelState.json.presence.webTabs.find((tab) => tab.webChatPath === '/app/slot-b');
+  const parallelAgyA = parallelState.json.presence.agySessions.find((entry) => entry.conversationId === 'conv-slot-a');
+  const parallelAgyB = parallelState.json.presence.agySessions.find((entry) => entry.conversationId === 'conv-slot-b');
+  assert.equal(parallelWebA.boundThreadId, slotAId);
+  assert.equal(parallelWebB.boundThreadId, slotBId);
+  assert.equal(parallelAgyA.boundThreadId, slotAId);
+  assert.equal(parallelAgyB.boundThreadId, slotBId);
+
+  // Completed slots become unbound and reusable, while newest active slots win lookups.
+  const slotComplete = await api('/api/tasks/complete', {
+    method: 'POST',
+    body: { threadId: slotAId, summary: 'slot-a completion report', needsReply: false },
+  });
+  assert.equal(slotComplete.status, 200);
+  assert.equal(store.findThread({ webChatPath: '/app/slot-a' }).id, slotAId);
+  assert.equal(store.findThread({ agyConversationId: 'conv-slot-a' }).id, slotAId);
+  const completedState = await api('/api/state');
+  const completedWebA = completedState.json.presence.webTabs.find((tab) => tab.webChatPath === '/app/slot-a');
+  const completedAgyA = completedState.json.presence.agySessions.find((entry) => entry.conversationId === 'conv-slot-a');
+  assert.equal(completedWebA.boundThreadId, null);
+  assert.equal(completedAgyA.boundThreadId, null);
+  assert.equal(completedState.json.presence.webTabs.find((tab) => tab.webChatPath === '/app/slot-b').boundThreadId, slotBId);
+  assert.equal(completedState.json.presence.agySessions.find((entry) => entry.conversationId === 'conv-slot-b').boundThreadId, slotBId);
+  const reportCompact = await api('/api/state?view=compact&to=web&webChatPath=/app/slot-a');
+  assert.equal(reportCompact.json.matchedThreadId, slotAId);
+  assert.ok(reportCompact.json.inbox.some((message) => message.kind === 'task_report'
+    && message.body.includes('slot-a completion report')));
+
+  const slotC = await api('/api/pair/quick', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-slot-a', webChatPath: '/app/slot-c', title: 'Slot C' },
+  });
+  assert.equal(slotC.status, 201);
+  const slotCId = slotC.json.thread.id;
+  assert.notEqual(slotCId, slotAId);
+  assert.equal(store.findThread({ agyConversationId: 'conv-slot-a' }).id, slotCId);
+  const agySlotThreads = store.getThreads({ agyConversationId: 'conv-slot-a' });
+  assert.equal(agySlotThreads[0].id, slotCId);
+  assert.ok(agySlotThreads.some((thread) => thread.id === slotAId && thread.status === 'completed'));
+  const slotD = await api('/api/pair/quick', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-slot-d', webChatPath: '/app/slot-a', title: 'Slot D' },
+  });
+  assert.equal(slotD.status, 201);
+  const slotDId = slotD.json.thread.id;
+  assert.notEqual(slotDId, slotAId);
+  assert.equal(store.findThread({ webChatPath: '/app/slot-a' }).id, slotDId);
+  const webSlotThreads = store.getThreads({ webChatPath: '/app/slot-a' });
+  assert.equal(webSlotThreads[0].id, slotDId);
+  assert.ok(webSlotThreads.some((thread) => thread.id === slotAId && thread.status === 'completed'));
+  const newCompact = await api('/api/state?view=compact&to=web&webChatPath=/app/slot-a');
+  assert.equal(newCompact.json.matchedThreadId, slotDId);
+  assert.equal(newCompact.json.inbox.some((message) => message.kind === 'task_report'), false);
+  const completedA = store.state.threads.find((thread) => thread.id === slotAId);
+  assert.equal(completedA.status, 'completed');
+  assert.equal(completedA.agyConversationId, 'conv-slot-a');
+  assert.equal(completedA.webChatPath, '/app/slot-a');
+  const unchangedB = await api(`/api/threads?threadId=${slotBId}`);
+  assert.equal(unchangedB.json.threads[0].status, 'active');
+  assert.equal(unchangedB.json.threads[0].agyConversationId, 'conv-slot-b');
+  assert.equal(unchangedB.json.threads[0].webChatPath, '/app/slot-b');
+
+  // Explicit threadId cleanly reactivates a completed slot.
+  const slotE = await api('/api/pair/quick', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-slot-e', webChatPath: '/app/slot-e', title: 'Slot E' },
+  });
+  const slotEId = slotE.json.thread.id;
+  await api('/api/tasks/complete', {
+    method: 'POST',
+    body: { threadId: slotEId, summary: 'slot-e complete', needsReply: false },
+  });
+  const reactivated = await api('/api/threads/link-agy', {
+    method: 'POST',
+    body: { threadId: slotEId, agyConversationId: 'conv-slot-e2' },
+  });
+  assert.equal(reactivated.status, 200);
+  assert.equal(reactivated.json.thread.id, slotEId);
+  assert.equal(reactivated.json.thread.status, 'active');
+  assert.equal(reactivated.json.thread.agyConversationId, 'conv-slot-e2');
+
+  // A plain link with no explicit threadId creates a fresh slot instead of hijacking a completed one.
+  const slotF = await api('/api/pair/quick', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-slot-f', webChatPath: '/app/slot-f', title: 'Slot F' },
+  });
+  const slotFId = slotF.json.thread.id;
+  await api('/api/tasks/complete', {
+    method: 'POST',
+    body: { threadId: slotFId, summary: 'slot-f complete', needsReply: false },
+  });
+  const freshAgy = await api('/api/threads/link-agy', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-slot-f' },
+  });
+  assert.equal(freshAgy.status, 200);
+  assert.equal(freshAgy.json.created, true);
+  assert.notEqual(freshAgy.json.thread.id, slotFId);
+  assert.equal(freshAgy.json.thread.status, 'active');
+  assert.equal(store.findThread({ agyConversationId: 'conv-slot-f' }).id, freshAgy.json.thread.id);
+  assert.equal(store.state.threads.find((thread) => thread.id === slotFId).agyConversationId, 'conv-slot-f');
+  const slotG = await api('/api/pair/quick', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-slot-g', webChatPath: '/app/slot-g', title: 'Slot G' },
+  });
+  const slotGId = slotG.json.thread.id;
+  await api('/api/tasks/complete', {
+    method: 'POST',
+    body: { threadId: slotGId, summary: 'slot-g complete', needsReply: false },
+  });
+  const freshWeb = await api('/api/threads/bind-web', {
+    method: 'POST',
+    body: { webChatPath: '/app/slot-g' },
+  });
+  assert.equal(freshWeb.status, 201);
+  assert.equal(freshWeb.json.created, true);
+  assert.notEqual(freshWeb.json.thread.id, slotGId);
+  assert.equal(freshWeb.json.thread.status, 'active');
+  assert.equal(store.findThread({ webChatPath: '/app/slot-g' }).id, freshWeb.json.thread.id);
+  assert.equal(store.state.threads.find((thread) => thread.id === slotGId).webChatPath, '/app/slot-g');
+
   const deleteThread = await api('/api/threads/handshake', {
     method: 'POST',
     body: { project: 'delete-demo', webChatPath: '/app/delete-me', title: 'Delete Me' },

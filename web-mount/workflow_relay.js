@@ -390,6 +390,42 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     }
   }
 
+  function isActiveSlot(thread) {
+    return String(thread?.status || "active").toLowerCase() !== "completed";
+  }
+
+  function chooseThreadForPage(threads, options = {}) {
+    const list = Array.isArray(threads) ? threads : [];
+    const currentPath = normalizePath(options.currentPath ?? location.pathname);
+    const idOf = (thread) => String(thread?.threadId || thread?.id || "");
+    const matchesPath = (thread) =>
+      Boolean(String(thread?.webChatPath || "").trim()) && normalizePath(thread.webChatPath) === currentPath;
+    const newest = (items) =>
+      [...items].sort((a, b) => toMs(b?.updatedAt ?? b?.createdAt) - toMs(a?.updatedAt ?? a?.createdAt))[0] || null;
+    const matchedId = String(options.matchedThreadId || "").trim();
+    const matched = matchedId
+      ? list.find((thread) => idOf(thread) === matchedId && matchesPath(thread)) || null
+      : null;
+    const onPath = list.filter(matchesPath);
+    const active = onPath.filter(isActiveSlot);
+    if (active.length) {
+      if (matched && isActiveSlot(matched)) return matched;
+      return newest(active);
+    }
+    const completed = newest(onPath.filter((thread) => !isActiveSlot(thread)));
+    if (!completed) return null;
+    if (matched && !isActiveSlot(matched)) return matched;
+    const unreadIds = options.unreadThreadIds;
+    if (unreadIds && typeof unreadIds.has === "function") {
+      const unreadCompleted = newest(
+        onPath.filter((thread) => !isActiveSlot(thread) && unreadIds.has(idOf(thread))),
+      );
+      if (unreadCompleted) return unreadCompleted;
+    }
+    if (options.hasUnread === true) return completed;
+    return null;
+  }
+
   function composerText(composer) {
     if (!composer) return "";
     if (composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement) return composer.value || "";
@@ -523,6 +559,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       inbox: [],
       thread: null,
       threadId: "",
+      matchedThreadId: "",
       threads: [],
       lastPath: normalizePath(location.pathname),
       presence: { webTabs: [], agySessions: [] },
@@ -710,7 +747,8 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     function threadLabel(thread) {
       const web = String(thread?.webChatPath || "").trim() ? "已绑网页" : "未绑网页";
       const agy = String(thread?.agyConversationId || "").trim() ? "AGY已联" : "待AGY";
-      return `${displayNameOf(thread)} · ${web} · ${agy}`;
+      const slot = isActiveSlot(thread) ? "" : "[已完成] ";
+      return `${slot}${displayNameOf(thread)} · ${web} · ${agy}`;
     }
 
     function activePairs() {
@@ -964,8 +1002,11 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         ? `Workflow · ${displayName}`
         : state.connected ? "Workflow · 未绑定此页" : "Antigravity Workflow";
       $("badge").textContent = hasThread ? `${state.inbox.length} 未读` : agyPair ? "⚡ AGY 等待配对" : "未绑定";
+      const slotLabel = !isActiveSlot(state.thread)
+        ? "[已完成]"
+        : state.thread?.agyConversationId ? "AGY已联" : "待AGY联通";
       $("thread").innerHTML = hasThread
-        ? `<b>${esc(displayName)}</b> · ${esc(state.thread?.project || "未命名项目")} · ${state.thread?.agyConversationId ? "AGY已联" : "待AGY联通"}`
+        ? `<b>${esc(displayName)}</b> · ${esc(state.thread?.project || "未命名项目")} · ${esc(slotLabel)}`
         : state.connected ? "此页尚未绑定：一键配对，或手动绑定已有链接" : "尚未握手：请在 Bridge 面板创建/连接工作流线程";
       const bindBox = $("bind-box");
       bindBox.style.display = state.connected && !hasThread ? "flex" : "none";
@@ -1075,14 +1116,25 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       if (stopButton) stopButton.disabled = Boolean(state.settings.emergencyStopped);
     }
 
-    function chooseThread(snapshotOrThreads) {
+    function chooseThread(snapshotOrThreads, options = {}) {
+      const snapshot = snapshotOrThreads && !Array.isArray(snapshotOrThreads) && typeof snapshotOrThreads === "object"
+        ? snapshotOrThreads
+        : null;
       const threads = Array.isArray(snapshotOrThreads)
         ? snapshotOrThreads
         : normalize(snapshotOrThreads?.threads, ["threads", "activeThreads", "items"]);
-      const currentPath = normalizePath(location.pathname);
-      const byPath = threads.find((thread) =>
-        String(thread?.webChatPath || "").trim() && normalizePath(thread?.webChatPath) === currentPath);
-      return byPath || null;
+      const matchedThreadId = String(
+        options.matchedThreadId ?? snapshot?.matchedThreadId ?? state.matchedThreadId ?? "",
+      ).trim();
+      const hasUnread = options.hasUnread ?? (
+        Number(snapshot?.unreadCount) > 0 || (Array.isArray(snapshot?.inbox) && snapshot.inbox.length > 0)
+      );
+      return chooseThreadForPage(threads, {
+        currentPath: location.pathname,
+        matchedThreadId,
+        hasUnread,
+        ...(options.unreadThreadIds ? { unreadThreadIds: options.unreadThreadIds } : {}),
+      });
     }
 
     function chooseInbox() {
@@ -1100,6 +1152,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       state.lastPath = currentPath;
       state.thread = null;
       state.threadId = "";
+      state.matchedThreadId = "";
       state.inbox = [];
       state.latest = null;
       state.inboxData = null;
@@ -1150,7 +1203,19 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
           ? snapshot.presence
           : { webTabs: [], agySessions: [] };
         state.pendingPairs = Array.isArray(snapshot?.pendingPairs) ? snapshot.pendingPairs : [];
-        const thread = chooseThread(state.threads);
+        state.matchedThreadId = String(snapshot?.matchedThreadId ?? stateReply?.matchedThreadId ?? "").trim();
+        const snapshotHasUnread = Number(snapshot?.unreadCount) > 0
+          || (Array.isArray(snapshot?.inbox) && snapshot.inbox.length > 0);
+        const unreadThreadIds = new Set();
+        if (snapshotHasUnread) {
+          const unreadId = String(requestedThreadId || state.matchedThreadId || "").trim();
+          if (unreadId) unreadThreadIds.add(unreadId);
+        }
+        const thread = chooseThread(state.threads, {
+          matchedThreadId: state.matchedThreadId,
+          hasUnread: snapshotHasUnread,
+          unreadThreadIds,
+        });
         state.thread = thread;
         state.threadId = thread ? threadIdOf(thread) : "";
         const leases = normalize(snapshot?.leases ?? snapshot?.fileLeases, ["leases", "fileLeases", "items"]);
@@ -1453,6 +1518,8 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
   mountWorkflowRelay();
   globalThis.mountWorkflowRelay = mountWorkflowRelay;
   globalThis.shouldAutoRelay = shouldAutoRelay;
+  globalThis.isActiveSlot = isActiveSlot;
+  globalThis.chooseThreadForPage = chooseThreadForPage;
 }
 
 export { };

@@ -189,6 +189,17 @@ function newestFirst(a, b) {
   return new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime();
 }
 
+export function isActiveSlot(thread) {
+  return String(thread?.status || 'active').toLowerCase() !== 'completed';
+}
+
+function preferredThread(matches = []) {
+  if (!matches.length) return null;
+  const active = matches.filter(isActiveSlot).sort(newestFirst);
+  if (active.length) return active[0];
+  return [...matches].sort(newestFirst)[0] || null;
+}
+
 export function cleanThreadTitle(value) {
   return String(value ?? '').trim().slice(0, 80);
 }
@@ -421,30 +432,29 @@ export class WorkflowStore {
     return this.state.lsRegistration;
   }
 
-  findThread({ threadId, webChatPath, agyConversationId } = {}) {
+  findThread({ threadId, webChatPath, agyConversationId, activeOnly = false } = {}) {
     const list = this.state.threads;
     if (threadId) {
       const found = list.find((thread) => thread.id === threadId);
       if (found) return found;
     }
     const normalizedWeb = normalizeWebChatPath(webChatPath);
+    const matches = [];
     if (normalizedWeb) {
-      const found = list.find((thread) => Boolean(thread.webChatPath)
-        && normalizeWebChatPath(thread.webChatPath) === normalizedWeb);
-      if (found) return found;
+      matches.push(...list.filter((thread) => Boolean(thread.webChatPath)
+        && normalizeWebChatPath(thread.webChatPath) === normalizedWeb));
     }
     if (agyConversationId) {
-      const found = list.find((thread) => thread.agyConversationId === agyConversationId);
-      if (found) return found;
+      matches.push(...list.filter((thread) => thread.agyConversationId === agyConversationId));
     }
-    return null;
+    const unique = [...new Set(matches)];
+    return preferredThread(activeOnly ? unique.filter(isActiveSlot) : unique);
   }
 
   findBindingConflict({ threadId = '', agyConversationId = '', webChatPath = '' } = {}) {
     const id = String(threadId || '').trim();
     const conversationId = String(agyConversationId || '').trim();
     const normalizedWeb = normalizeWebChatPath(webChatPath);
-    const isActiveSlot = (thread) => String(thread?.status || 'active').toLowerCase() !== 'completed';
     const agyThread = conversationId
       ? this.state.threads.find((thread) => (thread.id || thread.threadId) !== id
         && isActiveSlot(thread)
@@ -530,6 +540,7 @@ export class WorkflowStore {
       threadId: input.threadId,
       webChatPath: input.webChatPath,
       agyConversationId: input.agyConversationId,
+      activeOnly: input.activeOnly === true,
     });
     const created = !thread;
     if (!thread) thread = this.createThread(input);
@@ -583,6 +594,7 @@ export class WorkflowStore {
         ...input,
         ...(hasWebInput ? { webChatPath: normalizedWeb } : {}),
         status: 'active',
+        activeOnly: !String(input.threadId || '').trim(),
       });
       thread = result.thread;
       created = result.created;
@@ -598,6 +610,7 @@ export class WorkflowStore {
     const targetWeb = normalizeWebChatPath(thread.webChatPath);
     for (const other of this.state.threads) {
       if (other.id === thread.id) continue;
+      if (!isActiveSlot(other)) continue;
       let changed = false;
       if (agyConversationId && other.agyConversationId === agyConversationId) {
         other.agyConversationId = '';
@@ -642,8 +655,9 @@ export class WorkflowStore {
       thread = this.state.threads.find((item) => item.id === id) || null;
       if (!thread) throw { status: 404, message: 'Thread not found' };
     } else if (!createNew) {
-      thread = this.state.threads.find((item) => Boolean(item.webChatPath)
-        && normalizeWebChatPath(item.webChatPath) === normPath) || null;
+      thread = preferredThread(this.state.threads.filter((item) => isActiveSlot(item)
+        && Boolean(item.webChatPath)
+        && normalizeWebChatPath(item.webChatPath) === normPath));
     }
 
     if (strictConflict && !force) {
@@ -657,6 +671,7 @@ export class WorkflowStore {
     const applyExclusivity = () => {
       for (const other of this.state.threads) {
         if (other === thread) continue;
+        if (!isActiveSlot(other)) continue;
         if (Boolean(other.webChatPath) && normalizeWebChatPath(other.webChatPath) === normPath) {
           other.webChatPath = '';
           other.updatedAt = at;
@@ -667,6 +682,7 @@ export class WorkflowStore {
     if (thread) {
       applyExclusivity();
       thread.webChatPath = normPath;
+      thread.status = 'active';
       if (cleanThreadTitle(title)) thread.title = cleanThreadTitle(title);
       if (project && !thread.project) thread.project = String(project).trim();
       if (projectRoot && !thread.projectRoot) thread.projectRoot = String(projectRoot).trim();
@@ -717,12 +733,16 @@ export class WorkflowStore {
     const webFilterRaw = typeof filters.webChatPath === 'string' ? filters.webChatPath.trim() : '';
     const hasWebFilter = webFilterRaw !== '';
     const normalizedWeb = hasWebFilter ? normalizeWebChatPath(webFilterRaw) : '';
-    return this.state.threads
+    const matches = this.state.threads
       .filter((thread) => !filters.threadId || thread.id === filters.threadId)
       .filter((thread) => !hasWebFilter || (Boolean(thread.webChatPath)
         && normalizeWebChatPath(thread.webChatPath) === normalizedWeb))
-      .filter((thread) => !filters.agyConversationId || thread.agyConversationId === filters.agyConversationId)
-      .map(publicThread);
+      .filter((thread) => !filters.agyConversationId || thread.agyConversationId === filters.agyConversationId);
+    matches.sort((left, right) => {
+      const activeDiff = Number(isActiveSlot(right)) - Number(isActiveSlot(left));
+      return activeDiff || newestFirst(left, right);
+    });
+    return matches.map(publicThread);
   }
 
   sendMessage(input = {}) {
@@ -789,8 +809,12 @@ export class WorkflowStore {
   getInboxPage({ to = 'agy', threadId, webChatPath, agyConversationId, unreadOnly = false, afterId = '', limit = 0 } = {}) {
     let threadIds = null;
     const hasWebFilter = typeof webChatPath === 'string' && webChatPath.trim() !== '';
-    if (threadId || hasWebFilter || agyConversationId) {
+    if (threadId) {
       threadIds = new Set(this.getThreads({ threadId, webChatPath, agyConversationId }).map((thread) => thread.id));
+    } else if (hasWebFilter || agyConversationId) {
+      const matches = this.getThreads({ webChatPath, agyConversationId });
+      const selected = matches[0] || null;
+      threadIds = new Set(selected ? [selected.id] : []);
     }
     let filtered = this.state.messages
       .filter((message) => message.to === to)

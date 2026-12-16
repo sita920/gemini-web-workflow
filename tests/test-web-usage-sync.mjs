@@ -97,6 +97,44 @@ assert.equal(parsedEn.pctWeekly, 53);
 assert.equal(parsedEn.reset5hAt, new Date(2026, 11, 15, 16, 4, 0, 0).toISOString());
 assert.equal(parsedEn.resetWeeklyAt, new Date(2026, 11, 18, 2, 4, 0, 0).toISOString());
 
+/* ------------------------------------- completed-vs-active slot priority */
+
+const chooseThreadForPage = relayContext.chooseThreadForPage;
+assert.equal(typeof chooseThreadForPage, "function", "chooseThreadForPage must be exposed for tests");
+const completedSlot = { threadId: "th-done", webChatPath: "/app/chat", status: "completed", updatedAt: "2026-02-01T00:00:00Z" };
+const activeOldSlot = { threadId: "th-active-old", webChatPath: "/app/chat", status: "active", updatedAt: "2026-01-01T00:00:00Z" };
+const activeNewSlot = { threadId: "th-active-new", webChatPath: "/app/chat", status: "idle", updatedAt: "2026-03-01T00:00:00Z" };
+assert.equal(
+  chooseThreadForPage([completedSlot, activeOldSlot], { currentPath: "/app/chat" })?.threadId,
+  "th-active-old",
+  "active slot must beat a newer completed history slot",
+);
+assert.equal(
+  chooseThreadForPage([activeOldSlot, activeNewSlot, completedSlot], { currentPath: "/app/chat" })?.threadId,
+  "th-active-new",
+  "newest active slot wins",
+);
+assert.equal(
+  chooseThreadForPage([completedSlot], { currentPath: "/app/chat" }),
+  null,
+  "completed slot with no unread must not lock the page",
+);
+assert.equal(
+  chooseThreadForPage([completedSlot], { currentPath: "/app/chat", unreadThreadIds: new Set(["th-done"]) })?.threadId,
+  "th-done",
+  "completed slot with unread messages may still surface",
+);
+assert.equal(
+  chooseThreadForPage([completedSlot], { currentPath: "/app/chat", matchedThreadId: "th-done" })?.threadId,
+  "th-done",
+  "Hub matchedThreadId consistent with pathname is respected",
+);
+assert.equal(
+  chooseThreadForPage([completedSlot], { currentPath: "/app/other", matchedThreadId: "th-done" }),
+  null,
+  "Hub matchedThreadId for a different pathname is ignored",
+);
+
 /* ---------------------------------------------------- bridge op tests */
 
 const bridgeSource = readFileSync(path.join(webMount, "workflow_bg_bridge.js"), "utf8");

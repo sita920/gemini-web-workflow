@@ -3,7 +3,7 @@ import { randomBytes, randomUUID, timingSafeEqual, createHash } from 'node:crypt
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { WorkflowStore, PLUGIN_ROOT, resolveDataDir, publicThread, normalizeWebChatPath, atomicWriteFile } from './store.mjs';
+import { WorkflowStore, PLUGIN_ROOT, resolveDataDir, publicThread, normalizeWebChatPath, atomicWriteFile, isActiveSlot } from './store.mjs';
 import { createAgyClient } from './agy-client.mjs';
 import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, renderReceipt } from './protocol.mjs';
 import { isRateLimitText } from './quota.mjs';
@@ -318,9 +318,10 @@ export function createHubServer(options = {}) {
   function buildPresenceSnapshot() {
     prunePresence();
     const threads = store.getThreads();
+    const activeThreads = threads.filter(isActiveSlot);
     const webTabs = [...webPresence.values()]
       .map((entry) => {
-        const bound = threads.find((thread) => Boolean(thread.webChatPath)
+        const bound = activeThreads.find((thread) => Boolean(thread.webChatPath)
           && normalizeWebChatPath(thread.webChatPath) === entry.webChatPath);
         return {
           ...entry,
@@ -385,7 +386,7 @@ export function createHubServer(options = {}) {
       if (pinnedIds.has(entry.conversationId)) selected.push(entry);
     }
     const agySessions = selected.map((entry) => {
-      const bound = threads.find((thread) => thread.agyConversationId === entry.conversationId);
+      const bound = activeThreads.find((thread) => thread.agyConversationId === entry.conversationId);
       return {
         ...entry,
         boundThreadId: bound?.id || null,
@@ -882,7 +883,6 @@ export function createHubServer(options = {}) {
         json(res, 400, { ok: false, error: 'Valid Gemini webChatPath is required' });
         return;
       }
-      const isActiveSlot = (thread) => String(thread?.status || 'active').toLowerCase() !== 'completed';
       const existing = store.state.threads.find((thread) => isActiveSlot(thread)
         && thread.agyConversationId === agyConversationId
         && Boolean(thread.webChatPath)
