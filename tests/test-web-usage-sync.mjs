@@ -460,4 +460,12 @@ assert.equal(relayContext.shouldAutoRelay({ kind: "progress" }), false);
 assert.equal(relayContext.shouldAutoRelay({ kind: "chat", needsReply: false }), false);
 assert.equal(relayContext.shouldAutoRelay({ kind: "question", needsReply: true }), true);
 
+assert.equal(typeof relayContext.createConnectionStability, "function", "createConnectionStability must be exposed for tests");
+const stab = relayContext.createConnectionStability();
+assert.equal(stab.step(true, 1000), true);
+assert.equal(stab.step(false, 2000), true, "single transient failure within 12s should not flap to offline");
+assert.equal(stab.step(false, 3000), false, "second consecutive failure should mark offline");
+assert.equal(stab.step(true, 4000), true);
+assert.equal(stab.step(false, 20000), false, "stale healthy window past 12s should mark offline immediately");
+
 console.log("✔ test-web-usage-sync: all assertions passed");

@@ -554,6 +554,8 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
 
     const $ = (id) => shadow.getElementById(id);
     const state = {
+      disconnectStreak: 0,
+      lastHealthyAt: 0,
       connected: false,
       stateData: null,
       inbox: [],
@@ -1146,6 +1148,21 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         .sort((a, b) => toMs(a?.createdAt ?? a?.created) - toMs(b?.createdAt ?? b?.created));
     }
 
+    function setConnectedState(nextConnected, now = Date.now()) {
+      if (nextConnected) {
+        state.disconnectStreak = 0;
+        state.lastHealthyAt = now;
+        state.connected = true;
+        return;
+      }
+      state.disconnectStreak = (Number(state.disconnectStreak) || 0) + 1;
+      // Tolerate transient single-poll hiccups or brief background/service-worker wake delays.
+      if (state.connected && state.disconnectStreak < 2 && now - (Number(state.lastHealthyAt) || 0) < 12000) {
+        return;
+      }
+      state.connected = false;
+    }
+
     function resetForPathChange() {
       const currentPath = normalizePath(location.pathname);
       if (currentPath === state.lastPath) return false;
@@ -1225,7 +1242,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
           state.inbox = [];
           state.latest = null;
           state.inboxData = null;
-          state.connected = true;
+          setConnectedState(true);
           state.error = "";
         } else {
           try {
@@ -1245,15 +1262,15 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
             state.latest = priority
               .map((kind) => [...state.inbox].reverse().find((item) => String(item?.kind || "").toLowerCase() === kind))
               .find(Boolean) || state.inbox[0] || null;
-            state.connected = true;
+            setConnectedState(true);
             state.error = "";
           } catch (inboxError) {
-            state.connected = false;
+            setConnectedState(false);
             state.error = inboxError?.message || String(inboxError);
           }
         }
       } catch (error) {
-        state.connected = false;
+        setConnectedState(false);
         state.error = error?.message || String(error);
       } finally {
         state.polling = false;
@@ -1520,6 +1537,28 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
   globalThis.shouldAutoRelay = shouldAutoRelay;
   globalThis.isActiveSlot = isActiveSlot;
   globalThis.chooseThreadForPage = chooseThreadForPage;
+  globalThis.createConnectionStability = () => {
+    let connected = false;
+    let disconnectStreak = 0;
+    let lastHealthyAt = 0;
+    return {
+      step(nextConnected, now = Date.now()) {
+        if (nextConnected) {
+          disconnectStreak = 0;
+          lastHealthyAt = now;
+          connected = true;
+        } else {
+          disconnectStreak += 1;
+          if (!(connected && disconnectStreak < 2 && now - lastHealthyAt < 12000)) {
+            connected = false;
+          }
+        }
+        return connected;
+      },
+      get connected() { return connected; },
+      get disconnectStreak() { return disconnectStreak; },
+    };
+  };
 }
 
 export { };

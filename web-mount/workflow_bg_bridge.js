@@ -97,6 +97,10 @@ async function hubRequest(path, { method = "GET", body, _retried = false } = {})
     if (error?.name === "AbortError") {
       throw Object.assign(new Error("Hub request timed out."), { code: "timeout" });
     }
+    if (!_retried && (error?.code === "timeout" || error instanceof TypeError)) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      return hubRequest(path, { method, body, _retried: true });
+    }
     throw error;
   } finally {
     clearTimeout(timer);
