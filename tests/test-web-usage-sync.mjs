@@ -472,14 +472,13 @@ assert.equal(typeof relayContext.prependWebFirstTurnHeader, "function", "prepend
 const pairedActive = { threadId: "th-live-1", title: "My AGY Win", agyConversationId: "conv-1", status: "active" };
 const firstTurn = relayContext.prependWebFirstTurnHeader("帮我排查一个构建问题", {
   thread: pairedActive,
-  relayPolicy: { charterLine: "[分工与路由] 测试宪章" },
   alreadyBriefed: false,
 });
 assert.equal(firstTurn.injected, true);
-assert.match(firstTurn.text, /^\[已结对 AGY「My AGY Win」· thread:th-live-1\] \[分工与路由\] 测试宪章\n帮我排查一个构建问题$/);
+assert.equal(firstTurn.text, "[AGY已联·th:th-live-1 默认Web直接自办，非明确重活勿派AGY]\n帮我排查一个构建问题");
+assert.ok(firstTurn.header.length <= 80, "first-turn header must stay compact");
 const secondTurn = relayContext.prependWebFirstTurnHeader("继续下一个任务", {
   thread: pairedActive,
-  relayPolicy: { charterLine: "[分工与路由] 测试宪章" },
   alreadyBriefed: true,
 });
 assert.equal(secondTurn.injected, false);
@@ -489,7 +488,7 @@ const completedTurn = relayContext.prependWebFirstTurnHeader("已完成线程不
   alreadyBriefed: false,
 });
 assert.equal(completedTurn.injected, false);
-const dupTurn = relayContext.prependWebFirstTurnHeader("[已结对 AGY「My AGY Win」· thread:th-live-1] 原文", {
+const dupTurn = relayContext.prependWebFirstTurnHeader("[AGY已联·th:th-live-1 默认Web直接自办，非明确重活勿派AGY]\n原文", {
   thread: pairedActive,
   alreadyBriefed: false,
 });

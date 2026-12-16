@@ -359,9 +359,20 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     return !isNoReply(message, policy);
   }
 
+  function briefStorage() {
+    try {
+      if (typeof localStorage !== "undefined" && localStorage) return localStorage;
+    } catch { /* fall back */ }
+    try {
+      if (typeof sessionStorage !== "undefined" && sessionStorage) return sessionStorage;
+    } catch { /* unavailable */ }
+    return null;
+  }
+
   function loadBriefedPaths() {
     try {
-      const raw = sessionStorage.getItem(BRIEFED_PATHS_KEY);
+      const storage = briefStorage();
+      const raw = storage ? storage.getItem(BRIEFED_PATHS_KEY) : null;
       const list = raw ? JSON.parse(raw) : [];
       return Array.isArray(list) ? list.filter((item) => typeof item === "string") : [];
     } catch {
@@ -371,9 +382,10 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
 
   function saveBriefedPaths(paths) {
     try {
-      sessionStorage.setItem(BRIEFED_PATHS_KEY, JSON.stringify([...paths]));
+      const storage = briefStorage();
+      if (storage) storage.setItem(BRIEFED_PATHS_KEY, JSON.stringify([...paths]));
     } catch {
-      /* sessionStorage unavailable */
+      /* storage unavailable */
     }
   }
 
@@ -654,8 +666,20 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     function briefKey() {
       const path = normalizePath(location.pathname || "/");
       const tid = String(state.threadId || "").trim();
-      const hash = String(state.relayPolicy?.charterHash || "default");
-      return `${path}#${tid}@${hash}`;
+      return `${path}#${tid}`;
+    }
+
+    function pageAlreadyBriefed(tid) {
+      try {
+        const queries = document.querySelectorAll("user-query");
+        for (const node of queries) {
+          const t = node.textContent || "";
+          if (t.includes(`[AGY已联`) || t.includes(`[已结对 AGY`) || (tid && t.includes(`thread:${tid}`))) {
+            return true;
+          }
+        }
+      } catch { /* ignore */ }
+      return false;
     }
 
     function briefPrefix() {
@@ -1517,6 +1541,10 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       const composer = findComposer();
       if (!composer) return false;
       const raw = composerText(composer);
+      if (pageAlreadyBriefed(state.threadId)) {
+        markBriefed();
+        return false;
+      }
       const result = prependWebFirstTurnHeader(raw, {
         thread: state.thread,
         relayPolicy: state.relayPolicy,
@@ -1587,20 +1615,18 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     }
   }
 
-  function buildWebFirstTurnHeader({ thread, relayPolicy } = {}) {
+  function buildWebFirstTurnHeader({ thread } = {}) {
     if (!thread || !isActiveSlot(thread)) return "";
     const tid = String(thread.threadId || thread.id || "").trim();
     const agyId = String(thread.agyConversationId || "").trim();
     if (!tid || !agyId) return "";
-    const name = String(thread.displayName || thread.title || thread.project || agyId.slice(0, 8)).trim();
-    const charter = String(relayPolicy?.charterLine || CHARTER_LINE).trim();
-    return `[已结对 AGY「${name}」· thread:${tid}] ${charter}`;
+    return `[AGY已联·th:${tid} 默认Web直接自办，非明确重活勿派AGY]`;
   }
 
   function prependWebFirstTurnHeader(rawText, { thread, relayPolicy, alreadyBriefed = false } = {}) {
     const text = String(rawText || "");
     if (!text.trim() || alreadyBriefed) return { text, injected: false };
-    if (/^\s*(\[已结对 AGY|\[分工与路由\]|\[Antigravity 回执\])/.test(text)) {
+    if (/^\s*(\[AGY已联|\[已结对 AGY|\[分工与路由\]|\[Antigravity 回执\])/.test(text)) {
       return { text, injected: false, alreadyHasHeader: true };
     }
     const header = buildWebFirstTurnHeader({ thread, relayPolicy });
