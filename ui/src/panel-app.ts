@@ -1800,20 +1800,24 @@ function bindEvents(): void {
     renderPairing();
   });
   $("btn-show-pair-top").addEventListener("click", () => {
+    state.userPickedAgyConv = false;
+    state.selectedAgyConvId = "";
     state.showPairing = true;
-    state.manageExpanded = false;
-    renderHero();
-    renderAgyConvPicker();
-    renderPairing();
+    state.manageExpanded = true;
+    renderAll();
+    void refresh(true);
   });
   $("btn-manage-conn").addEventListener("click", () => {
     state.manageExpanded = !state.manageExpanded;
     renderHero();
   });
   $("btn-hero-switch").addEventListener("click", () => {
+    state.userPickedAgyConv = false;
+    state.selectedAgyConvId = "";
     state.showPairing = true;
     state.manageExpanded = true;
     renderAll();
+    void refresh(true);
   });
   $("btn-follow-active").addEventListener("click", () => {
     state.userPickedAgyConv = false;

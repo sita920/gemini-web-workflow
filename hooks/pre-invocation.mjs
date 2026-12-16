@@ -122,6 +122,12 @@ async function main(input) {
     && new Date(lease.expiresAt).getTime() > now
   ));
 
+  const hasPendingWork = Boolean(unread.length || webLeases.length);
+  const needsRoleBrief = Boolean(currentWebPath) && (
+    needsCharter
+    || (hasPendingWork && (prevThreadId !== thread.id || prevWebPath !== currentWebPath))
+  );
+
   const unreadSig = unread.map((m) => String(m.id || '')).sort().join(',');
   const leaseSig = webLeases
     .map((l) => `${String(l.id || '')}:${[...new Set(l.paths || [])].sort().join(',')}`)
@@ -134,6 +140,7 @@ async function main(input) {
   const emergencyChanged = emergencySig === '1' && emergencySig !== prevEmergencySig;
 
   const stateMutated = needsCharter
+    || needsRoleBrief
     || routingChanged
     || (prevRouting !== 'balanced' && routing.mode === 'balanced')
     || unreadSig !== prevUnreadSig
@@ -153,14 +160,14 @@ async function main(input) {
     saveBriefState(briefState);
   }
 
-  if (!needsCharter && !routingChanged && !unreadChanged && !leaseChanged && !emergencyChanged) return output({});
+  if (!needsCharter && !needsRoleBrief && !routingChanged && !unreadChanged && !leaseChanged && !emergencyChanged) return output({});
 
   const parts = [];
   if (needsCharter) {
     parts.push(`[WEB-WORKFLOW CHARTER] ${DEFAULT_ROLE_CHARTER}`);
-    if (currentWebPath) {
-      parts.push(`[WEB-WORKFLOW PAIRED] This window is linked to Gemini Web (${currentWebPath}, thread ${thread.id}). Report completed work via workflow_complete_task or workflow_send_to_web (plain chat text is NOT auto-relayed to Web).`);
-    }
+  }
+  if (needsRoleBrief) {
+    parts.push(`[WEB-WORKFLOW PAIRED] This window is paired 1:1 with Gemini Web (${currentWebPath}, thread ${thread.id}). Follow the division of labor: Web handles architecture/audit/review and self-closes within ~90% capability (no small tasks to AGY); AGY handles multi-round build/debug, parallel/heavy regressions, service restarts & restricted envs. Report via workflow_complete_task or workflow_send_to_web (plain text is NOT auto-relayed to Web).`);
   }
   if (routingChanged || (routing.mode !== 'balanced' && unreadChanged)) {
     parts.push(`[WEB-WORKFLOW ROUTING] [${routing.mode}] ${routing.hint}`);
