@@ -882,7 +882,9 @@ export function createHubServer(options = {}) {
         json(res, 400, { ok: false, error: 'Valid Gemini webChatPath is required' });
         return;
       }
-      const existing = store.state.threads.find((thread) => thread.agyConversationId === agyConversationId
+      const isActiveSlot = (thread) => String(thread?.status || 'active').toLowerCase() !== 'completed';
+      const existing = store.state.threads.find((thread) => isActiveSlot(thread)
+        && thread.agyConversationId === agyConversationId
         && Boolean(thread.webChatPath)
         && normalizeWebChatPath(thread.webChatPath) === webChatPath);
       if (existing) {

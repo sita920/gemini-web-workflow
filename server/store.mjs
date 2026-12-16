@@ -444,12 +444,16 @@ export class WorkflowStore {
     const id = String(threadId || '').trim();
     const conversationId = String(agyConversationId || '').trim();
     const normalizedWeb = normalizeWebChatPath(webChatPath);
+    const isActiveSlot = (thread) => String(thread?.status || 'active').toLowerCase() !== 'completed';
     const agyThread = conversationId
       ? this.state.threads.find((thread) => (thread.id || thread.threadId) !== id
+        && isActiveSlot(thread)
         && String(thread.agyConversationId || '') === conversationId)
       : null;
     const webThread = normalizedWeb
-      ? this.state.threads.find((thread) => (thread.id || thread.threadId) !== id && Boolean(thread.webChatPath)
+      ? this.state.threads.find((thread) => (thread.id || thread.threadId) !== id
+        && isActiveSlot(thread)
+        && Boolean(thread.webChatPath)
         && normalizeWebChatPath(thread.webChatPath) === normalizedWeb)
       : null;
     if (!agyThread && !webThread) return null;
