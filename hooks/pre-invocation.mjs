@@ -89,7 +89,11 @@ async function main(input) {
   await syncLsRegistration(state, conversationId);
   if (!conversationId || !state) return output({});
 
-  const thread = (state.threads || []).find((item) => item.agyConversationId === conversationId);
+  const activeMatches = (state.threads || [])
+    .filter((item) => item.agyConversationId === conversationId
+      && String(item?.status || 'active').toLowerCase() !== 'completed')
+    .sort((a, b) => (Date.parse(b.updatedAt || b.createdAt || '') || 0) - (Date.parse(a.updatedAt || a.createdAt || '') || 0));
+  const thread = activeMatches[0] || null;
   if (!thread) return output({});
 
   const briefState = readBriefState();
@@ -101,6 +105,8 @@ async function main(input) {
   const prevUnreadSig = typeof prevEntry === 'object' && prevEntry ? String(prevEntry.unreadSig || '') : '';
   const prevLeaseSig = typeof prevEntry === 'object' && prevEntry ? String(prevEntry.leaseSig || '') : '';
   const prevEmergencySig = typeof prevEntry === 'object' && prevEntry ? String(prevEntry.emergencySig || '0') : '0';
+  const prevTurns = typeof prevEntry === 'object' && prevEntry ? (Number(prevEntry.turnsSinceBrief) || 0) : 0;
+  const prevBriefAt = typeof prevEntry === 'object' && prevEntry ? (Number(prevEntry.lastBriefAt) || 0) : 0;
   const currentWebPath = String(thread.webChatPath || '').trim();
   const routing = evaluateRouting({
     quotaState: state.quota || {},
@@ -122,9 +128,17 @@ async function main(input) {
     && new Date(lease.expiresAt).getTime() > now
   ));
 
+  const remindTurns = Math.max(2, Number(process.env.GEMINI_WEB_WORKFLOW_BRIEF_REMIND_TURNS) || 10);
+  const remindMs = Math.max(60_000, Number(process.env.GEMINI_WEB_WORKFLOW_BRIEF_REMIND_MS) || 30 * 60_000);
+  const nextTurns = prevTurns + 1;
+  const periodicRemind = Boolean(currentWebPath)
+    && !needsCharter
+    && (nextTurns >= remindTurns || (prevBriefAt > 0 && now - prevBriefAt >= remindMs));
+
   const hasPendingWork = Boolean(unread.length || webLeases.length);
   const needsRoleBrief = Boolean(currentWebPath) && (
     needsCharter
+    || periodicRemind
     || (hasPendingWork && (prevThreadId !== thread.id || prevWebPath !== currentWebPath))
   );
 
@@ -139,26 +153,19 @@ async function main(input) {
   const leaseChanged = Boolean(leaseSig) && leaseSig !== prevLeaseSig;
   const emergencyChanged = emergencySig === '1' && emergencySig !== prevEmergencySig;
 
-  const stateMutated = needsCharter
-    || needsRoleBrief
-    || routingChanged
-    || (prevRouting !== 'balanced' && routing.mode === 'balanced')
-    || unreadSig !== prevUnreadSig
-    || leaseSig !== prevLeaseSig
-    || emergencySig !== prevEmergencySig;
-
-  if (stateMutated) {
-    briefState[conversationId] = {
-      charter: CHARTER_HASH,
-      routing: routing.mode,
-      threadId: thread.id,
-      webChatPath: currentWebPath,
-      unreadSig,
-      leaseSig,
-      emergencySig,
-    };
-    saveBriefState(briefState);
-  }
+  const didBrief = needsCharter || needsRoleBrief;
+  briefState[conversationId] = {
+    charter: CHARTER_HASH,
+    routing: routing.mode,
+    threadId: thread.id,
+    webChatPath: currentWebPath,
+    unreadSig,
+    leaseSig,
+    emergencySig,
+    turnsSinceBrief: didBrief ? 0 : nextTurns,
+    lastBriefAt: didBrief ? now : (prevBriefAt || now),
+  };
+  saveBriefState(briefState);
 
   if (!needsCharter && !needsRoleBrief && !routingChanged && !unreadChanged && !leaseChanged && !emergencyChanged) return output({});
 
@@ -167,7 +174,9 @@ async function main(input) {
     parts.push(`[WEB-WORKFLOW CHARTER] ${DEFAULT_ROLE_CHARTER}`);
   }
   if (needsRoleBrief) {
-    parts.push(`[WEB-WORKFLOW PAIRED] This window is paired 1:1 with Gemini Web (${currentWebPath}, thread ${thread.id}). Follow the division of labor: Web handles architecture/audit/review and self-closes within ~90% capability (no small tasks to AGY); AGY handles multi-round build/debug, parallel/heavy regressions, service restarts & restricted envs. Report via workflow_complete_task or workflow_send_to_web (plain text is NOT auto-relayed to Web).`);
+    parts.push(periodicRemind && !needsCharter
+      ? `[WEB-WORKFLOW PAIRED] Reminder: paired 1:1 with Gemini Web (${currentWebPath}, thread ${thread.id}). Respect role boundaries (Web ~90% self-close; AGY heavy build/debug/regressions/restarts) and report via workflow_complete_task or workflow_send_to_web.`
+      : `[WEB-WORKFLOW PAIRED] This window is paired 1:1 with Gemini Web (${currentWebPath}, thread ${thread.id}). Follow the division of labor: Web handles architecture/audit/review and self-closes within ~90% capability (no small tasks to AGY); AGY handles multi-round build/debug, parallel/heavy regressions, service restarts & restricted envs. Report via workflow_complete_task or workflow_send_to_web (plain text is NOT auto-relayed to Web).`);
   }
   if (routingChanged || (routing.mode !== 'balanced' && unreadChanged)) {
     parts.push(`[WEB-WORKFLOW ROUTING] [${routing.mode}] ${routing.hint}`);

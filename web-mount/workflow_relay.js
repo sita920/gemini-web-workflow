@@ -652,9 +652,10 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     const idleMs = () => Math.max(1000, Number(state.relayPolicy?.idleMs || 2500));
 
     function briefKey() {
-      const path = location.pathname || "/";
+      const path = normalizePath(location.pathname || "/");
+      const tid = String(state.threadId || "").trim();
       const hash = String(state.relayPolicy?.charterHash || "default");
-      return `${path}@${hash}`;
+      return `${path}#${tid}@${hash}`;
     }
 
     function briefPrefix() {
@@ -1507,6 +1508,60 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         schedule();
       }, document.hidden ? 10000 : 3000);
     }
+    let injectingFirstTurn = false;
+    function maybeInjectFirstTurnHeader(event) {
+      if (injectingFirstTurn || state.autoSending) return false;
+      if (!state.connected || !state.thread || !state.threadId) return false;
+      if (!isActiveSlot(state.thread) || !String(state.thread.agyConversationId || "").trim()) return false;
+      if (normalizePath(state.thread.webChatPath || "") !== normalizePath(location.pathname)) return false;
+      const composer = findComposer();
+      if (!composer) return false;
+      const raw = composerText(composer);
+      const result = prependWebFirstTurnHeader(raw, {
+        thread: state.thread,
+        relayPolicy: state.relayPolicy,
+        alreadyBriefed: state.briefedPaths.has(briefKey()),
+      });
+      if (result.alreadyHasHeader) {
+        markBriefed();
+        return false;
+      }
+      if (!result.injected) return false;
+      if (!insertComposer(result.text)) return false;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      markBriefed();
+      injectingFirstTurn = true;
+      const retrySend = (attempt) => {
+        if (clickSend()) {
+          injectingFirstTurn = false;
+          return;
+        }
+        if (attempt < 2) {
+          setTimeout(() => retrySend(attempt + 1), 120);
+          return;
+        }
+        injectingFirstTurn = false;
+      };
+      setTimeout(() => retrySend(0), 60);
+      return true;
+    }
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
+      const composer = findComposer();
+      if (!composer || !(event.target instanceof Node) || !composer.contains(event.target)) return;
+      maybeInjectFirstTurnHeader(event);
+    }, true);
+
+    document.addEventListener("click", (event) => {
+      if (injectingFirstTurn || !(event.target instanceof Element)) return;
+      if (event.target.closest(`#${HOST_ID}`)) return;
+      const btn = sendButton();
+      if (!btn || !btn.contains(event.target)) return;
+      maybeInjectFirstTurnHeader(event);
+    }, true);
+
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) {
         poll().finally(schedule);
@@ -1532,11 +1587,34 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     }
   }
 
+  function buildWebFirstTurnHeader({ thread, relayPolicy } = {}) {
+    if (!thread || !isActiveSlot(thread)) return "";
+    const tid = String(thread.threadId || thread.id || "").trim();
+    const agyId = String(thread.agyConversationId || "").trim();
+    if (!tid || !agyId) return "";
+    const name = String(thread.displayName || thread.title || thread.project || agyId.slice(0, 8)).trim();
+    const charter = String(relayPolicy?.charterLine || CHARTER_LINE).trim();
+    return `[已结对 AGY「${name}」· thread:${tid}] ${charter}`;
+  }
+
+  function prependWebFirstTurnHeader(rawText, { thread, relayPolicy, alreadyBriefed = false } = {}) {
+    const text = String(rawText || "");
+    if (!text.trim() || alreadyBriefed) return { text, injected: false };
+    if (/^\s*(\[已结对 AGY|\[分工与路由\]|\[Antigravity 回执\])/.test(text)) {
+      return { text, injected: false, alreadyHasHeader: true };
+    }
+    const header = buildWebFirstTurnHeader({ thread, relayPolicy });
+    if (!header) return { text, injected: false };
+    return { text: `${header}\n${text}`, injected: true, header };
+  }
+
   mountWorkflowRelay();
   globalThis.mountWorkflowRelay = mountWorkflowRelay;
   globalThis.shouldAutoRelay = shouldAutoRelay;
   globalThis.isActiveSlot = isActiveSlot;
   globalThis.chooseThreadForPage = chooseThreadForPage;
+  globalThis.buildWebFirstTurnHeader = buildWebFirstTurnHeader;
+  globalThis.prependWebFirstTurnHeader = prependWebFirstTurnHeader;
   globalThis.createConnectionStability = () => {
     let connected = false;
     let disconnectStreak = 0;

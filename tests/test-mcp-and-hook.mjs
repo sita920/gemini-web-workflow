@@ -295,6 +295,43 @@ try {
   assert.match(linkedAfterRebind.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW CHARTER/);
   assert.match(linkedAfterRebind.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW PAIRED/);
   assert.match(linkedAfterRebind.injectSteps[0].systemMessage.systemMessage, /\/app\/repaired-web-tab/);
+
+  // Periodic anti-amnesia reminder triggers after threshold turns without spamming every turn.
+  const quietTurn1 = await runHook({ conversationId: 'conv-hook-1', artifactDirectoryPath: root }, { GEMINI_WEB_WORKFLOW_BRIEF_REMIND_TURNS: '3' });
+  assert.deepEqual(quietTurn1, {});
+  const quietTurn2 = await runHook({ conversationId: 'conv-hook-1', artifactDirectoryPath: root }, { GEMINI_WEB_WORKFLOW_BRIEF_REMIND_TURNS: '3' });
+  assert.deepEqual(quietTurn2, {});
+  const remindTurn3 = await runHook({ conversationId: 'conv-hook-1', artifactDirectoryPath: root }, { GEMINI_WEB_WORKFLOW_BRIEF_REMIND_TURNS: '3' });
+  assert.match(remindTurn3.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW PAIRED/);
+  assert.match(remindTurn3.injectSteps[0].systemMessage.systemMessage, /Reminder:/);
+  assert.doesNotMatch(remindTurn3.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW CHARTER/);
+
+  // Completed historical thread on the same conversationId must NOT hijack a newer active thread.
+  const hijackState = JSON.parse(readFileSync(join(dataDir, 'workflow-state.json'), 'utf-8'));
+  hijackState.threads.unshift({
+    id: 'completed-old-thread',
+    title: 'Old Completed',
+    project: 'old',
+    webChatPath: '/app/old-completed',
+    agyConversationId: 'conv-hook-hijack',
+    status: 'completed',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  });
+  hijackState.threads.push({
+    id: 'active-new-thread',
+    title: 'New Active',
+    project: 'new',
+    webChatPath: '/app/new-active',
+    agyConversationId: 'conv-hook-hijack',
+    status: 'active',
+    updatedAt: '2026-12-16T00:00:00.000Z',
+  });
+  writeFileSync(join(dataDir, 'workflow-state.json'), JSON.stringify(hijackState));
+  const activeHook = await runHook({ conversationId: 'conv-hook-hijack', artifactDirectoryPath: root });
+  assert.match(activeHook.injectSteps[0].systemMessage.systemMessage, /\/app\/new-active/);
+  assert.match(activeHook.injectSteps[0].systemMessage.systemMessage, /Thread: active-new-thread/);
+  assert.doesNotMatch(activeHook.injectSteps[0].systemMessage.systemMessage, /\/app\/old-completed/);
+
   assert.deepEqual(await runPortableHook({ conversationId: 'conv-unlinked', artifactDirectoryPath: root }), {});
 
   rpc = startRpcClient({ ANTIGRAVITY_CONVERSATION_ID: 'conv-host-mcp' });

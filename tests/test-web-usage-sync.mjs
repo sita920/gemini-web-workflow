@@ -468,4 +468,32 @@ assert.equal(stab.step(false, 3000), false, "second consecutive failure should m
 assert.equal(stab.step(true, 4000), true);
 assert.equal(stab.step(false, 20000), false, "stale healthy window past 12s should mark offline immediately");
 
+assert.equal(typeof relayContext.prependWebFirstTurnHeader, "function", "prependWebFirstTurnHeader must be exposed for tests");
+const pairedActive = { threadId: "th-live-1", title: "My AGY Win", agyConversationId: "conv-1", status: "active" };
+const firstTurn = relayContext.prependWebFirstTurnHeader("帮我排查一个构建问题", {
+  thread: pairedActive,
+  relayPolicy: { charterLine: "[分工与路由] 测试宪章" },
+  alreadyBriefed: false,
+});
+assert.equal(firstTurn.injected, true);
+assert.match(firstTurn.text, /^\[已结对 AGY「My AGY Win」· thread:th-live-1\] \[分工与路由\] 测试宪章\n帮我排查一个构建问题$/);
+const secondTurn = relayContext.prependWebFirstTurnHeader("继续下一个任务", {
+  thread: pairedActive,
+  relayPolicy: { charterLine: "[分工与路由] 测试宪章" },
+  alreadyBriefed: true,
+});
+assert.equal(secondTurn.injected, false);
+assert.equal(secondTurn.text, "继续下一个任务");
+const completedTurn = relayContext.prependWebFirstTurnHeader("已完成线程不应注入", {
+  thread: { ...pairedActive, status: "completed" },
+  alreadyBriefed: false,
+});
+assert.equal(completedTurn.injected, false);
+const dupTurn = relayContext.prependWebFirstTurnHeader("[已结对 AGY「My AGY Win」· thread:th-live-1] 原文", {
+  thread: pairedActive,
+  alreadyBriefed: false,
+});
+assert.equal(dupTurn.injected, false);
+assert.equal(dupTurn.alreadyHasHeader, true);
+
 console.log("✔ test-web-usage-sync: all assertions passed");
