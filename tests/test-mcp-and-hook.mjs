@@ -583,9 +583,17 @@ try {
   assert.equal(mcpCross.structuredContent.status, 409);
   assert.equal(mcpCross.structuredContent.conflict, true);
   assert.equal(mcpCross.structuredContent.conflictSide, 'both');
+  const mcpStayBound = await rpc.request('tools/call', {
+    name: 'workflow_complete_task',
+    arguments: { threadId: mcpSlotAId, summary: 'mcp slot A keep-bound report', needsReply: false },
+  });
+  assert.equal(mcpStayBound.structuredContent.thread.status, 'active');
+  const mcpStayState = await api('/api/state');
+  assert.equal(mcpStayState.json.presence.webTabs.find((tab) => tab.webChatPath === '/app/mcp-win-a').boundThreadId, mcpSlotAId);
+  assert.equal(mcpStayState.json.presence.agySessions.find((entry) => entry.conversationId === 'conv-mcp-win-a').boundThreadId, mcpSlotAId);
   await rpc.request('tools/call', {
     name: 'workflow_complete_task',
-    arguments: { threadId: mcpSlotAId, summary: 'mcp slot A report', needsReply: false },
+    arguments: { threadId: mcpSlotAId, summary: 'mcp slot A report', needsReply: false, closeThread: true },
   });
   const mcpSlotState = await api('/api/state');
   assert.equal(mcpSlotState.json.presence.webTabs.find((tab) => tab.webChatPath === '/app/mcp-win-a').boundThreadId, null);

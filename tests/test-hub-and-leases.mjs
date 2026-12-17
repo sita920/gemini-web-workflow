@@ -460,6 +460,7 @@ try {
   });
   assert.equal(complete.status, 200);
   assert.equal(complete.json.task.status, 'completed');
+  assert.equal(complete.json.thread.status, 'active');
   assert.equal(complete.json.message.to, 'web');
   assert.equal(complete.json.message.needsReply, false);
   assert.equal(complete.json.mirror.ok, true);
@@ -478,7 +479,7 @@ try {
   assert.equal((await api('/api/threads?threadId=' + threadId)).json.threads[0].autoRelayCount, 1);
   await api('/api/settings', { method: 'POST', body: { autoRelayEnabled: true } });
   const completedAfterToggle = (await api('/api/threads?threadId=' + threadId)).json.threads[0];
-  assert.equal(completedAfterToggle.status, 'completed');
+  assert.equal(completedAfterToggle.status, 'active');
   assert.equal(completedAfterToggle.autoRelayCount, 0);
   await api('/api/settings', { method: 'POST', body: { autoRelayEnabled: false } });
 
@@ -1234,10 +1235,21 @@ try {
   assert.equal(parallelAgyA.boundThreadId, slotAId);
   assert.equal(parallelAgyB.boundThreadId, slotBId);
 
-  // Completed slots become unbound and reusable, while newest active slots win lookups.
+  // Default completeTask keeps the 1:1 window pair connected for follow-up tasks (no phantom reconnect).
+  const slotStayBound = await api('/api/tasks/complete', {
+    method: 'POST',
+    body: { threadId: slotAId, summary: 'slot-a stay-bound report', needsReply: false },
+  });
+  assert.equal(slotStayBound.status, 200);
+  assert.equal(slotStayBound.json.thread.status, 'active');
+  const stayBoundState = await api('/api/state');
+  assert.equal(stayBoundState.json.presence.webTabs.find((tab) => tab.webChatPath === '/app/slot-a').boundThreadId, slotAId);
+  assert.equal(stayBoundState.json.presence.agySessions.find((entry) => entry.conversationId === 'conv-slot-a').boundThreadId, slotAId);
+
+  // Explicitly closing a slot (closeThread: true) makes it unbound and reusable, while newest active slots win lookups.
   const slotComplete = await api('/api/tasks/complete', {
     method: 'POST',
-    body: { threadId: slotAId, summary: 'slot-a completion report', needsReply: false },
+    body: { threadId: slotAId, summary: 'slot-a completion report', needsReply: false, closeThread: true },
   });
   assert.equal(slotComplete.status, 200);
   assert.equal(store.findThread({ webChatPath: '/app/slot-a' }).id, slotAId);
@@ -1296,7 +1308,7 @@ try {
   const slotEId = slotE.json.thread.id;
   await api('/api/tasks/complete', {
     method: 'POST',
-    body: { threadId: slotEId, summary: 'slot-e complete', needsReply: false },
+    body: { threadId: slotEId, summary: 'slot-e complete', needsReply: false, closeThread: true },
   });
   const reactivated = await api('/api/threads/link-agy', {
     method: 'POST',
@@ -1315,7 +1327,7 @@ try {
   const slotFId = slotF.json.thread.id;
   await api('/api/tasks/complete', {
     method: 'POST',
-    body: { threadId: slotFId, summary: 'slot-f complete', needsReply: false },
+    body: { threadId: slotFId, summary: 'slot-f complete', needsReply: false, closeThread: true },
   });
   const freshAgy = await api('/api/threads/link-agy', {
     method: 'POST',
@@ -1334,7 +1346,7 @@ try {
   const slotGId = slotG.json.thread.id;
   await api('/api/tasks/complete', {
     method: 'POST',
-    body: { threadId: slotGId, summary: 'slot-g complete', needsReply: false },
+    body: { threadId: slotGId, summary: 'slot-g complete', needsReply: false, closeThread: true },
   });
   const freshWeb = await api('/api/threads/bind-web', {
     method: 'POST',

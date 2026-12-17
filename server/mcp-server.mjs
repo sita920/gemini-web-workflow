@@ -458,7 +458,7 @@ const tools = [
   },
   {
     name: 'workflow_complete_task',
-    description: 'Mark the current AGY task complete and auto-relay summary, diff, and verification to Web (task_report is always auto-relayed even when needsReply=false).',
+    description: 'Mark the current AGY task complete and auto-relay summary, diff, and verification to Web (task_report is always auto-relayed even when needsReply=false; keeps the 1:1 thread active unless closeThread=true).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -472,6 +472,7 @@ const tools = [
         nextAction: { type: 'string' },
         releaseLeases: { type: 'boolean' },
         needsReply: { type: 'boolean', description: 'Whether Web should reply back to AGY after reviewing (false still auto-relays the completion report to Web).' },
+        closeThread: { type: 'boolean', description: 'Optional: also close/disconnect the 1:1 thread slot after reporting (default false keeps the window pair connected).' },
       },
       required: ['threadId', 'summary'],
       additionalProperties: false,

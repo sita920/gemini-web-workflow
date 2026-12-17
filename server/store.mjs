@@ -1006,7 +1006,7 @@ export class WorkflowStore {
     return task;
   }
 
-  completeTask({ threadId, taskId, summary, filesChanged, diffStat, verification, openQuestions, nextAction, releaseLeases = true, needsReply = true }) {
+  completeTask({ threadId, taskId, summary, filesChanged, diffStat, verification, openQuestions, nextAction, releaseLeases = true, needsReply = true, closeThread = false }) {
     const thread = this.findThread({ threadId });
     if (!thread) return { ok: false, error: 'Thread not found' };
     let task = taskId ? this.state.tasks.find((item) => item.id === taskId) : null;
@@ -1019,7 +1019,9 @@ export class WorkflowStore {
       task.completedAt = completedAt;
       task.result = { summary, filesChanged, diffStat, verification, openQuestions, nextAction };
     }
-    thread.status = 'completed';
+    if (closeThread === true) {
+      thread.status = 'completed';
+    }
     thread.updatedAt = completedAt;
     if (releaseLeases) this.releaseLeases({ threadId: thread.id, owner: 'agy' });
     const message = this.sendMessage({

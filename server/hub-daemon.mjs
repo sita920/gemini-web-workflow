@@ -1346,6 +1346,7 @@ export function createHubServer(options = {}) {
         nextAction: body.nextAction,
         releaseLeases: body.releaseLeases !== false,
         needsReply: body.needsReply ?? body.needs_reply,
+        closeThread: body.closeThread === true,
       });
       if (!result.ok) {
         json(res, 404, result);
