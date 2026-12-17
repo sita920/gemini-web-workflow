@@ -1193,6 +1193,28 @@ export function createHubServer(options = {}) {
         json(res, 400, { ok: false, error: 'messageIds must be an array' });
         return;
       }
+      const expectedAgyConvId = String(body.agyConversationId || '').trim();
+      if (expectedAgyConvId) {
+        for (const msgId of body.messageIds) {
+          const msg = store.state.messages.find((item) => item.id === msgId);
+          if (!msg || msg.to !== 'agy') continue;
+          const msgThread = store.findThread({ threadId: msg.threadId });
+          const boundConvId = String(msgThread?.agyConversationId || '').trim();
+          if (boundConvId && boundConvId !== expectedAgyConvId) {
+            json(res, 409, {
+              ok: false,
+              status: 409,
+              conflict: true,
+              error: 'Conversation mismatch: message belongs to another AGY window',
+              threadId: msgThread.id,
+              messageId: msg.id,
+              expectedAgyConversationId: boundConvId,
+              actualAgyConversationId: expectedAgyConvId,
+            });
+            return;
+          }
+        }
+      }
       let thread = null;
       let relayThreadId = body.incrementAutoRelayThreadId;
       if (relayThreadId === true) {

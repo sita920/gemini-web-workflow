@@ -1528,6 +1528,34 @@ try {
   assert.equal(stateB.json.presence.agySessions.find((s) => s.conversationId === winConvA).focused, false);
   focusedWindowFixture = { ok: false, focusedConversationId: null, panelConversationId: null, windowCount: 0, windows: [] };
 
+  // Server-side AGY ack guard rejects cross-window conversationId mismatch with 409.
+  const ackGuardThread = await api('/api/pair/quick', {
+    method: 'POST',
+    body: { agyConversationId: 'conv-ack-owner', webChatPath: '/app/ack-owner', title: 'Ack Owner' },
+  });
+  assert.equal(ackGuardThread.status, 201);
+  const ackGuardMsg = await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId: ackGuardThread.json.thread.id, from: 'web', to: 'agy', kind: 'task_dispatch', title: 'Owner Task', body: 'Only conv-ack-owner may ack' },
+  });
+  assert.equal(ackGuardMsg.status, 201);
+  const ackGuardMsgId = ackGuardMsg.json.message.id;
+  const wrongAck = await api('/api/messages/ack', {
+    method: 'POST',
+    body: { messageIds: [ackGuardMsgId], agyConversationId: 'conv-other-window' },
+  });
+  assert.equal(wrongAck.status, 409);
+  assert.equal(wrongAck.json.conflict, true);
+  assert.equal(wrongAck.json.expectedAgyConversationId, 'conv-ack-owner');
+  assert.equal((await api(`/api/messages/inbox?to=agy&threadId=${ackGuardThread.json.thread.id}&unreadOnly=true`)).json.count, 1);
+  const rightAck = await api('/api/messages/ack', {
+    method: 'POST',
+    body: { messageIds: [ackGuardMsgId], agyConversationId: 'conv-ack-owner' },
+  });
+  assert.equal(rightAck.status, 200);
+  assert.deepEqual(rightAck.json.acked, [ackGuardMsgId]);
+  assert.equal((await api(`/api/messages/inbox?to=agy&threadId=${ackGuardThread.json.thread.id}&unreadOnly=true`)).json.count, 0);
+
   console.log('test-hub-and-leases: PASS');
 } finally {
   await new Promise((resolvePromise) => server.close(resolvePromise));

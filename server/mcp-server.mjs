@@ -830,21 +830,25 @@ const tools = [
   },
   {
     name: 'app_ack_agy_message',
-    description: 'App-only: acknowledge one or more AGY inbox messages.',
+    description: 'App-only: acknowledge one or more AGY inbox messages (validates agyConversationId when supplied).',
     inputSchema: {
       type: 'object',
       properties: {
         messageIds: { type: 'array', items: { type: 'string' } },
         deliveryState: { type: 'string' },
         incrementAutoRelayThreadId: { type: 'string' },
+        agyConversationId: { type: 'string' },
       },
       required: ['messageIds'],
       additionalProperties: false,
     },
     _meta: appMeta,
-    handler: async (args) => {
-      const data = await hubFetch('/api/messages/ack', { method: 'POST', body: args });
-      return toolResult(data, { text: `Acknowledged ${data.acked?.length || 0} message(s).` });
+    handler: async (args, context = {}) => {
+      const requestMeta = asObject(context.requestMeta);
+      const agyConversationId = String(args.agyConversationId || requestMeta.conversationId || '').trim();
+      const body = { ...args, ...(agyConversationId ? { agyConversationId } : {}) };
+      const data = await hubFetch('/api/messages/ack', { method: 'POST', body });
+      return toolResult(data, { text: data.conflict ? (data.error || 'Conversation mismatch') : `Acknowledged ${data.acked?.length || 0} message(s).` });
     },
   },
   {

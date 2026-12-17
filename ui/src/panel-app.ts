@@ -266,6 +266,7 @@ const state = {
   selectedAgyConvId: "",
   userPickedAgyConv: false,
   detectedWindowConvId: "",
+  windowIdentitySource: "" as "" | "explicit" | "cdp",
   lastFollowedWindowConvId: "",
   lastInteractAt: 0,
   showPairing: false,
@@ -360,40 +361,73 @@ function agyConversationTitle(id: string): string {
   return title || cid.slice(0, 12);
 }
 
+function isPanelVisible(): boolean {
+  if (typeof document === "undefined") return true;
+  if (document.hidden || document.visibilityState === "hidden") return false;
+  const root = document.documentElement || document.body;
+  if (root && typeof root.getBoundingClientRect === "function") {
+    const rect = root.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return false;
+  }
+  return true;
+}
+
 /**
  * Keeps this panel glued to the Antigravity window it actually lives in.
- * Single-window installs switch conversations in the sidebar, so CDP is always
- * authoritative there. With several windows open side-by-side, a background
- * panel only re-adopts the focused window when it boots, is focused, or was
- * just interacted with.
+ * Explicit host/panel context always takes precedence over global CDP probes.
+ * Hidden or unfocused background panels never let another window's CDP probe
+ * overwrite their locked identity (preventing cross-window auto-delivery).
  */
 function syncWindowIdentity(snap: Snapshot): void {
   const explicit = text(
     hostConversationId() || state.panelConversationId || snap.currentConversationId || "",
   ).trim();
   const cdpId = text(snap.panelConversationId || snap.focusedConversationId || "").trim();
-  const cdpCount = Number(snap.cdpWindowCount || 0);
   let nextWinId = "";
-  if (cdpId && cdpCount <= 1) {
-    nextWinId = cdpId;
-  } else if (explicit) {
+  let nextSource: "" | "explicit" | "cdp" = "";
+  if (explicit) {
     nextWinId = explicit;
-  } else if (cdpId) {
+    nextSource = "explicit";
+  } else if (cdpId && isPanelVisible()) {
     const fresh = Date.now() - state.lastInteractAt < 5000;
     const focused = typeof document !== "undefined" && document.hasFocus();
-    if (!state.detectedWindowConvId || focused || fresh) nextWinId = cdpId;
+    if (!state.detectedWindowConvId || focused || fresh) {
+      nextWinId = cdpId;
+      nextSource = "cdp";
+    }
   }
   if (!nextWinId) return;
   if (nextWinId === state.lastFollowedWindowConvId) {
     if (!state.detectedWindowConvId) state.detectedWindowConvId = nextWinId;
+    if (nextSource === "explicit" || !state.windowIdentitySource) state.windowIdentitySource = nextSource;
     return;
   }
   state.detectedWindowConvId = nextWinId;
+  state.windowIdentitySource = nextSource;
   state.lastFollowedWindowConvId = nextWinId;
   state.userPickedAgyConv = false;
   state.selectedAgyConvId = nextWinId;
   state.lastActiveConvId = "";
   syncSelectedThread();
+}
+
+function verifiedAutoDeliveryConversationId(): string {
+  if (state.userPickedAgyConv) return "";
+  if (!isPanelVisible()) return "";
+  const explicit = exactConversationId();
+  if (explicit) return explicit;
+  if (state.windowIdentitySource !== "cdp" || !state.detectedWindowConvId) return "";
+  const snap = state.snapshot;
+  const openWindows = snap?.openWindows ?? [];
+  if (openWindows.length > 0) {
+    const match = openWindows.find((w) => text(w.conversationId).trim() === state.detectedWindowConvId);
+    if (!match || !match.hasWorkflowPanel) return "";
+  }
+  const cdpPanelId = text(snap?.panelConversationId).trim();
+  if (cdpPanelId && Number(snap?.cdpWindowCount || 0) <= 1 && cdpPanelId !== state.detectedWindowConvId) {
+    return "";
+  }
+  return state.detectedWindowConvId;
 }
 
 function activeAgyConversationId(): string {
@@ -1796,18 +1830,32 @@ function formatPrompt(message: MessageInfo, thread: ThreadInfo | null): string {
   return lines.join("\n");
 }
 
-async function deliver(message: MessageInfo, thread: ThreadInfo | null): Promise<boolean> {
+async function deliver(
+  message: MessageInfo,
+  thread: ThreadInfo | null,
+  options: { auto?: boolean } = {},
+): Promise<boolean> {
   if (!state.connected) {
-    toast("未连接宿主", true);
+    if (!options.auto) toast("未连接宿主", true);
     return false;
   }
   const gate = canDeliver();
   if (!gate.ok) {
-    toast(gate.reason, true);
+    if (!options.auto) toast(gate.reason, true);
+    return false;
+  }
+  const targetConvId = text(thread?.agyConversationId).trim();
+  const ownConvId = options.auto
+    ? verifiedAutoDeliveryConversationId()
+    : (exactConversationId() || (state.windowIdentitySource ? state.detectedWindowConvId : ""));
+  if (options.auto) {
+    if (!ownConvId || !targetConvId || ownConvId !== targetConvId) return false;
+  } else if (targetConvId && ownConvId && targetConvId !== ownConvId) {
+    toast("该消息属于其他 AGY 窗口，请切换到对应窗口后再投递", true);
     return false;
   }
   if (state.attempted.has(message.id)) {
-    toast("该消息已投递，已阻止重复发送");
+    if (!options.auto) toast("该消息已投递，已阻止重复发送");
     return false;
   }
   if (state.delivering.has(message.id)) return false;
@@ -1822,10 +1870,14 @@ async function deliver(message: MessageInfo, thread: ThreadInfo | null): Promise
     });
     if (result?.isError) throw new Error("宿主拒绝投递该消息");
     state.attempted.add(message.id);
-    const ack = await callTool<ToolResult>("app_ack_agy_message", { messageIds: [message.id] }, { quiet: true });
-    if (ack) {
+    const ackArgs: Record<string, unknown> = { messageIds: [message.id] };
+    if (ownConvId) ackArgs.agyConversationId = ownConvId;
+    const ack = await callTool<ToolResult>("app_ack_agy_message", ackArgs, { quiet: true });
+    if (ack && ack.ok !== false && !isConflictResult(ack)) {
       if (message) message.deliveryState = "delivered";
       toast("已投递到当前对话");
+    } else if (isConflictResult(ack)) {
+      toast("目标窗口不匹配，回执未签收", true);
     } else {
       toast("已投递，但回执同步失败，稍后自动重试", true);
     }
@@ -1851,8 +1903,10 @@ async function maybeAutoDeliver(): Promise<void> {
   if (state.surface !== "aux_pane") return;
   if (!state.settings.autoWakeAgyPane || state.emergencyStopped) return;
   if (!hostCaps()?.message) return;
+  const ownConvId = verifiedAutoDeliveryConversationId();
+  if (!ownConvId) return;
   const thread = linkedThread();
-  if (!thread) return;
+  if (!thread || text(thread.agyConversationId).trim() !== ownConvId) return;
   const pending = pendingForThread(thread).filter(
     (m) => !state.attempted.has(m.id) && !state.delivering.has(m.id) && !state.failed.has(m.id) && !isNoReply(m),
   );
@@ -1862,8 +1916,9 @@ async function maybeAutoDeliver(): Promise<void> {
   try {
     for (const message of pending.slice(0, 5)) {
       if (!state.settings.autoWakeAgyPane || state.emergencyStopped) break;
+      if (verifiedAutoDeliveryConversationId() !== ownConvId) break;
       if (state.attempted.has(message.id) || state.delivering.has(message.id)) continue;
-      const sent = await deliver(message, thread);
+      const sent = await deliver(message, thread, { auto: true });
       if (!sent) break;
     }
   } finally {
@@ -2077,7 +2132,6 @@ function bindEvents(): void {
     renderPairing();
     renderHeader();
     renderMessages();
-    void maybeAutoDeliver();
   });
 
   $("btn-send-note").addEventListener("click", () => void sendQuickNote());
@@ -2208,6 +2262,7 @@ function registerHandlers(): void {
       if (nextPanelConversation && nextPanelConversation !== state.panelConversationId) {
         state.panelConversationId = nextPanelConversation;
         state.detectedWindowConvId = nextPanelConversation;
+        state.windowIdentitySource = "explicit";
         state.lastFollowedWindowConvId = nextPanelConversation;
         state.userPickedAgyConv = false;
         state.selectedAgyConvId = nextPanelConversation;

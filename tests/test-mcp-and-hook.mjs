@@ -662,6 +662,8 @@ try {
   const panelBundle = resource.contents[0].text;
   for (const needle of [
     'hostContextConvId',
+    'windowIdentitySource',
+    '该消息属于其他 AGY 窗口',
     '📍 当前窗口 · ',
     '⚡ 最近活跃 · ',
     '已锁定当前窗口',
@@ -851,6 +853,23 @@ try {
 
   const ack = await api('/api/messages/ack', { method: 'POST', body: { messageIds: [messageId, bigMessageId] } });
   assert.equal(ack.status, 200);
+  const mcpAckGuardMsg = await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId, from: 'web', to: 'agy', kind: 'task_dispatch', title: 'MCP Ack Guard', body: 'Check app_ack_agy_message guard' },
+  });
+  assert.equal(mcpAckGuardMsg.status, 201);
+  const mcpWrongAck = await rpc.request('tools/call', {
+    name: 'app_ack_agy_message',
+    arguments: { messageIds: [mcpAckGuardMsg.json.message.id], agyConversationId: 'conv-wrong-window' },
+  });
+  assert.equal(mcpWrongAck.structuredContent.conflict, true);
+  assert.equal(mcpWrongAck.structuredContent.status, 409);
+  const mcpRightAck = await rpc.request('tools/call', {
+    name: 'app_ack_agy_message',
+    arguments: { messageIds: [mcpAckGuardMsg.json.message.id], agyConversationId: 'conv-hook-1' },
+  });
+  assert.equal(mcpRightAck.structuredContent.ok, true);
+  assert.deepEqual(mcpRightAck.structuredContent.acked, [mcpAckGuardMsg.json.message.id]);
   const released = await rpc.request('tools/call', { name: 'app_release_lease', arguments: { leaseId } });
   assert.equal(released.structuredContent.released.length, 1);
   const clearedHook = await runHook({ conversationId: 'conv-hook-1', artifactDirectoryPath: root });
