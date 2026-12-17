@@ -260,6 +260,36 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     return null;
   }
 
+  function normalizeComposerCompare(value) {
+    return String(value || "")
+      .replace(/[\u200b-\u200d\ufeff]/g, "")
+      .replace(/\u00a0/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function isSameComposerText(left, right) {
+    const a = normalizeComposerCompare(left);
+    const b = normalizeComposerCompare(right);
+    return Boolean(a && b && a === b);
+  }
+
+  function nudgeComposer(composer, text = "") {
+    if (!composer) return;
+    try { composer.focus(); } catch { /* ignore */ }
+    try { composer.classList?.remove?.("ql-blank"); } catch { /* ignore */ }
+    try {
+      composer.dispatchEvent(new InputEvent("input", {
+        bubbles: true,
+        inputType: "insertText",
+        data: text || null,
+      }));
+    } catch {
+      composer.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    composer.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
   function insertComposer(text) {
     const composer = findComposer();
     if (!composer) return false;
@@ -271,6 +301,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       composer.dispatchEvent(new InputEvent("input", {
         bubbles: true, inputType: "insertText", data: text,
       }));
+      composer.dispatchEvent(new Event("change", { bubbles: true }));
       return true;
     }
     const selection = window.getSelection();
@@ -285,12 +316,35 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     } catch {
       inserted = false;
     }
-    if (!inserted) {
-      composer.textContent = text;
-      composer.dispatchEvent(new InputEvent("input", {
-        bubbles: true, inputType: "insertText", data: text,
-      }));
+    const applied = inserted && isSameComposerText(composerText(composer), text);
+    if (!applied) {
+      const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
+      composer.innerHTML = "";
+      for (const line of lines) {
+        const p = document.createElement("p");
+        if (line) p.textContent = line;
+        else p.appendChild(document.createElement("br"));
+        composer.appendChild(p);
+      }
+      nudgeComposer(composer, text);
+    } else if (composer.classList?.contains?.("ql-blank")) {
+      nudgeComposer(composer, text);
     }
+    return true;
+  }
+
+  function isSendButtonUsable(button) {
+    if (!button) return false;
+    if (button.disabled) return false;
+    if (String(button.getAttribute?.("aria-disabled") || "").toLowerCase() === "true") return false;
+    if (String(button.getAttribute?.("data-disabled") || "").toLowerCase() === "true") return false;
+    if (button.classList?.contains?.("stop") || button.classList?.contains?.("disabled")) return false;
+    const label = [
+      button.getAttribute?.("aria-label") || "",
+      button.getAttribute?.("title") || "",
+      button.textContent || "",
+    ].join(" ");
+    if (/\bstop\b|停止|中止/i.test(label)) return false;
     return true;
   }
 
@@ -298,11 +352,15 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     const selectors = [
       'button[aria-label*="Send" i]',
       'button[aria-label*="发送"]',
+      'button[aria-label*="傳送"]',
+      'button[aria-label*="送信"]',
+      'button[data-test-id*="send" i]',
       "button.send-button",
+      "button.submit",
     ];
     for (const selector of selectors) {
       for (const button of document.querySelectorAll(selector)) {
-        if (!visible(button) || button.disabled) continue;
+        if (!visible(button) || !isSendButtonUsable(button)) continue;
         if (button.closest(`[data-gemini-bridge-host], [data-gemini-workflow-host], #${HOST_ID}`)) continue;
         return button;
       }
@@ -314,6 +372,24 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     const button = sendButton();
     if (!button) return false;
     button.click();
+    return true;
+  }
+
+  function pressEnterSend() {
+    const composer = findComposer();
+    if (!composer) return false;
+    try { composer.focus(); } catch { /* ignore */ }
+    const init = {
+      key: "Enter",
+      code: "Enter",
+      keyCode: 13,
+      which: 13,
+      bubbles: true,
+      cancelable: true,
+    };
+    composer.dispatchEvent(new KeyboardEvent("keydown", init));
+    composer.dispatchEvent(new KeyboardEvent("keypress", init));
+    composer.dispatchEvent(new KeyboardEvent("keyup", init));
     return true;
   }
 
@@ -1413,7 +1489,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         state.pendingAutoSend
         && state.pendingAutoSend.id === messageId
         && currentComposerText
-        && currentComposerText === state.pendingAutoSend.text.trim(),
+        && isSameComposerText(currentComposerText, state.pendingAutoSend.text),
       );
       // Never overwrite a draft the user is typing, but allow retrying our own pending auto-filled receipt.
       if (!reusingPending && currentComposerText.length > 0) return;
@@ -1421,36 +1497,57 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       state.autoSending = true;
       try {
         const payloadText = reusingPending ? state.pendingAutoSend.text : receiptText(latest);
-        if (!reusingPending && !insertReceipt(latest, payloadText)) {
+        if (reusingPending) {
+          nudgeComposer(composer, payloadText);
+        } else if (!insertReceipt(latest, payloadText)) {
           state.autoSending = false;
           return;
         }
         state.pendingAutoSend = { id: messageId, hash, text: payloadText, ts: Date.now() };
+        const confirmDispatched = () => {
+          state.pendingAutoSend = null;
+          state.lastAutoSendAt = Date.now();
+          state.lastDispatchedHash = hash;
+          if (messageId) state.dispatchedIds.add(messageId);
+          if (state.dispatchedIds.size > 200) {
+            state.dispatchedIds = new Set([...state.dispatchedIds].slice(-100));
+          }
+          ack(latest.id, true)
+            .catch((error) => {
+              state.error = error?.message || String(error);
+              render();
+            })
+            .finally(() => {
+              state.autoSending = false;
+            });
+        };
         const tryClickSend = (attempt) => {
-          if (clickSend()) {
-            state.pendingAutoSend = null;
-            state.lastAutoSendAt = Date.now();
-            state.lastDispatchedHash = hash;
-            if (messageId) state.dispatchedIds.add(messageId);
-            if (state.dispatchedIds.size > 200) {
-              state.dispatchedIds = new Set([...state.dispatchedIds].slice(-100));
-            }
-            ack(latest.id, true)
-              .catch((error) => {
-                state.error = error?.message || String(error);
-                render();
-              })
-              .finally(() => {
-                state.autoSending = false;
-              });
+          const clicked = clickSend();
+          const sentAttempt = clicked || (attempt >= 3 && pressEnterSend());
+          if (sentAttempt) {
+            setTimeout(() => {
+              const afterComposer = findComposer();
+              const afterText = composerText(afterComposer).trim();
+              const cleared = !afterText || !isSameComposerText(afterText, payloadText);
+              if (cleared || !isGeminiIdle()) {
+                confirmDispatched();
+                return;
+              }
+              if (attempt < 7) {
+                nudgeComposer(afterComposer, payloadText);
+                setTimeout(() => tryClickSend(attempt + 1), 300);
+                return;
+              }
+              state.autoSending = false;
+            }, 280);
             return;
           }
           if (attempt < 7) {
             const activeComposer = findComposer();
-            if (activeComposer && attempt === 1) {
-              activeComposer.dispatchEvent(new Event("input", { bubbles: true }));
+            if (activeComposer && (attempt === 1 || attempt === 3 || attempt === 5)) {
+              nudgeComposer(activeComposer, payloadText);
             }
-            setTimeout(() => tryClickSend(attempt + 1), 250);
+            setTimeout(() => tryClickSend(attempt + 1), 300);
             return;
           }
           // Keep pendingAutoSend so the next poll or tab focus retries Send without composerIsEmpty deadlock.
@@ -1621,6 +1718,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     }
 
     document.addEventListener("keydown", (event) => {
+      if (!event.isTrusted) return;
       if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
       const composer = findComposer();
       if (!composer || !(event.target instanceof Node) || !composer.contains(event.target)) return;
@@ -1628,7 +1726,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     }, true);
 
     document.addEventListener("click", (event) => {
-      if (injectingFirstTurn || !(event.target instanceof Element)) return;
+      if (!event.isTrusted || injectingFirstTurn || !(event.target instanceof Element)) return;
       if (event.target.closest(`#${HOST_ID}`)) return;
       const btn = sendButton();
       if (!btn || !btn.contains(event.target)) return;
@@ -1687,6 +1785,8 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
   globalThis.buildWebFirstTurnHeader = buildWebFirstTurnHeader;
   globalThis.prependWebFirstTurnHeader = prependWebFirstTurnHeader;
   globalThis.shouldInjectWebBrief = shouldInjectWebBrief;
+  globalThis.isSendButtonUsable = isSendButtonUsable;
+  globalThis.isSameComposerText = isSameComposerText;
   globalThis.createConnectionStability = () => {
     let connected = false;
     let disconnectStreak = 0;

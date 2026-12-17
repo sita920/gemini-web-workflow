@@ -501,4 +501,26 @@ assert.equal(relayContext.shouldInjectWebBrief({ turns: 14, lastAt: 1000 }, { no
 assert.equal(relayContext.shouldInjectWebBrief({ turns: 15, lastAt: 1000 }, { now: 2000 }), true, "at 15 turns must re-inject");
 assert.equal(relayContext.shouldInjectWebBrief({ turns: 1, lastAt: 1000 }, { now: 1000 + 2 * 60 * 60 * 1000 }), true, "after 2h must re-inject");
 
+assert.equal(typeof relayContext.isSendButtonUsable, "function", "isSendButtonUsable must be exposed for tests");
+const mkBtn = ({ disabled = false, ariaDisabled = null, label = "Send message", classes = [] } = {}) => ({
+  disabled,
+  getAttribute: (name) => (name === "aria-disabled" ? ariaDisabled : name === "aria-label" ? label : ""),
+  classList: { contains: (c) => classes.includes(c) },
+  textContent: "",
+});
+assert.equal(relayContext.isSendButtonUsable(mkBtn()), true);
+assert.equal(relayContext.isSendButtonUsable(mkBtn({ label: "プロンプトを送信" })), true);
+assert.equal(relayContext.isSendButtonUsable(mkBtn({ disabled: true })), false, "HTML disabled button must be skipped");
+assert.equal(relayContext.isSendButtonUsable(mkBtn({ ariaDisabled: "true" })), false, "aria-disabled=true button must be skipped");
+assert.equal(relayContext.isSendButtonUsable(mkBtn({ label: "Stop response", classes: ["send-button", "stop"] })), false, "Stop button must never be clicked as Send");
+assert.equal(relayContext.isSendButtonUsable(mkBtn({ label: "停止回答" })), false, "Chinese Stop button must be skipped");
+
+assert.equal(typeof relayContext.isSameComposerText, "function", "isSameComposerText must be exposed for tests");
+assert.equal(
+  relayContext.isSameComposerText("[Antigravity 回执] 报告\n\n第一行\u200b\n\n第二行\u00a0完成", "[Antigravity 回执] 报告\n第一行\n第二行 完成"),
+  true,
+  "Quill paragraph double-newlines and zero-width chars must still match pendingAutoSend",
+);
+assert.equal(relayContext.isSameComposerText("用户自己打的草稿", "[Antigravity 回执] 报告"), false);
+
 console.log("✔ test-web-usage-sync: all assertions passed");
