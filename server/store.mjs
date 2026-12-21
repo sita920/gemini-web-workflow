@@ -1046,8 +1046,17 @@ export class WorkflowStore {
       nextAction,
       completedAt,
     });
-    this.event('task.completed', { taskId: task?.id || null, threadId: thread.id });
-    return { ok: true, task, thread: publicThread(thread), message, mirror };
+    const budget = evaluateMessageBudget('task_report', String(summary || ''));
+    this.event('task.completed', { taskId: task?.id || null, threadId: thread.id, bodyChars: budget.actual, overBudget: budget.overBudget });
+    return {
+      ok: true,
+      task,
+      thread: publicThread(thread),
+      message,
+      mirror,
+      budget,
+      ...(budget.overBudget ? { budgetWarning: budget.warning } : {}),
+    };
   }
 
   syncBridgeMemoryMirror(summaryObj) {

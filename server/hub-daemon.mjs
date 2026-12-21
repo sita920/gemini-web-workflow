@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { WorkflowStore, PLUGIN_ROOT, resolveDataDir, publicThread, normalizeWebChatPath, atomicWriteFile, isActiveSlot } from './store.mjs';
 import { createAgyClient } from './agy-client.mjs';
-import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, renderReceipt } from './protocol.mjs';
+import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, evaluateMessageBudget, evaluateDispatchContract, renderReceipt } from './protocol.mjs';
 import { isRateLimitText } from './quota.mjs';
 import { maybeSyncAgyReduxQuota, createFocusedWindowReader } from './agy-quota-reader.mjs';
 
@@ -1144,7 +1144,15 @@ export function createHubServer(options = {}) {
       });
       const deduplicated = Boolean(sent?.deduplicated);
       const message = deduplicated ? (({ deduplicated: _omit, ...rest }) => rest)(sent) : sent;
-      json(res, deduplicated ? 200 : 201, { ok: true, message, threadId: thread.id, deduplicated });
+      const budget = evaluateMessageBudget(message.kind, message.body);
+      json(res, deduplicated ? 200 : 201, {
+        ok: true,
+        message,
+        threadId: thread.id,
+        deduplicated,
+        budget,
+        ...(budget.overBudget ? { budgetWarning: budget.warning } : {}),
+      });
       return;
     }
 
@@ -1335,7 +1343,16 @@ export function createHubServer(options = {}) {
         body: body.goal,
         payload: { taskId: task.id, mode: resolvedMode, model, ownedPaths, constraints: body.constraints, acceptance: body.acceptance },
       });
-      store.event('task.dispatched', { taskId: task.id, mode: resolvedMode, pending });
+      const contract = evaluateDispatchContract({ acceptance: body.acceptance, ownedPaths });
+      const dispatchBudget = evaluateMessageBudget('task_dispatch', body.goal);
+      store.event('task.dispatched', {
+        taskId: task.id,
+        mode: resolvedMode,
+        pending,
+        contractMissing: contract.missing,
+        bodyChars: dispatchBudget.actual,
+        overBudget: dispatchBudget.overBudget,
+      });
       json(res, 200, {
         ok: true,
         task,
@@ -1343,6 +1360,10 @@ export function createHubServer(options = {}) {
         message,
         mode: resolvedMode,
         pending,
+        contract,
+        budget: dispatchBudget,
+        ...(contract.warning ? { contractWarning: contract.warning } : {}),
+        ...(dispatchBudget.overBudget ? { budgetWarning: dispatchBudget.warning } : {}),
         ls: lsResult.ok ? { ok: true } : { ok: false, error: lsResult.error },
       });
       return;

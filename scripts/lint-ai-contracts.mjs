@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MAX_MESSAGE_BODY_CHARS, MESSAGE_BUDGETS, NO_REPLY_KINDS, RECEIPT_MAX_CHARS, evaluateMessageBudget } from '../server/protocol.mjs';
+import { MAX_MESSAGE_BODY_CHARS, MESSAGE_BUDGETS, NO_REPLY_KINDS, RECEIPT_MAX_CHARS, evaluateMessageBudget, evaluateDispatchContract } from '../server/protocol.mjs';
 import { DEFAULT_SETTINGS } from '../server/store.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -49,8 +49,13 @@ for (const k of NO_REPLY_KINDS) {
 for (const k of Object.keys(DEFAULT_SETTINGS)) {
   check(Boolean(schema.properties.settings.properties?.[k]), `schema missing setting "${k}"`);
 }
-check(evaluateMessageBudget('chat', 'x'.repeat(501)).overBudget === true, 'evaluateMessageBudget normal check failed');
+const overNormal = evaluateMessageBudget('chat', 'x'.repeat(501));
+check(overNormal.overBudget === true && overNormal.warning.includes('500'), 'evaluateMessageBudget normal check failed');
+check(evaluateMessageBudget('chat', 'ok').warning === '', 'evaluateMessageBudget ok check failed');
 check(evaluateMessageBudget('task_report', 'x'.repeat(1200)).overBudget === false, 'evaluateMessageBudget report check failed');
+const missingContract = evaluateDispatchContract({});
+check(missingContract.ok === false && missingContract.missing.includes('acceptance') && missingContract.missing.includes('ownedPaths'), 'evaluateDispatchContract missing check failed');
+check(evaluateDispatchContract({ acceptance: ['pass'], ownedPaths: ['src/a.mjs'] }).ok === true, 'evaluateDispatchContract valid check failed');
 
 if (errors.length > 0) {
   process.stderr.write(`WEB_WORKFLOW_AI_CONTRACT_LINT_FAILED (${errors.length}):\n- ${errors.join('\n- ')}\n`);

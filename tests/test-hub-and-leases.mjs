@@ -287,9 +287,20 @@ try {
     body: { threadId, from: 'web', to: 'agy', kind: 'task', title: 'Build it', body: 'Please implement.' },
   });
   assert.equal(sent.status, 201);
+  assert.equal(sent.json.budget.overBudget, false);
+  assert.equal(sent.json.budgetWarning, undefined);
   const messageId = sent.json.message.id;
   assert.equal((await api('/api/messages/inbox?to=agy&threadId=' + threadId + '&unreadOnly=true')).json.count, 1);
   assert.equal((await api('/api/messages/ack', { method: 'POST', body: { messageIds: [messageId] } })).status, 200);
+  const overBudgetMsg = await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId, from: 'web', to: 'agy', kind: 'chat', title: 'Long', body: 'y'.repeat(505) },
+  });
+  assert.equal(overBudgetMsg.status, 201);
+  assert.equal(overBudgetMsg.json.budget.overBudget, true);
+  assert.equal(overBudgetMsg.json.budget.limit, 500);
+  assert.match(overBudgetMsg.json.budgetWarning, /505.*500/);
+  assert.equal((await api('/api/messages/ack', { method: 'POST', body: { messageIds: [overBudgetMsg.json.message.id] } })).status, 200);
   const tooLong = await api('/api/messages/send', {
     method: 'POST',
     body: { threadId, from: 'web', to: 'agy', body: 'x'.repeat(MAX_MESSAGE_BODY_CHARS + 1) },
@@ -458,6 +469,8 @@ try {
   assert.equal(dispatch.json.mode, 'dedicated_session');
   assert.equal(dispatch.json.pending, true);
   assert.equal(dispatch.json.task.status, 'pending_inbox');
+  assert.equal(dispatch.json.contract.ok, true);
+  assert.equal(dispatch.json.contractWarning, undefined);
   assert.equal(dispatch.json.ls.ok, false);
 
   const largeSummary = '完成'.repeat(2500);
@@ -478,6 +491,9 @@ try {
   assert.equal(complete.json.thread.status, 'active');
   assert.equal(complete.json.message.to, 'web');
   assert.equal(complete.json.message.needsReply, false);
+  assert.equal(complete.json.budget.overBudget, true);
+  assert.equal(complete.json.budget.bucket, 'report');
+  assert.match(complete.json.budgetWarning, /1500/);
   assert.equal(complete.json.mirror.ok, true);
   const mirrorPath = join(bridgeDir, 'workflow_handoff_latest.md');
   const mirrorBytes = Buffer.byteLength(readFileSync(mirrorPath, 'utf8'), 'utf8');
@@ -720,6 +736,9 @@ try {
   });
   assert.equal(autoModelDispatch.status, 200);
   assert.equal(autoModelDispatch.json.task.model, 'flash');
+  assert.equal(autoModelDispatch.json.contract.ok, false);
+  assert.deepEqual(autoModelDispatch.json.contract.missing, ['acceptance', 'ownedPaths']);
+  assert.match(autoModelDispatch.json.contractWarning, /acceptance.*ownedPaths/);
   const explicitModelDispatch = await api('/api/tasks/dispatch-agy', {
     method: 'POST',
     body: { threadId: optThread, project: 'opt-msg', title: 'Explicit model', goal: 'Keep pro', model: 'pro' },

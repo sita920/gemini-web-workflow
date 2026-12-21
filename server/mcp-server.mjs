@@ -418,7 +418,8 @@ const tools = [
       }
       const { payloadJson, payload: legacyPayload, ...rest } = args;
       const data = await hubFetch('/api/messages/send', { method: 'POST', body: { ...rest, payload, from: 'agy', to: 'web' } });
-      return toolResult(data, { text: `Sent ${data.message?.kind || 'message'} to Web.` });
+      const warn = data.budgetWarning ? ` WARNING: ${data.budgetWarning}` : '';
+      return toolResult(data, { text: `Sent ${data.message?.kind || 'message'} to Web.${warn}` });
     },
   },
   {
@@ -479,7 +480,8 @@ const tools = [
     },
     handler: async (args) => {
       const data = await hubFetch('/api/tasks/complete', { method: 'POST', body: args });
-      return toolResult(data, { text: `Task complete; report queued to Web${data.mirror?.ok ? ' and Bridge memory synced' : ''}.` });
+      const warn = data.budgetWarning ? ` WARNING: ${data.budgetWarning}` : '';
+      return toolResult(data, { text: `Task complete; report queued to Web${data.mirror?.ok ? ' and Bridge memory synced' : ''}.${warn}` });
     },
   },
   {

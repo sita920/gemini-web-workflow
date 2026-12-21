@@ -21,7 +21,36 @@ export function evaluateMessageBudget(kind, body) {
   const bucket = REPORT_MESSAGE_KINDS.has(String(kind || '').toLowerCase()) ? 'report' : 'normal';
   const limit = MESSAGE_BUDGETS[bucket];
   const actual = String(body || '').length;
-  return { bucket, limit, actual, overBudget: actual > limit };
+  const overBudget = actual > limit;
+  const warning = overBudget
+    ? `消息正文 ${actual} 字超出 ${bucket} 预算上限 ${limit} 字，建议精简摘要并将长日志改为本地路径引用。`
+    : '';
+  return { bucket, limit, actual, overBudget, warning };
+}
+
+/**
+ * Evaluate task_dispatch handoff completeness against the codified handoff schema
+ * (acceptance criteria + scoped ownedPaths). Non-blocking: surfaces structured warnings
+ * so legacy callers stay compatible while callers and logs enforce contract visibility.
+ * @param {{ acceptance?: unknown, ownedPaths?: unknown }} input
+ * @returns {{ ok: boolean, missing: string[], warning: string }}
+ */
+export function evaluateDispatchContract({ acceptance, ownedPaths } = {}) {
+  const hasValue = (v) => {
+    if (Array.isArray(v)) return v.some((item) => String(item ?? '').trim().length > 0);
+    if (typeof v === 'string') return v.trim().length > 0;
+    return Boolean(v && typeof v === 'object' && Object.keys(v).length > 0);
+  };
+  const missing = [];
+  if (!hasValue(acceptance)) missing.push('acceptance');
+  if (!hasValue(ownedPaths)) missing.push('ownedPaths');
+  return {
+    ok: missing.length === 0,
+    missing,
+    warning: missing.length
+      ? `派单契约缺失字段（${missing.join(', ')}）；建议补齐验收条件（acceptance）与作用域路径（ownedPaths）。`
+      : '',
+  };
 }
 export const DEFAULT_WEB_SCOPE = '后端架构/审阅+90%能力内自闭环(文档/配置/可控改码单测/常规commit+push,留~10%余量,禁派小活,禁主导前端视觉;改前占租约;派单给目标/红线/验收/锚点且先删后加)';
 export const DEFAULT_AGY_SCOPE = '主导前端视觉与3问重活(多轮改建调/并行重回归/服务重启受限环境),误派小活可退回;拥施工前架构否决权(遇叠补丁/双真相源/只增不减/二次补丁未断根须暂停带减法方案打回);主脑定模保缓存,子代理同域复用/跨域污染即焚';
