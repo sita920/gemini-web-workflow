@@ -128,12 +128,14 @@ async function main(input) {
     && new Date(lease.expiresAt).getTime() > now
   ));
 
-  const remindTurns = Math.max(2, Number(process.env.GEMINI_WEB_WORKFLOW_BRIEF_REMIND_TURNS) || 10);
-  const remindMs = Math.max(60_000, Number(process.env.GEMINI_WEB_WORKFLOW_BRIEF_REMIND_MS) || 30 * 60_000);
+  const rawRemindTurns = Number(process.env.GEMINI_WEB_WORKFLOW_BRIEF_REMIND_TURNS);
+  const rawRemindMs = Number(process.env.GEMINI_WEB_WORKFLOW_BRIEF_REMIND_MS);
+  const remindTurns = Number.isFinite(rawRemindTurns) && rawRemindTurns > 0 ? Math.max(2, rawRemindTurns) : 0;
+  const remindMs = Number.isFinite(rawRemindMs) && rawRemindMs > 0 ? Math.max(60_000, rawRemindMs) : 0;
   const nextTurns = prevTurns + 1;
   const periodicRemind = Boolean(currentWebPath)
     && !needsCharter
-    && (nextTurns >= remindTurns || (prevBriefAt > 0 && now - prevBriefAt >= remindMs));
+    && ((remindTurns > 0 && nextTurns >= remindTurns) || (remindMs > 0 && prevBriefAt > 0 && now - prevBriefAt >= remindMs));
 
   const hasPendingWork = Boolean(unread.length || webLeases.length);
   const needsRoleBrief = Boolean(currentWebPath) && (
@@ -175,8 +177,8 @@ async function main(input) {
   }
   if (needsRoleBrief) {
     parts.push(periodicRemind && !needsCharter
-      ? `[WEB-WORKFLOW PAIRED] Reminder: paired 1:1 with Gemini Web (${currentWebPath}, thread ${thread.id}). Respect role boundaries (Web ~90% self-close; AGY heavy build/debug/regressions/restarts) and report via workflow_complete_task or workflow_send_to_web.`
-      : `[WEB-WORKFLOW PAIRED] This window is paired 1:1 with Gemini Web (${currentWebPath}, thread ${thread.id}). Follow the division of labor: Web handles architecture/audit/review and self-closes within ~90% capability (no small tasks to AGY); AGY handles multi-round build/debug, parallel/heavy regressions, service restarts & restricted envs. Report via workflow_complete_task or workflow_send_to_web (plain text is NOT auto-relayed to Web).`);
+      ? `[WEB-WORKFLOW PAIRED] Reminder: paired 1:1 with Gemini Web (${currentWebPath}, thread ${thread.id}). Apply the active workflow charter (incl. pre-flight veto) and report via workflow_complete_task or workflow_send_to_web.`
+      : `[WEB-WORKFLOW PAIRED] Paired 1:1 with Gemini Web (${currentWebPath}, thread ${thread.id}). Apply [WEB-WORKFLOW CHARTER] above (including pre-flight architecture veto) and report via workflow_complete_task or workflow_send_to_web (plain text is NOT auto-relayed to Web).`);
   }
   if (routingChanged || (routing.mode !== 'balanced' && unreadChanged)) {
     parts.push(`[WEB-WORKFLOW ROUTING] [${routing.mode}] ${routing.hint}`);

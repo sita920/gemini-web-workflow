@@ -136,6 +136,7 @@ function buildAgyPrompt({ task, thread, routing }) {
   if (task.acceptance) sections.push(`Acceptance:\n${typeof task.acceptance === 'string' ? task.acceptance : JSON.stringify(task.acceptance, null, 2)}`);
   sections.push(
     'Workflow rules:',
+    '- Pre-flight architecture veto: if the plan stacks patches/fallbacks onto existing debt, duplicates a source of truth, or bloats code without removing obsolete logic, pause and send a leaner root-cause alternative via workflow_send_to_web instead of blindly implementing.',
     '- Do not edit paths outside the owned paths. Claim a lease first with workflow_claim_lease if you need more scope.',
     '- Report progress or questions to the Web panel with workflow_send_to_web.',
     '- When finished, call workflow_complete_task with summary, filesChanged, diffStat, verification, openQuestions, and nextAction.',

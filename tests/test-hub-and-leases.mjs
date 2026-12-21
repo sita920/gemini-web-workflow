@@ -130,6 +130,21 @@ const resetQuota = {
 };
 const recovered = evaluateRouting({ quotaState: resetQuota, snapshot: { available: false }, now: quotaNow });
 assert.equal(recovered.web.effectivePct, 100);
+// Known future resetAt must NOT linearly inflate a depleted window before the step reset actually arrives.
+const pendingResetQuota = {
+  web: { pct5h: 49, pctWeekly: 59, calibratedAt: new Date(quotaNow - 2 * 3600_000).toISOString(), reset5hAt: new Date(quotaNow + 3 * 3600_000).toISOString(), resetWeeklyAt: new Date(quotaNow + 3 * 86400_000).toISOString(), burn5h: [], burnWeekly: [] },
+  agy: { pct5h: 100, pctWeekly: 0, calibratedAt: new Date(quotaNow - 3 * 86400_000).toISOString(), reset5hAt: new Date(quotaNow + 2 * 3600_000).toISOString(), resetWeeklyAt: new Date(quotaNow + 180_000).toISOString(), burn5h: [], burnWeekly: [] },
+};
+const pendingReset = evaluateRouting({ quotaState: pendingResetQuota, snapshot: { available: false }, now: quotaNow });
+assert.equal(pendingReset.agy.effectivePct, 0);
+assert.equal(pendingReset.web.effectivePct, 49);
+assert.equal(pendingReset.mode, 'web_heavy');
+assert.equal(pendingReset.recommendedAgyModel, 'flash');
+// Relative web_heavy with healthy AGY quota keeps recommendedAgyModel='pro' without contradicting hint text.
+const relWebHeavy = dualMode(85, 55);
+assert.equal(relWebHeavy.mode, 'web_heavy');
+assert.equal(relWebHeavy.recommendedAgyModel, 'pro');
+assert.doesNotMatch(relWebHeavy.hint, /降档flash/);
 const expiredQuota = { web: { pct5h: 100, pctWeekly: 100, calibratedAt: new Date(quotaNow - 7 * 3600_000).toISOString(), burn5h: [{ at: quotaNow - 6 * 3600_000, delta: 50 }], burnWeekly: [] }, agy: { pct5h: 100, pctWeekly: 100, calibratedAt, burn5h: [], burnWeekly: [] } };
 evaluateRouting({ quotaState: expiredQuota, snapshot: { available: false }, now: quotaNow });
 assert.equal(expiredQuota.web.burn5h.length, 0);

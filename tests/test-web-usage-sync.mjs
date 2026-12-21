@@ -475,7 +475,7 @@ const firstTurn = relayContext.prependWebFirstTurnHeader("帮我排查一个构�
   alreadyBriefed: false,
 });
 assert.equal(firstTurn.injected, true);
-assert.equal(firstTurn.text, "[AGY已联·th:th-live-1 常规Web自闭环；多轮改建调/重回归/重启受限环境派AGY，查路由调agy_workflow_status]\n帮我排查一个构建问题");
+assert.equal(firstTurn.text, "[AGY已联·th:th-live-1 后端90%Web自闭环；前端视觉/改建调/重回归/重启派AGY，查路由调agy_workflow_status]\n帮我排查一个构建问题");
 assert.ok(firstTurn.header.length <= 100, "first-turn header must stay compact");
 const secondTurn = relayContext.prependWebFirstTurnHeader("继续下一个任务", {
   thread: pairedActive,
@@ -488,7 +488,7 @@ const completedTurn = relayContext.prependWebFirstTurnHeader("已完成线程不
   alreadyBriefed: false,
 });
 assert.equal(completedTurn.injected, false);
-const dupTurn = relayContext.prependWebFirstTurnHeader("[AGY已联·th:th-live-1 常规Web自闭环；多轮改建调/重回归/重启受限环境派AGY，查路由调agy_workflow_status]\n原文", {
+const dupTurn = relayContext.prependWebFirstTurnHeader("[AGY已联·th:th-live-1 后端90%Web自闭环；前端视觉/改建调/重回归/重启派AGY，查路由调agy_workflow_status]\n原文", {
   thread: pairedActive,
   alreadyBriefed: false,
 });

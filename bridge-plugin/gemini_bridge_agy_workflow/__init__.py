@@ -23,9 +23,9 @@ TOOLS = {
     "agy_workflow_claim_lease",
 }
 DEFAULT_ROLE_CHARTER = (
-    "Web: plan/review & self-close in ~90% capability zone (docs/code/tests/routine git; no small tasks to AGY; ~10% headroom; lease first). "
-    "AGY: multi-round build/debug, parallel/heavy regressions, service restarts & restricted envs (may reject small tasks). "
-    "<=500/<=1500; no terminal ping-pong."
+    "Web: backend arch/review & 90% self-close (no small tasks to AGY; no frontend UI lead; subtract-before-add). "
+    "AGY: frontend UI + heavy debug/tests/restarts; pre-flight veto on patch stacking/dual truth/bloat; fixed lead, dispose polluted/one-shot subagents. "
+    "<=500/<=1500; no ping-pong."
 )
 
 

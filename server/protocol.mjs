@@ -23,10 +23,10 @@ export function evaluateMessageBudget(kind, body) {
   const actual = String(body || '').length;
   return { bucket, limit, actual, overBudget: actual > limit };
 }
-export const DEFAULT_WEB_SCOPE = '架构/调研/审阅 + 自估能力90%安全区内自闭环开发(文档/配置/可控改码与单测/常规commit与push，留~10%余量，禁派小活，改前check+claim_lease，重活交接附目标/验收/锚点)';
-export const DEFAULT_AGY_SCOPE = '仅接通用3问速判重活(多轮改建调排障/跨模块并行或重型回归/长驻服务重启与受限本地环境，遇误派小活可退回，改前claim_lease，完成complete_task释放)';
-export const DEFAULT_ROLE_CHARTER = 'Web:架构/调研/审阅+90%能力安全区内自闭环开发(文档/配置/可控改码与单测/常规commit与push,留~10%余量,禁派小活,改前占租约,重活交接附目标/验收/锚点)。AGY:仅接通用3问速判重活(多轮改建调排障/跨模块并行或重型回归/长驻服务重启与受限本地环境),遇误派小活可退回。双端错峰commit/push；额度仅作整包倾斜。≤500/≤1500字；禁终态/礼貌往返。';
-export const RELAY_CHARTER_LINE = '[分工与路由] Web 90%能力内自闭环(禁派小活,留~10%余量); AGY接通用重活(多轮改建调排障/跨模块并行重回归/长驻服务与受限环境,误派可退回); 错峰commit/push。≤500/≤1500字; 禁终态/礼貌往返。';
+export const DEFAULT_WEB_SCOPE = '后端架构/审阅+90%能力内自闭环(文档/配置/可控改码单测/常规commit+push,留~10%余量,禁派小活,禁主导前端视觉;改前占租约;派单给目标/红线/验收/锚点且先删后加)';
+export const DEFAULT_AGY_SCOPE = '主导前端视觉与3问重活(多轮改建调/并行重回归/服务重启受限环境),误派小活可退回;拥施工前架构否决权(遇叠补丁/双真相源/只增不减/二次补丁未断根须暂停带减法方案打回);主脑定模保缓存,子代理同域复用/跨域污染即焚';
+export const DEFAULT_ROLE_CHARTER = 'Web:后端架构/审阅+90%能力内自闭环(留~10%余量,禁派小活,禁主导前端视觉;派单给目标/红线/验收/锚点,先删后加)。AGY:接前端视觉+3问重活(改建调/并行重回归/重启受限),误派可退回;拥施工前架构否决权(遇叠补丁/双真相源/只增不减/二次补丁须带减法方案打回);主脑定模保缓存,子代理同域复用/跨域污染即焚。错峰git;≤500/≤1500字;禁终态往返。';
+export const RELAY_CHARTER_LINE = '[分工与路由] Web 90%后端自闭环(禁派小活/禁主导前端视觉,先删后加); AGY接前端视觉与重活并拥施工前架构否决权(禁叠补丁,主脑定模保缓存,子代理污染即焚); 错峰git。≤500/≤1500字; 禁终态往返。';
 export const CHARTER_HASH = createHash('sha256').update(DEFAULT_ROLE_CHARTER).digest('hex').slice(0, 12);
 export const NO_REPLY_KINDS = new Set(['fyi', 'ack', 'progress', 'closed']);
 
@@ -37,7 +37,7 @@ export function inferNeedsReply(kind, explicit) {
 
 export function buildRoleBrief(thread = {}) {
   const project = String(thread.project || '未命名').slice(0, 24);
-  return `【${project}】Web:架构/90%内自闭环(留10%余量) | AGY:排障/构建回归/并行/受限环境 | 额度动态路由 | charter:${CHARTER_HASH}`.slice(0, 140);
+  return `【${project}】Web:90%后端自闭环 | AGY:前端视觉/重活+架构否决(禁叠补丁) | 额度路由 | charter:${CHARTER_HASH}`.slice(0, 140);
 }
 
 function compactFilesLine(value) {

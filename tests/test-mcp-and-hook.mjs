@@ -296,7 +296,7 @@ try {
   assert.match(linkedAfterRebind.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW PAIRED/);
   assert.match(linkedAfterRebind.injectSteps[0].systemMessage.systemMessage, /\/app\/repaired-web-tab/);
 
-  // Periodic anti-amnesia reminder triggers after threshold turns without spamming every turn.
+  // Explicit env opt-in still enables periodic anti-amnesia reminders after threshold turns.
   const quietTurn1 = await runHook({ conversationId: 'conv-hook-1', artifactDirectoryPath: root }, { GEMINI_WEB_WORKFLOW_BRIEF_REMIND_TURNS: '3' });
   assert.deepEqual(quietTurn1, {});
   const quietTurn2 = await runHook({ conversationId: 'conv-hook-1', artifactDirectoryPath: root }, { GEMINI_WEB_WORKFLOW_BRIEF_REMIND_TURNS: '3' });
@@ -305,6 +305,11 @@ try {
   assert.match(remindTurn3.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW PAIRED/);
   assert.match(remindTurn3.injectSteps[0].systemMessage.systemMessage, /Reminder:/);
   assert.doesNotMatch(remindTurn3.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW CHARTER/);
+
+  // Default mode disables periodic blind reminders to preserve AGY KV cache across quiet turns.
+  for (let i = 0; i < 12; i += 1) {
+    assert.deepEqual(await runHook({ conversationId: 'conv-hook-1', artifactDirectoryPath: root }), {});
+  }
 
   // Completed historical thread on the same conversationId must NOT hijack a newer active thread.
   const hijackState = JSON.parse(readFileSync(join(dataDir, 'workflow-state.json'), 'utf-8'));

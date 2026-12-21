@@ -112,15 +112,18 @@ function evaluateSideWindow(sideQuota, window, now) {
   sideQuota[burnField] = burns;
   let recovered;
   let activeSince = Number.isFinite(calibratedAtMs) ? Math.max(0, calibratedAtMs) : 0;
-  if (Number.isFinite(resetAtMs) && resetAtMs > 0 && now >= resetAtMs) {
+  const hasKnownReset = Number.isFinite(resetAtMs) && resetAtMs > 0;
+  const anchor = Math.min(100, Math.max(0, Number.isFinite(anchorPct) ? anchorPct : 100));
+  if (hasKnownReset && now >= resetAtMs) {
     recovered = 100;
     activeSince = Math.max(activeSince, resetAtMs);
+  } else if (hasKnownReset) {
+    recovered = anchor;
   } else if (Number.isFinite(calibratedAtMs) && calibratedAtMs > 0) {
-    const anchor = Math.min(100, Math.max(0, Number.isFinite(anchorPct) ? anchorPct : 100));
     const progress = Math.min(1, Math.max(0, (now - calibratedAtMs) / windowMs));
     recovered = Math.min(100, anchor + (100 - anchor) * progress);
   } else {
-    recovered = Math.min(100, Math.max(0, Number.isFinite(anchorPct) ? anchorPct : 100));
+    recovered = anchor;
   }
   const activeBurn = burns.filter((item) => item.at >= activeSince).reduce((sum, item) => sum + item.delta, 0);
   return {
@@ -135,12 +138,14 @@ function modeLabel(mode) {
   return { balanced: '均衡', web_heavy: 'Web主力', agy_heavy: 'AGY主力', conserve: '双端保守' }[mode] || '均衡';
 }
 
-function modeHint(mode) {
+function modeHint(mode, recommendedModel = 'pro') {
   return {
-    conserve: '双端额度均紧张：仅处理P0阻塞，合并批处理，减少往返。',
-    web_heavy: 'AGY额度紧张/限流：Web主力承接，AGY仅必要构建/受限目录并降档flash。',
-    agy_heavy: 'Web额度紧张：AGY承担更多执行，Web专注审阅与轻量决策。',
-    balanced: '双端额度均衡：按能力边界正常分工。',
+    conserve: '双端额度均紧张：仅处理P0阻塞，合并批处理，新会话可降档flash并减少往返。',
+    web_heavy: recommendedModel === 'flash'
+      ? 'AGY额度紧张/限流：Web主力承接；已绑定AGY主脑不中途切模保缓存，新独立会话降档flash。'
+      : 'AGY相对偏紧：Web优先承接，AGY聚焦前端视觉与必要重活（主脑定模保缓存，重活交子代理）。',
+    agy_heavy: 'Web额度紧张：AGY整包承接重活与批处理，Web专注顶层决策与终审。',
+    balanced: '双端额度均衡：按能力边界正常分工（Web 90%后端自闭环，AGY主前端与重活+架构否决）。',
   }[mode];
 }
 
@@ -165,12 +170,13 @@ function evaluateDualRouting(quotaState, now) {
   else if (agyRateLimited || agyEffRaw <= 20 || agyEffRaw + 15 <= webEffRaw) mode = 'web_heavy';
   else if (webEffRaw <= 20 || webEffRaw + 15 <= agyEffRaw) mode = 'agy_heavy';
   else mode = 'balanced';
+  const recommendedAgyModel = (agyRateLimited || mode === 'conserve' || agyEffRaw < 40) ? 'flash' : 'pro';
   const label = `${modeLabel(mode)} W${Math.round(webEffRaw)}/A${Math.round(agyEffRaw)} (${webSharePct}:${agySharePct})`;
   return {
     mode,
     label,
-    hint: modeHint(mode),
-    recommendedAgyModel: agyEffRaw < 40 ? 'flash' : 'pro',
+    hint: modeHint(mode, recommendedAgyModel),
+    recommendedAgyModel,
     webSharePct,
     agySharePct,
     web: {
