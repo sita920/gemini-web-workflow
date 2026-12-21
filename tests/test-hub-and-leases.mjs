@@ -635,6 +635,29 @@ try {
   assert.equal(receiptDeduped.includes('\n验证：'), false);
   assert.equal(receiptDeduped.split('下一步：').length - 1, 1);
   assert.match(receiptDeduped, /\n变更统计：a{319}…/);
+  const receiptTerminal = renderReceipt({ kind: 'task_report', title: 'Done', body: '已部署并验证完成。', needsReply: false });
+  assert.match(receiptTerminal, /\[终态回执：验收 PASS 请原地闭环，无需再向 AGY 往返回复\]$/);
+  const receiptTerminalWithHint = renderReceipt({ kind: 'task_report', title: 'Done', body: '已完成，无需往返。', needsReply: false });
+  assert.equal(receiptTerminalWithHint.includes('[终态回执：'), false);
+  const receiptNonTerminal = renderReceipt({ kind: 'task_report', title: 'Need review', body: '请审阅改动。', needsReply: true });
+  assert.equal(receiptNonTerminal.includes('[终态回执：'), false);
+  const receiptTerminalTruncated = renderReceipt({
+    kind: 'task_report',
+    title: 'Long done',
+    body: 'b'.repeat(2600),
+    needsReply: false,
+    payload: { nextAction: '原地闭环无需回复' },
+  });
+  assert.ok(receiptTerminalTruncated.length <= 2400);
+  assert.match(receiptTerminalTruncated, /…\[已截断，完整内容请查本地记忆锚点\/日志\]\n\[终态回执：验收 PASS 请原地闭环，无需再向 AGY 往返回复\]$/);
+  const receiptTerminalTruncatedWithEarlyHint = renderReceipt({
+    kind: 'task_report',
+    title: 'Long done with hint',
+    body: '验收通过，无需回复。' + 'c'.repeat(2600),
+    needsReply: false,
+  });
+  assert.ok(receiptTerminalTruncatedWithEarlyHint.length <= 2400);
+  assert.equal(receiptTerminalTruncatedWithEarlyHint.includes('[终态回执：'), false);
 
   const optThread = (await api('/api/threads/handshake', {
     method: 'POST',

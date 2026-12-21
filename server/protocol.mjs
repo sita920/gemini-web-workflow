@@ -65,13 +65,17 @@ function overlapsBody(normBody, fieldText) {
   return false;
 }
 
+const TERMINAL_RECEIPT_NOTE = '[终态回执：验收 PASS 请原地闭环，无需再向 AGY 往返回复]';
+const TERMINAL_HINT_RE = /无需回复|原地闭环|无需往返/;
+
 export function renderReceipt(message, { maxChars = RECEIPT_MAX_CHARS } = {}) {
   const title = String(message?.title || message?.kind || 'Antigravity 回执');
   const rawBody = message?.body ?? message?.message ?? message?.payload?.summary ?? message?.payload?.text;
   const body = (typeof rawBody === 'string' ? rawBody.trim() : rawBody !== undefined ? JSON.stringify(rawBody) : '') || '(无正文)';
   const normBody = normalizeForOverlap(body);
   const lines = [`[Antigravity 回执] ${title}`, body];
-  if (String(message?.kind || '').toLowerCase() === 'task_report' && message?.payload && typeof message.payload === 'object') {
+  const isTaskReport = String(message?.kind || '').toLowerCase() === 'task_report';
+  if (isTaskReport && message?.payload && typeof message.payload === 'object') {
     const payload = message.payload;
     const filesLine = compactFilesLine(payload.filesChanged);
     if (filesLine && !overlapsBody(normBody, filesLine)) lines.push(filesLine);
@@ -84,11 +88,17 @@ export function renderReceipt(message, { maxChars = RECEIPT_MAX_CHARS } = {}) {
       lines.push(`${label}：${rendered}`);
     }
   }
+  const terminalReport = isTaskReport && message?.needsReply === false;
   const joined = lines.join('\n');
+  const full = terminalReport && !TERMINAL_HINT_RE.test(joined) ? `${joined}\n${TERMINAL_RECEIPT_NOTE}` : joined;
   const limit = Math.max(200, Number(maxChars) || RECEIPT_MAX_CHARS);
-  if (joined.length <= limit) return joined;
-  const suffix = '\n…[已截断，完整内容请查本地记忆锚点/日志]';
-  return joined.slice(0, Math.max(0, limit - suffix.length - 1)).replace(/\s+$/, '') + suffix;
+  if (full.length <= limit) return full;
+  const baseSuffix = '\n…[已截断，完整内容请查本地记忆锚点/日志]';
+  let head = joined.slice(0, Math.max(0, limit - baseSuffix.length)).replace(/\s+$/, '');
+  if (!terminalReport || TERMINAL_HINT_RE.test(head)) return head + baseSuffix;
+  const suffixWithNote = `${baseSuffix}\n${TERMINAL_RECEIPT_NOTE}`;
+  head = joined.slice(0, Math.max(0, limit - suffixWithNote.length)).replace(/\s+$/, '');
+  return head + suffixWithNote;
 }
 
 export function buildRelayPolicy(routing = null) {

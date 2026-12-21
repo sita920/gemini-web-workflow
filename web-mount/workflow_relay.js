@@ -817,17 +817,6 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       return inserted;
     }
 
-    function compactFiles(value) {
-      const files = Array.isArray(value)
-        ? value.map((item) => String(item || "").trim()).filter(Boolean)
-        : typeof value === "string"
-          ? value.split(/[,\n]/).map((item) => item.trim()).filter(Boolean)
-          : [];
-      if (!files.length) return "";
-      const shown = files.slice(0, 3).join(", ");
-      return `变更(${files.length} files): ${shown}${files.length > 3 ? ` (+${files.length - 3})` : ""}`;
-    }
-
     function capReceipt(value, max) {
       if (value.length <= max) return value;
       const suffix = "\n…[已截断，完整内容请查本地记忆锚点/日志]";
@@ -836,36 +825,9 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
 
     function receiptText(message) {
       const maxChars = Math.max(200, Number(state.relayPolicy?.receiptMaxChars || 2400));
-      const terminalReport = String(message?.kind || "").toLowerCase() === "task_report" && message?.needsReply === false;
-      const withTerminalNote = (raw) => {
-        if (!terminalReport || /无需回复|原地闭环|无需往返/.test(raw)) return raw;
-        return `${raw}\n[终态回执：验收 PASS 请原地闭环，无需再向 AGY 往返回复]`;
-      };
       const serverRendered = typeof message?.renderedReceipt === "string" ? message.renderedReceipt.trim() : "";
-      if (serverRendered) {
-        return capReceipt(`${briefPrefix()}${withTerminalNote(serverRendered)}`, maxChars);
-      }
-      const title = String(message?.title || message?.kind || "Antigravity 回执");
-      const body = textOf(message) || "(无正文)";
-      const lines = [`[Antigravity 回执] ${title}`, body];
-      if (String(message?.kind || "").toLowerCase() === "task_report" && message?.payload && typeof message.payload === "object") {
-        const payload = message.payload;
-        const filesLine = compactFiles(payload.filesChanged);
-        if (filesLine && !body.includes(filesLine)) lines.push(filesLine);
-        const fields = [
-          ["diffStat", "变更统计"],
-          ["verification", "验证"],
-          ["nextAction", "下一步"],
-        ];
-        for (const [key, label] of fields) {
-          const value = payload[key];
-          if (value === undefined || value === null || value === "") continue;
-          const rendered = typeof value === "string" ? value : JSON.stringify(value);
-          if (!rendered || body.includes(rendered)) continue;
-          lines.push(`${label}：${rendered}`);
-        }
-      }
-      return capReceipt(`${briefPrefix()}${withTerminalNote(lines.join("\n"))}`, maxChars);
+      const base = serverRendered || `[Antigravity 回执] ${String(message?.title || message?.kind || "Antigravity 回执")}\n${textOf(message) || "(无正文)"}`;
+      return `${briefPrefix()}${capReceipt(base, maxChars)}`;
     }
 
     function fingerprint(message) {
