@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -74,6 +74,68 @@ async function syncLsRegistration(state, conversationId) {
   }
 }
 
+function readHandoffSourceId(input, currentConversationId) {
+  const artifactDir = typeof input?.artifactDirectoryPath === 'string'
+    ? input.artifactDirectoryPath
+    : (typeof input?.artifactDir === 'string' ? input.artifactDir : '');
+  if (!artifactDir) return '';
+  const statePath = join(artifactDir, 'scratch', '.auto_compact_state.json');
+  try {
+    if (existsSync(statePath)) {
+      const parsed = JSON.parse(readFileSync(statePath, 'utf-8'));
+      const from = String(parsed?.handoffFrom || '').trim();
+      if (from && from !== currentConversationId) return from;
+    }
+  } catch {
+    // non-fatal
+  }
+  const transcriptPath = join(artifactDir, '.system_generated', 'logs', 'transcript.jsonl');
+  if (!existsSync(transcriptPath)) return '';
+  let fd = -1;
+  try {
+    fd = openSync(transcriptPath, 'r');
+    const buf = Buffer.allocUnsafe(16384);
+    const bytesRead = readSync(fd, buf, 0, 16384, 0);
+    const head = bytesRead > 0 ? buf.subarray(0, bytesRead).toString('utf-8') : '';
+    const match = head.match(/(?:handoffFrom|fromConversationId)[:=\s]+([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})/i);
+    if (match && match[1] && match[1] !== currentConversationId) return match[1];
+  } catch {
+    // non-fatal
+  } finally {
+    if (fd !== -1) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+  return '';
+}
+
+async function rebindThreadOnHandoff(thread, newConversationId) {
+  if (!thread?.id || !newConversationId || !existsSync(RUNTIME_FILE)) return null;
+  try {
+    const runtime = JSON.parse(readFileSync(RUNTIME_FILE, 'utf-8'));
+    const port = Number(runtime?.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || !runtime?.token) return null;
+    const res = await fetch(`http://127.0.0.1:${port}/api/threads/link-agy`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Workflow-Token': String(runtime.token),
+      },
+      body: JSON.stringify({
+        threadId: thread.id,
+        agyConversationId: newConversationId,
+        force: true,
+      }),
+      signal: AbortSignal.timeout(800),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.thread || { ...thread, agyConversationId: newConversationId };
+  } catch {
+    return null;
+  }
+}
+
 async function main(input) {
   if (!input || typeof input !== 'object') return output({});
   const conversationId = typeof input.conversationId === 'string' ? input.conversationId.trim() : '';
@@ -93,7 +155,33 @@ async function main(input) {
     .filter((item) => item.agyConversationId === conversationId
       && String(item?.status || 'active').toLowerCase() !== 'completed')
     .sort((a, b) => (Date.parse(b.updatedAt || b.createdAt || '') || 0) - (Date.parse(a.updatedAt || a.createdAt || '') || 0));
-  const thread = activeMatches[0] || null;
+  let thread = activeMatches[0] || null;
+  let reboundFromCid = '';
+
+  if (!thread) {
+    const handoffFrom = readHandoffSourceId(input, conversationId);
+    if (handoffFrom) {
+      const oldMatches = (state.threads || [])
+        .filter((item) => item.agyConversationId === handoffFrom
+          && String(item?.status || 'active').toLowerCase() !== 'completed')
+        .sort((a, b) => (Date.parse(b.updatedAt || b.createdAt || '') || 0) - (Date.parse(a.updatedAt || a.createdAt || '') || 0));
+      const oldThread = oldMatches[0] || null;
+      if (oldThread) {
+        const rebound = await rebindThreadOnHandoff(oldThread, conversationId);
+        if (rebound) {
+          thread = rebound;
+          reboundFromCid = handoffFrom;
+          try {
+            if (existsSync(STATE_FILE)) {
+              state = JSON.parse(readFileSync(STATE_FILE, 'utf-8'));
+            }
+          } catch {
+            // keep previous state snapshot
+          }
+        }
+      }
+    }
+  }
   if (!thread) return output({});
 
   const briefState = readBriefState();
@@ -172,6 +260,9 @@ async function main(input) {
   if (!needsCharter && !needsRoleBrief && !routingChanged && !unreadChanged && !leaseChanged && !emergencyChanged) return output({});
 
   const parts = [];
+  if (reboundFromCid) {
+    parts.push(`[WEB-WORKFLOW HANDOFF REBOUND] Auto-rebound active Web thread (${thread.id}) from previous conversation ${reboundFromCid} after auto-compact handoff.`);
+  }
   if (needsCharter) {
     parts.push(`[WEB-WORKFLOW CHARTER] ${DEFAULT_ROLE_CHARTER}`);
   }
