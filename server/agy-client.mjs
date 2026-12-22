@@ -12,22 +12,34 @@ function normalizeBase(address) {
 export function createAgyClient(options = {}) {
   const timeoutMs = Math.max(250, Number(options.timeoutMs) || 3500);
   const suppliedId = options.conversationId || '';
+  const fetchImpl = typeof options.fetchImpl === 'function' ? options.fetchImpl : fetch;
+  const refreshConnection = typeof options.refreshConnection === 'function' ? options.refreshConnection : null;
 
-  async function resolveConnection() {
-    const address = options.getLsAddress ? options.getLsAddress() : options.lsAddress;
-    const csrf = options.getCsrfToken ? options.getCsrfToken() : options.csrfToken;
-    const baseUrl = normalizeBase(address);
+  async function resolveConnection({ forceRefresh = false } = {}) {
+    let address = options.getLsAddress ? options.getLsAddress() : options.lsAddress;
+    let csrf = options.getCsrfToken ? options.getCsrfToken() : options.csrfToken;
+    let baseUrl = normalizeBase(address);
+    let csrfToken = String(csrf || '');
+    if (refreshConnection && (forceRefresh || !baseUrl || !csrfToken)) {
+      try {
+        const refreshed = await refreshConnection();
+        if (refreshed && typeof refreshed === 'object') {
+          if (refreshed.lsAddress) baseUrl = normalizeBase(refreshed.lsAddress);
+          if (refreshed.csrfToken) csrfToken = String(refreshed.csrfToken);
+        }
+      } catch {
+        // best effort refresh
+      }
+    }
     if (!baseUrl) return { ok: false, error: 'Antigravity Language Server is not registered' };
-    return { ok: true, baseUrl, csrfToken: String(csrf || '') };
+    return { ok: true, baseUrl, csrfToken };
   }
 
-  async function post(method, body, { requestTimeoutMs = timeoutMs } = {}) {
-    const connection = await resolveConnection();
-    if (!connection.ok) return connection;
+  async function sendOnce(connection, method, body, requestTimeoutMs) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Math.max(250, Number(requestTimeoutMs) || timeoutMs));
     try {
-      const response = await fetch(`${connection.baseUrl}${SERVICE}/${method}`, {
+      const response = await fetchImpl(`${connection.baseUrl}${SERVICE}/${method}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -53,6 +65,7 @@ export function createAgyClient(options = {}) {
     } catch (error) {
       return {
         ok: false,
+        networkError: true,
         error: error?.name === 'AbortError' ? 'Antigravity Language Server request timed out' : String(error?.message || error),
       };
     } finally {
@@ -60,19 +73,49 @@ export function createAgyClient(options = {}) {
     }
   }
 
+  async function post(method, body, { requestTimeoutMs = timeoutMs } = {}) {
+    const connection = await resolveConnection();
+    if (!connection.ok) return connection;
+    const first = await sendOnce(connection, method, body, requestTimeoutMs);
+    if (first.ok) return first;
+    if (refreshConnection && (first.status === 401 || first.networkError)) {
+      const refreshed = await resolveConnection({ forceRefresh: true });
+      if (refreshed.ok && (refreshed.baseUrl !== connection.baseUrl || refreshed.csrfToken !== connection.csrfToken)) {
+        return sendOnce(refreshed, method, body, requestTimeoutMs);
+      }
+    }
+    return first;
+  }
+
   return {
-    createConversation({ title, model, tags, prompt, projectId } = {}) {
+    async createConversation({ title, model, tags, prompt, projectId } = {}) {
       const body = {
         title: String(title || `AGY task ${randomUUID().slice(0, 8)}`),
-        model: String(model || 'pro'),
         tags: Array.isArray(tags) ? tags.map(String) : [],
-        prompt: String(prompt || ''),
       };
-      if (projectId) body.projectId = String(projectId);
-      return post('CreateConversation', body);
+      const cleanModel = typeof model === 'string' ? model.trim() : '';
+      if (cleanModel && cleanModel.toLowerCase() !== 'auto') body.model = cleanModel;
+      if (Array.isArray(prompt) && prompt.length) {
+        body.prompt = prompt;
+      } else if (prompt && typeof prompt === 'object' && typeof prompt.text === 'string' && prompt.text.trim()) {
+        body.prompt = [{ text: prompt.text }];
+      } else if (typeof prompt === 'string' && prompt.trim()) {
+        body.prompt = [{ text: prompt }];
+      }
+      const cleanProjectId = typeof projectId === 'string' ? projectId.trim() : '';
+      if (cleanProjectId) body.projectId = cleanProjectId;
+      const result = await post('CreateConversation', body);
+      if (!result.ok && body.projectId && (result.status === 404 || /project\s+.*not found/i.test(String(result.error || '')))) {
+        const { projectId: _dropped, ...fallbackBody } = body;
+        return post('CreateConversation', fallbackBody);
+      }
+      return result;
     },
     getConversation(conversationId) {
       return post('GetConversation', { conversationId: String(conversationId || suppliedId || '') });
+    },
+    deleteConversation(conversationId) {
+      return post('DeleteConversation', { conversationId: String(conversationId || suppliedId || '') });
     },
     async listConversations({ pageSize = 25, includeArchived = false } = {}) {
       const connection = await resolveConnection();

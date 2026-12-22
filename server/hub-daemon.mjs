@@ -7,7 +7,7 @@ import { WorkflowStore, PLUGIN_ROOT, resolveDataDir, publicThread, normalizeWebC
 import { createAgyClient } from './agy-client.mjs';
 import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, evaluateMessageBudget, evaluateDispatchContract, renderReceipt } from './protocol.mjs';
 import { isRateLimitText } from './quota.mjs';
-import { maybeSyncAgyReduxQuota, createFocusedWindowReader } from './agy-quota-reader.mjs';
+import { maybeSyncAgyReduxQuota, createFocusedWindowReader, discoverAgyLsSession, openAgyConversationWindow } from './agy-quota-reader.mjs';
 
 const VERSION = '0.4.2';
 const WEB_PRESENCE_TTL_MS = 20_000;
@@ -162,11 +162,16 @@ export function createHubServer(options = {}) {
   const token = String(options.token || process.env.GEMINI_WEB_WORKFLOW_TOKEN || persistedToken || randomBytes(32).toString('hex'));
   const startedAt = new Date().toISOString();
   let runtimeCsrfToken = '';
-  const agyClient = options.agyClient || createAgyClient({
-    lsAddress: store.getLsRegistration()?.lsAddress,
-    getLsAddress: () => store.getLsRegistration()?.lsAddress || '',
-    getCsrfToken: () => runtimeCsrfToken,
-  });
+  const discoverLsSession = typeof options.discoverLsSession === 'function'
+    ? options.discoverLsSession
+    : (options.disableCdpWindowProbe === true
+      ? async () => ({ ok: false, reason: 'disabled' })
+      : () => discoverAgyLsSession());
+  const openAgyWindow = typeof options.openAgyWindow === 'function'
+    ? options.openAgyWindow
+    : (options.disableCdpWindowProbe === true
+      ? async () => ({ ok: false, reason: 'disabled' })
+      : (conversationId, winOptions) => openAgyConversationWindow(conversationId, winOptions));
   let bridgeCache = { at: 0, value: { connected: false, error: 'not probed' } };
   const webPresence = new Map();
   const agyPresence = new Map();
@@ -175,6 +180,38 @@ export function createHubServer(options = {}) {
   const lsEndpoints = new Map();
   const recentAgySessions = new Map();
   const injectedAgyClient = options.agyClient || null;
+
+  async function refreshLsFromCdp() {
+    try {
+      const discovered = await discoverLsSession();
+      if (!discovered?.ok || !discovered.lsAddress || !discovered.csrfToken) return null;
+      runtimeCsrfToken = String(discovered.csrfToken);
+      const csrfHash = createHash('sha256').update(runtimeCsrfToken).digest('hex').slice(0, 16);
+      const registration = store.registerLs({
+        lsAddress: discovered.lsAddress,
+        csrfHash,
+        hubPid: process.pid,
+      });
+      const now = Date.now();
+      pruneLsEndpoints(now);
+      lsEndpoints.set(registration.lsAddress, {
+        lsAddress: registration.lsAddress,
+        csrfToken: runtimeCsrfToken,
+        conversationId: lsEndpoints.get(registration.lsAddress)?.conversationId || '',
+        updatedAt: now,
+      });
+      return { lsAddress: registration.lsAddress, csrfToken: runtimeCsrfToken };
+    } catch {
+      return null;
+    }
+  }
+
+  const agyClient = options.agyClient || createAgyClient({
+    lsAddress: store.getLsRegistration()?.lsAddress,
+    getLsAddress: () => store.getLsRegistration()?.lsAddress || '',
+    getCsrfToken: () => runtimeCsrfToken,
+    refreshConnection: refreshLsFromCdp,
+  });
   const readFocusedWindow = typeof options.readFocusedWindow === 'function'
     ? options.readFocusedWindow
     : createFocusedWindowReader({ disableCdpWindowProbe: options.disableCdpWindowProbe === true });
@@ -280,6 +317,20 @@ export function createHubServer(options = {}) {
       recentAgySessions.delete(oldest);
     }
     return next;
+  }
+
+  function pickUnboundWebChatPath(now = Date.now()) {
+    prunePresence(now);
+    const activeBoundPaths = new Set(
+      store.getThreads()
+        .filter(isActiveSlot)
+        .map((thread) => normalizeWebChatPath(thread.webChatPath))
+        .filter(Boolean),
+    );
+    const candidates = [...webPresence.values()]
+      .filter((entry) => entry.webChatPath && !activeBoundPaths.has(entry.webChatPath))
+      .sort((left, right) => Number(right.lastSeenAt) - Number(left.lastSeenAt));
+    return candidates[0]?.webChatPath || '';
   }
 
   function upsertAgyPresence(conversationId, title = '', project = '', now = Date.now(), extra = {}) {
@@ -1259,6 +1310,10 @@ export function createHubServer(options = {}) {
       const resolvedMode = requestedMode === 'auto'
         ? (existing?.agyConversationId ? 'linked_window' : 'dedicated_session')
         : requestedMode;
+      const autoWebChatPath = !body.webChatPath && !existing?.webChatPath && resolvedMode === 'dedicated_session'
+        ? pickUnboundWebChatPath()
+        : '';
+      const resolvedWebChatPath = body.webChatPath || existing?.webChatPath || autoWebChatPath;
       if (ownedPaths.length) {
         const check = store.checkLeases({ owner: 'agy', threadId: existing?.id, paths: ownedPaths, projectRoot: body.projectRoot });
         if (!check.ok) {
@@ -1270,7 +1325,8 @@ export function createHubServer(options = {}) {
         threadId: existing?.id || body.threadId,
         project: body.project,
         projectRoot: body.projectRoot,
-        webChatPath: body.webChatPath,
+        title: existing?.title || body.title,
+        webChatPath: resolvedWebChatPath,
         agyMode: resolvedMode,
       });
       const thread = threadResult.thread;
@@ -1301,6 +1357,7 @@ export function createHubServer(options = {}) {
         acceptance: body.acceptance,
       });
       let lsResult = { ok: false, error: 'linked window mode' };
+      let windowResult = { ok: false, skipped: true, reason: 'linked_window' };
       let pending = true;
       if (resolvedMode === 'dedicated_session') {
         lsResult = await agyClient.createConversation({
@@ -1308,7 +1365,7 @@ export function createHubServer(options = {}) {
           model,
           tags: ['gemini-web-workflow', thread.id],
           prompt: buildAgyPrompt({ task, thread, routing }),
-          projectId: body.projectId || body.project,
+          ...(body.projectId ? { projectId: body.projectId } : {}),
         });
         if (lsResult.ok) {
           const conversationId = extractConversationId(lsResult.data);
@@ -1319,9 +1376,29 @@ export function createHubServer(options = {}) {
             thread.linkedAt = new Date().toISOString();
             store.updateTask(task.id, { agyConversationId: conversationId, status: 'dispatched' });
             store.save();
+            upsertAgyPresence(conversationId, body.title, body.project, Date.now(), {
+              runState: lsResult.data?.conversation?.state?.runState || 'RUN_STATE_RUNNING',
+              source: 'dedicated_session',
+            });
             pending = false;
+            if (body.openWindow === false) {
+              windowResult = { ok: false, skipped: true, reason: 'disabled_by_caller' };
+            } else {
+              const resolvedLsProjectId = String(lsResult.data?.conversation?.metadata?.projectId || body.projectId || 'outside-of-project');
+              try {
+                windowResult = await openAgyWindow(conversationId, {
+                  projectId: resolvedLsProjectId,
+                  openWorkflowPanel: body.openWorkflowPanel !== false,
+                });
+              } catch (error) {
+                windowResult = { ok: false, reason: error instanceof Error ? error.message : String(error) };
+              }
+            }
+          } else {
+            windowResult = { ok: false, skipped: true, reason: 'missing_conversation_id' };
           }
         } else {
+          windowResult = { ok: false, skipped: true, reason: 'create_conversation_failed' };
           task.status = 'pending_inbox';
           task.dispatchError = lsResult.error;
           store.updateTask(task.id, { status: 'pending_inbox', dispatchError: lsResult.error });
@@ -1334,6 +1411,7 @@ export function createHubServer(options = {}) {
         store.updateTask(task.id, { status: 'dispatched', agyConversationId: thread.agyConversationId });
         pending = false;
       }
+      const deliveredViaDedicated = resolvedMode === 'dedicated_session' && !pending;
       const message = store.sendMessage({
         threadId: thread.id,
         from: 'web',
@@ -1341,6 +1419,8 @@ export function createHubServer(options = {}) {
         kind: 'task_dispatch',
         title: body.title,
         body: body.goal,
+        unread: !deliveredViaDedicated,
+        deliveryState: deliveredViaDedicated ? 'delivered' : 'pending',
         payload: { taskId: task.id, mode: resolvedMode, model, ownedPaths, constraints: body.constraints, acceptance: body.acceptance },
       });
       const contract = evaluateDispatchContract({ acceptance: body.acceptance, ownedPaths });
@@ -1349,6 +1429,8 @@ export function createHubServer(options = {}) {
         taskId: task.id,
         mode: resolvedMode,
         pending,
+        windowOpened: Boolean(windowResult?.ok),
+        autoBoundWebChatPath: Boolean(autoWebChatPath),
         contractMissing: contract.missing,
         bodyChars: dispatchBudget.actual,
         overBudget: dispatchBudget.overBudget,
@@ -1360,6 +1442,8 @@ export function createHubServer(options = {}) {
         message,
         mode: resolvedMode,
         pending,
+        autoBoundWebChatPath: Boolean(autoWebChatPath),
+        window: windowResult,
         contract,
         budget: dispatchBudget,
         ...(contract.warning ? { contractWarning: contract.warning } : {}),

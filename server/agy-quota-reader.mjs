@@ -119,6 +119,197 @@ export function discoverCdpPort() {
 }
 
 const FOCUS_PROBE_EXPRESSION = 'document.hasFocus() ? 2 : (document.visibilityState === "visible" ? 1 : 0)';
+const WORKFLOW_PANEL_TAB = 'mcp_app__gemini-web-workflow%255Fhub__open%255Fworkflow%255Fpanel';
+const CSRF_PROBE_EXPRESSION = 'String(window.__APP_CONFIG__?.csrfToken || "")';
+
+function isLocalAgyPageUrl(url) {
+  return /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(String(url || ''));
+}
+
+function sendCdpCommands(wsUrl, calls, timeoutMs = 4000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    let ws = null;
+    const results = [];
+    let index = 0;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try { if (ws) ws.close(); } catch {}
+      resolve(value);
+    };
+    const sendNext = () => {
+      if (index >= calls.length) {
+        finish({ ok: true, results });
+        return;
+      }
+      const { method, params } = calls[index];
+      try {
+        ws.send(JSON.stringify({ id: index + 1, method, params }));
+      } catch {
+        finish({ ok: false, reason: 'cdp_send_failed', results });
+      }
+    };
+    try {
+      ws = new WebSocket(wsUrl);
+      timer = setTimeout(() => finish({ ok: false, reason: 'cdp_timeout', results }), Math.max(200, Number(timeoutMs) || 4000));
+      ws.addEventListener('open', sendNext);
+      ws.addEventListener('message', (event) => {
+        try {
+          const message = JSON.parse(String(event.data));
+          if (message.id !== index + 1) return;
+          results.push(message.error ? { error: message.error } : (message.result ?? {}));
+          index += 1;
+          sendNext();
+        } catch {
+          finish({ ok: false, reason: 'cdp_parse_failed', results });
+        }
+      });
+      ws.addEventListener('error', () => finish({ ok: false, reason: 'websocket_error', results }));
+      ws.addEventListener('close', () => { if (!settled) finish({ ok: false, reason: 'websocket_closed', results }); });
+    } catch {
+      finish({ ok: false, reason: 'websocket_unavailable', results });
+    }
+  });
+}
+
+async function evalStringInTarget(wsUrl, expression, timeoutMs = 1500) {
+  const result = await sendCdpCommands(wsUrl, [{
+    method: 'Runtime.evaluate',
+    params: { expression, returnByValue: true, awaitPromise: false },
+  }], timeoutMs);
+  if (!result.ok) return '';
+  const value = result.results[0]?.result?.value;
+  return typeof value === 'string' ? value : '';
+}
+
+export async function discoverAgyLsSession(options = {}) {
+  if (options.disableCdpWindowProbe === true || process.env.GWW_DISABLE_CDP_WINDOW === '1') {
+    return { ok: false, reason: 'disabled' };
+  }
+  const fetchImpl = typeof options.fetchImpl === 'function' ? options.fetchImpl : fetch;
+  const timeoutMs = Math.max(150, Number(options.timeoutMs) || 1200);
+  const port = Number(options.port) || discoverCdpPort(options);
+  if (!port) return { ok: false, reason: 'cdp_port_not_found' };
+  let targets;
+  try {
+    const response = await fetchImpl(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!response?.ok) return { ok: false, reason: `cdp_http_${response?.status || 0}` };
+    targets = await response.json();
+  } catch (error) {
+    return { ok: false, reason: error?.name === 'TimeoutError' ? 'cdp_timeout' : 'cdp_unreachable' };
+  }
+  const pages = (Array.isArray(targets) ? targets : [])
+    .filter((target) => target?.type === 'page' && isLocalAgyPageUrl(target.url));
+  if (!pages.length) return { ok: false, reason: 'agy_page_not_found' };
+  const evalImpl = typeof options.evalExpressionImpl === 'function' ? options.evalExpressionImpl : null;
+  for (const page of pages) {
+    let origin = '';
+    try { origin = new URL(page.url).origin; } catch { continue; }
+    let csrfToken = '';
+    try {
+      csrfToken = evalImpl
+        ? String((await evalImpl(page, CSRF_PROBE_EXPRESSION, timeoutMs)) || '').trim()
+        : (page.webSocketDebuggerUrl ? (await evalStringInTarget(page.webSocketDebuggerUrl, CSRF_PROBE_EXPRESSION, timeoutMs)).trim() : '');
+    } catch {
+      csrfToken = '';
+    }
+    if (csrfToken) {
+      return { ok: true, lsAddress: origin, csrfToken, pageId: String(page.id || ''), pageUrl: page.url };
+    }
+  }
+  return { ok: false, reason: 'csrf_token_not_found' };
+}
+
+export function buildAgyConversationUrl(origin, conversationId, { projectId = 'outside-of-project', openWorkflowPanel = true } = {}) {
+  const base = String(origin || '').replace(/\/+$/, '');
+  const cid = String(conversationId || '').trim();
+  const project = String(projectId || 'outside-of-project').trim() || 'outside-of-project';
+  const tabPart = openWorkflowPanel !== false ? `&tab=${WORKFLOW_PANEL_TAB}` : '';
+  return `${base}/c/${encodeURIComponent(cid)}?project=${encodeURIComponent(project)}${tabPart}`;
+}
+
+export async function openAgyConversationWindow(conversationId, options = {}) {
+  const cid = String(conversationId || '').trim();
+  if (!cid) return { ok: false, reason: 'missing_conversation_id' };
+  if (options.disableCdpWindowProbe === true || process.env.GWW_DISABLE_CDP_WINDOW === '1') {
+    return { ok: false, reason: 'disabled' };
+  }
+  const fetchImpl = typeof options.fetchImpl === 'function' ? options.fetchImpl : fetch;
+  const cdpSend = typeof options.cdpSendImpl === 'function' ? options.cdpSendImpl : sendCdpCommands;
+  const timeoutMs = Math.max(200, Number(options.timeoutMs) || 1500);
+  const pollIntervalMs = Math.max(20, Number(options.pollIntervalMs) || 200);
+  const maxWaitMs = Math.max(pollIntervalMs, Number(options.maxWaitMs) || 5000);
+  const port = Number(options.port) || discoverCdpPort(options);
+  if (!port) return { ok: false, reason: 'cdp_port_not_found' };
+
+  const listTargets = async () => {
+    const response = await fetchImpl(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!response?.ok) return null;
+    const data = await response.json();
+    return Array.isArray(data) ? data : [];
+  };
+
+  let initialTargets;
+  try {
+    initialTargets = await listTargets();
+  } catch (error) {
+    return { ok: false, reason: error?.name === 'TimeoutError' ? 'cdp_timeout' : 'cdp_unreachable' };
+  }
+  if (!initialTargets) return { ok: false, reason: 'cdp_list_failed' };
+
+  const localPages = initialTargets.filter((target) => target?.type === 'page' && isLocalAgyPageUrl(target.url));
+  const already = localPages.find((page) => parseAgyConversationFromUrl(page.url)?.conversationId === cid);
+  if (already) {
+    return { ok: true, alreadyOpen: true, targetId: String(already.id || ''), url: already.url };
+  }
+  const anchor = localPages.find((page) => page.webSocketDebuggerUrl) || localPages[0];
+  if (!anchor || (!anchor.webSocketDebuggerUrl && typeof options.cdpSendImpl !== 'function')) {
+    return { ok: false, reason: 'agy_window_not_found' };
+  }
+
+  let origin = String(options.origin || '').trim();
+  if (!origin) {
+    try { origin = new URL(anchor.url).origin; } catch { origin = ''; }
+  }
+  if (!origin) return { ok: false, reason: 'invalid_origin' };
+
+  const targetUrl = buildAgyConversationUrl(origin, cid, {
+    projectId: options.projectId || 'outside-of-project',
+    openWorkflowPanel: options.openWorkflowPanel !== false,
+  });
+  const beforeIds = new Set(initialTargets.map((target) => String(target?.id || '')));
+  const modifiers = process.platform === 'darwin' ? 12 : 10;
+  const keyResult = await cdpSend(anchor.webSocketDebuggerUrl, [
+    { method: 'Input.dispatchKeyEvent', params: { type: 'rawKeyDown', modifiers, key: 'N', code: 'KeyN', windowsVirtualKeyCode: 78, nativeVirtualKeyCode: 78 } },
+    { method: 'Input.dispatchKeyEvent', params: { type: 'keyUp', modifiers, key: 'N', code: 'KeyN', windowsVirtualKeyCode: 78, nativeVirtualKeyCode: 78 } },
+  ], timeoutMs);
+  if (!keyResult?.ok) return { ok: false, reason: keyResult?.reason || 'new_window_trigger_failed' };
+
+  let newPage = null;
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    let current = null;
+    try { current = await listTargets(); } catch { current = null; }
+    if (!current) continue;
+    newPage = current.find((target) => target?.type === 'page'
+      && !beforeIds.has(String(target?.id || ''))
+      && isLocalAgyPageUrl(target.url)
+      && (target.webSocketDebuggerUrl || typeof options.cdpSendImpl === 'function'));
+    if (newPage) break;
+  }
+  if (!newPage) return { ok: false, reason: 'new_window_timeout' };
+
+  const navResult = await cdpSend(newPage.webSocketDebuggerUrl, [
+    { method: 'Page.navigate', params: { url: targetUrl } },
+  ], timeoutMs);
+  if (!navResult?.ok) return { ok: false, reason: navResult?.reason || 'navigate_failed' };
+
+  return { ok: true, alreadyOpen: false, targetId: String(newPage.id || ''), url: targetUrl };
+}
 
 function emptyFocusedWindow() {
   return { ok: false, focusedConversationId: null, panelConversationId: null, windowCount: 0, windows: [] };

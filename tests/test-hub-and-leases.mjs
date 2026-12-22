@@ -7,7 +7,8 @@ import { createHubServer } from '../server/hub-daemon.mjs';
 import { WorkflowStore, normalizePath, normalizeWebChatPath, pathsOverlap, resolveLeasePath, atomicWriteFile } from '../server/store.mjs';
 import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, DEFAULT_WEB_SCOPE, DEFAULT_AGY_SCOPE, inferNeedsReply, buildRoleBrief, buildRelayPolicy, renderReceipt } from '../server/protocol.mjs';
 import { evaluateRouting } from '../server/quota.mjs';
-import { normalizeReduxQuota, readAgyReduxQuota, resetAgyQuotaReaderCache, maybeSyncAgyReduxQuota, parseAgyConversationFromUrl, readFocusedAgyWindow } from '../server/agy-quota-reader.mjs';
+import { normalizeReduxQuota, readAgyReduxQuota, resetAgyQuotaReaderCache, maybeSyncAgyReduxQuota, parseAgyConversationFromUrl, readFocusedAgyWindow, discoverAgyLsSession, openAgyConversationWindow, buildAgyConversationUrl } from '../server/agy-quota-reader.mjs';
+import { createAgyClient } from '../server/agy-client.mjs';
 
 const TOKEN = 'a'.repeat(64);
 process.env.GEMINI_WEB_WORKFLOW_CDP_PORT = '1';
@@ -1612,6 +1613,231 @@ try {
   assert.equal(rightAck.status, 200);
   assert.deepEqual(rightAck.json.acked, [ackGuardMsgId]);
   assert.equal((await api(`/api/messages/inbox?to=agy&threadId=${ackGuardThread.json.thread.id}&unreadOnly=true`)).json.count, 0);
+
+  // createAgyClient: repeated Content prompt array, 404 unknown projectId fallback, and 401 CDP refresh retry.
+  const seenRequests = [];
+  let refreshedTimes = 0;
+  let lsAddr = 'http://127.0.0.1:11111';
+  let lsCsrf = 'stale-csrf';
+  const unitClient = createAgyClient({
+    getLsAddress: () => lsAddr,
+    getCsrfToken: () => lsCsrf,
+    refreshConnection: async () => {
+      refreshedTimes += 1;
+      lsAddr = 'http://127.0.0.1:54753';
+      lsCsrf = 'fresh-csrf-token-36-chars';
+      return { lsAddress: lsAddr, csrfToken: lsCsrf };
+    },
+    fetchImpl: async (url, init) => {
+      const payload = JSON.parse(init.body);
+      seenRequests.push({ url, csrf: init.headers['x-antigravity-csrf-token'], payload });
+      if (init.headers['x-antigravity-csrf-token'] === 'stale-csrf') {
+        return { ok: false, status: 401, text: async () => JSON.stringify({ code: 'unauthenticated', message: 'missing CSRF token' }) };
+      }
+      if (payload.projectId === 'unknown-bridge-project') {
+        return { ok: false, status: 404, text: async () => JSON.stringify({ code: 'not_found', message: 'project "unknown-bridge-project" not found' }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          conversation: {
+            id: 'conv-created-via-client',
+            metadata: { projectId: 'outside-of-project' },
+            state: { runState: 'RUN_STATE_RUNNING' },
+          },
+        }),
+      };
+    },
+  });
+  const createdConv = await unitClient.createConversation({
+    title: 'Auto start plan',
+    model: 'pro',
+    tags: ['gemini-web-workflow', 'th-1'],
+    prompt: 'Execute the approved plan',
+    projectId: 'unknown-bridge-project',
+  });
+  assert.equal(createdConv.ok, true);
+  assert.equal(createdConv.data.conversation.id, 'conv-created-via-client');
+  assert.equal(refreshedTimes, 1);
+  assert.equal(seenRequests.length, 3);
+  assert.deepEqual(seenRequests[0].payload.prompt, [{ text: 'Execute the approved plan' }]);
+  assert.equal(seenRequests[1].url, 'http://127.0.0.1:54753/product.v1.ConversationService/CreateConversation');
+  assert.equal(seenRequests[1].payload.projectId, 'unknown-bridge-project');
+  assert.equal(seenRequests[2].payload.projectId, undefined, '404 unknown projectId must retry without projectId');
+  assert.deepEqual(seenRequests[2].payload.prompt, [{ text: 'Execute the approved plan' }]);
+
+  // CDP session discovery & automatic new AGY window launch + navigation (and alreadyOpen idempotency).
+  const discoveredLs = await discoverAgyLsSession({
+    port: 9222,
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ([
+        { id: 'splash', type: 'page', url: 'data:text/html,loading' },
+        { id: 'main-1', type: 'page', url: 'http://127.0.0.1:54753/c/existing?project=outside-of-project', webSocketDebuggerUrl: 'ws://main-1' },
+      ]),
+    }),
+    evalExpressionImpl: async () => 'discovered-csrf-token',
+  });
+  assert.equal(discoveredLs.ok, true);
+  assert.equal(discoveredLs.lsAddress, 'http://127.0.0.1:54753');
+  assert.equal(discoveredLs.csrfToken, 'discovered-csrf-token');
+
+  const expectedNavUrl = buildAgyConversationUrl('http://127.0.0.1:54753', 'conv-new-win', { projectId: 'outside-of-project', openWorkflowPanel: true });
+  assert.equal(
+    expectedNavUrl,
+    'http://127.0.0.1:54753/c/conv-new-win?project=outside-of-project&tab=mcp_app__gemini-web-workflow%255Fhub__open%255Fworkflow%255Fpanel',
+  );
+  let pollCount = 0;
+  const cdpInvocations = [];
+  const openedWin = await openAgyConversationWindow('conv-new-win', {
+    port: 9222,
+    pollIntervalMs: 20,
+    maxWaitMs: 500,
+    fetchImpl: async () => {
+      pollCount += 1;
+      const baseList = [
+        { id: 'main-1', type: 'page', url: 'http://127.0.0.1:54753/c/existing?project=outside-of-project', webSocketDebuggerUrl: 'ws://main-1' },
+      ];
+      if (pollCount >= 2) {
+        baseList.push({ id: 'new-2', type: 'page', url: 'http://127.0.0.1:54753/#t=fresh', webSocketDebuggerUrl: 'ws://new-2' });
+      }
+      return { ok: true, json: async () => baseList };
+    },
+    cdpSendImpl: async (wsUrl, calls) => {
+      cdpInvocations.push({ wsUrl, calls });
+      return { ok: true, results: calls.map(() => ({})) };
+    },
+  });
+  assert.equal(openedWin.ok, true);
+  assert.equal(openedWin.alreadyOpen, false);
+  assert.equal(openedWin.targetId, 'new-2');
+  assert.equal(openedWin.url, expectedNavUrl);
+  assert.equal(cdpInvocations.length, 2);
+  assert.equal(cdpInvocations[0].wsUrl, 'ws://main-1');
+  assert.equal(cdpInvocations[0].calls[0].method, 'Input.dispatchKeyEvent');
+  assert.equal(cdpInvocations[1].wsUrl, 'ws://new-2');
+  assert.equal(cdpInvocations[1].calls[0].method, 'Page.navigate');
+  assert.equal(cdpInvocations[1].calls[0].params.url, expectedNavUrl);
+
+  const alreadyOpenWin = await openAgyConversationWindow('conv-new-win', {
+    port: 9222,
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ([
+        { id: 'new-2', type: 'page', url: expectedNavUrl, webSocketDebuggerUrl: 'ws://new-2' },
+      ]),
+    }),
+    cdpSendImpl: async () => {
+      throw new Error('must not trigger new window when conversation is already open');
+    },
+  });
+  assert.equal(alreadyOpenWin.ok, true);
+  assert.equal(alreadyOpenWin.alreadyOpen, true);
+  assert.equal(alreadyOpenWin.targetId, 'new-2');
+
+  // Dual-path dispatch-agy: unbound Web tab auto-spawns + binds + opens AGY window; manually linked window stays linked_window.
+  const dualStore = new WorkflowStore({ dataDir: join(root, 'dual-data'), bridgeMemoryDir: bridgeDir, agySnapshotPath: join(root, 'no-agy-snapshot.json') });
+  const dualCreateCalls = [];
+  const dualWindowCalls = [];
+  const dualServer = createHubServer({
+    store: dualStore,
+    token: TOKEN,
+    disableCdpWindowProbe: true,
+    agyClient: {
+      async listConversations() { return { ok: true, conversations: [] }; },
+      async createConversation(args) {
+        dualCreateCalls.push(args);
+        return {
+          ok: true,
+          data: {
+            conversation: {
+              id: 'conv-auto-launched-001',
+              metadata: { projectId: 'outside-of-project' },
+              state: { runState: 'RUN_STATE_RUNNING' },
+            },
+          },
+        };
+      },
+    },
+    openAgyWindow: async (conversationId, opts) => {
+      dualWindowCalls.push({ conversationId, opts });
+      return { ok: true, alreadyOpen: false, targetId: 'win-auto-1', url: buildAgyConversationUrl('http://127.0.0.1:54753', conversationId, opts) };
+    },
+  });
+  await new Promise((resolvePromise, reject) => {
+    dualServer.once('error', reject);
+    dualServer.listen(0, '127.0.0.1', resolvePromise);
+  });
+  const dualBase = `http://127.0.0.1:${dualServer.address().port}`;
+  const dualApi = async (path, { method = 'GET', body } = {}) => {
+    const response = await fetch(`${dualBase}${path}`, {
+      method,
+      headers: { 'X-Workflow-Token': TOKEN, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: response.status, json: await response.json() };
+  };
+  try {
+    // Register an unbound Gemini Web tab via compact state polling.
+    const tabPoll = await dualApi('/api/state?view=compact&to=web&webChatPath=/u/1/app/fresh-plan&webChatTitle=New+Plan');
+    assert.equal(tabPoll.status, 200);
+    assert.equal(tabPoll.json.matchedThreadId, null);
+
+    // 1) Unbound Web tab dispatches without threadId or webChatPath -> auto-binds tab, creates AGY conversation, opens window.
+    const autoDispatch = await dualApi('/api/tasks/dispatch-agy', {
+      method: 'POST',
+      body: {
+        project: 'new-proj',
+        title: 'Bootstrap New Project',
+        goal: 'Execute approved architecture plan',
+        ownedPaths: ['src/index.mjs'],
+        acceptance: ['node tests/run.mjs PASS'],
+      },
+    });
+    assert.equal(autoDispatch.status, 200);
+    assert.equal(autoDispatch.json.mode, 'dedicated_session');
+    assert.equal(autoDispatch.json.pending, false);
+    assert.equal(autoDispatch.json.autoBoundWebChatPath, true);
+    assert.equal(autoDispatch.json.thread.webChatPath, '/u/1/app/fresh-plan');
+    assert.equal(autoDispatch.json.thread.agyConversationId, 'conv-auto-launched-001');
+    assert.equal(autoDispatch.json.message.unread, false);
+    assert.equal(autoDispatch.json.message.deliveryState, 'delivered');
+    assert.equal(autoDispatch.json.window.ok, true);
+    assert.equal(dualCreateCalls.length, 1);
+    assert.equal(dualCreateCalls[0].projectId, undefined, 'Bridge project name must not be forwarded as LS projectId');
+    assert.equal(dualWindowCalls.length, 1);
+    assert.equal(dualWindowCalls[0].conversationId, 'conv-auto-launched-001');
+    assert.equal(dualWindowCalls[0].opts.openWorkflowPanel, true);
+
+    // Subsequent Web capsule poll on that tab immediately sees itself linked to the new thread.
+    const tabPollAfter = await dualApi('/api/state?view=compact&to=web&webChatPath=/u/1/app/fresh-plan');
+    assert.equal(tabPollAfter.json.matchedThreadId, autoDispatch.json.thread.id);
+
+    // 2) Manually linked (or already linked) tab dispatches with mode=auto -> linked_window, no new conversation, no new window.
+    const linkedFollowup = await dualApi('/api/tasks/dispatch-agy', {
+      method: 'POST',
+      body: {
+        webChatPath: '/u/1/app/fresh-plan',
+        project: 'new-proj',
+        title: 'Follow-up on linked window',
+        goal: 'Continue in the same AGY window',
+        ownedPaths: ['src/index.mjs'],
+        acceptance: ['node tests/run.mjs PASS'],
+      },
+    });
+    assert.equal(linkedFollowup.status, 200);
+    assert.equal(linkedFollowup.json.mode, 'linked_window');
+    assert.equal(linkedFollowup.json.pending, false);
+    assert.equal(linkedFollowup.json.window.skipped, true);
+    assert.equal(linkedFollowup.json.window.reason, 'linked_window');
+    assert.equal(linkedFollowup.json.message.unread, true);
+    assert.equal(linkedFollowup.json.message.deliveryState, 'pending');
+    assert.equal(dualCreateCalls.length, 1, 'linked_window must not create a new AGY conversation');
+    assert.equal(dualWindowCalls.length, 1, 'linked_window must not open a new AGY window');
+  } finally {
+    await new Promise((resolvePromise) => dualServer.close(resolvePromise));
+  }
 
   console.log('test-hub-and-leases: PASS');
 } finally {
