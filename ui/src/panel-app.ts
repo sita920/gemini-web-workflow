@@ -413,7 +413,6 @@ function syncWindowIdentity(snap: Snapshot): void {
 
 function verifiedAutoDeliveryConversationId(): string {
   if (state.userPickedAgyConv) return "";
-  if (!isPanelVisible()) return "";
   const explicit = exactConversationId();
   if (explicit) return explicit;
   if (state.windowIdentitySource !== "cdp" || !state.detectedWindowConvId) return "";
@@ -421,10 +420,13 @@ function verifiedAutoDeliveryConversationId(): string {
   const openWindows = snap?.openWindows ?? [];
   if (openWindows.length > 0) {
     const match = openWindows.find((w) => text(w.conversationId).trim() === state.detectedWindowConvId);
-    if (!match || !match.hasWorkflowPanel) return "";
+    if (!match) return "";
   }
   const cdpPanelId = text(snap?.panelConversationId).trim();
-  if (cdpPanelId && Number(snap?.cdpWindowCount || 0) <= 1 && cdpPanelId !== state.detectedWindowConvId) {
+  if (isPanelVisible()
+    && cdpPanelId
+    && Number(snap?.cdpWindowCount || 0) <= 1
+    && cdpPanelId !== state.detectedWindowConvId) {
     return "";
   }
   return state.detectedWindowConvId;
@@ -2246,8 +2248,10 @@ async function onConnected(): Promise<void> {
   state.surface = detectSurface();
   renderAll();
   await refresh(true);
+  let hiddenTick = 0;
   window.setInterval(() => {
-    if (!document.hidden) void refresh();
+    hiddenTick += 1;
+    if (!document.hidden || hiddenTick % 2 === 0) void refresh();
   }, 3000);
 }
 

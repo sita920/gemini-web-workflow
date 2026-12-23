@@ -523,4 +523,45 @@ assert.equal(
 );
 assert.equal(relayContext.isSameComposerText("用户自己打的草稿", "[Antigravity 回执] 报告"), false);
 
+/* ----------------------------------- background-tab DOM + wake regressions */
+class FakeElement {
+  constructor() { this.style = {}; this._value = ""; this.dispatched = []; }
+  closest() { return null; }
+  getBoundingClientRect() { return { width: 0, height: 0 }; }
+  focus() { this.focused = true; }
+  dispatchEvent(event) { this.dispatched.push(event); return true; }
+  get value() { return this._value; }
+  set value(next) { this._value = String(next); }
+  get textContent() { return this._value; }
+  set textContent(next) { this._value = String(next); }
+}
+class FakeTextArea extends FakeElement {}
+class FakeInputEvent { constructor(type, init = {}) { this.type = type; this.data = init.data; } }
+relayContext.Element = FakeElement;
+relayContext.HTMLTextAreaElement = FakeTextArea;
+relayContext.InputEvent = FakeInputEvent;
+relayContext.Event = FakeInputEvent;
+relayContext.getComputedStyle = () => ({ display: "block", visibility: "visible", opacity: "1" });
+relayContext.window = { getSelection: () => null };
+const bgComposer = new FakeTextArea();
+relayContext.document.hidden = true;
+relayContext.document.querySelectorAll = (selector) => selector === "textarea" ? [bgComposer] : [];
+assert.equal(relayContext.visible(bgComposer), true, "hidden tab must fall back to CSS visibility, not 0x0 rect");
+assert.equal(relayContext.findComposer(), bgComposer, "hidden tab must still find composer");
+assert.equal(relayContext.insertComposer("background text"), true);
+assert.equal(relayContext.composerText(bgComposer), "background text");
+
+const panelSource = readFileSync(path.join(here, "..", "ui", "src", "panel-app.ts"), "utf8");
+const verifyStart = panelSource.indexOf("function verifiedAutoDeliveryConversationId");
+const verifyEnd = panelSource.indexOf("\nfunction activeAgyConversationId", verifyStart);
+const verifyBody = panelSource.slice(verifyStart, verifyEnd);
+assert.ok(verifyStart >= 0 && verifyEnd > verifyStart);
+assert.equal(verifyBody.includes('if (!isPanelVisible()) return "";'), false, "hidden panel must not block verified auto-delivery");
+assert.equal(verifyBody.includes("match.hasWorkflowPanel"), false, "side-pane tab switches must not invalidate locked window");
+assert.ok(verifyBody.includes("if (!match) return \"\";"));
+assert.ok(panelSource.includes("hiddenTick % 2 === 0"), "hidden panel polling must continue");
+assert.ok(bridgeSource.includes("wakeGeminiTabs"), "MV3 bridge must implement wake poller");
+assert.ok(bridgeSource.includes('op: "wake"'), "MV3 bridge must send wake messages");
+assert.ok(bridgeSource.includes("ext.alarms.create"), "MV3 bridge must install optional safety alarm");
+
 console.log("✔ test-web-usage-sync: all assertions passed");

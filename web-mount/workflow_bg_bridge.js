@@ -376,3 +376,54 @@ ext?.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
     }));
   return true;
 });
+
+let wakeInFlight = false;
+async function wakeGeminiTabs() {
+  if (wakeInFlight || !ext?.tabs?.query || !ext?.tabs?.sendMessage) return;
+  wakeInFlight = true;
+  try {
+    const tabs = await ext.tabs.query({ url: "https://gemini.google.com/*" });
+    if (!Array.isArray(tabs) || !tabs.length) return;
+    const state = await hubRequest("/api/state?view=compact&to=web&limit=5");
+    const messages = Array.isArray(state?.inbox) ? state.inbox.filter((message) => message?.needsReply !== false) : [];
+    if (!messages.length) return;
+    const threads = Array.isArray(state?.threads) ? state.threads : [];
+    for (const tab of tabs) {
+      if (!tab?.id || !tab.url) continue;
+      let tabPath = "";
+      try { tabPath = normalizeGeminiPath(new URL(tab.url).pathname); } catch { continue; }
+      const threadIds = new Set();
+      for (const message of messages) {
+        if (!message?.threadId) continue;
+        const thread = threads.find((item) => String(item?.threadId || item?.id || "") === String(message.threadId));
+        const path = normalizeGeminiPath(thread?.webChatPath || message?.webChatPath || "");
+        if (path && path === tabPath) threadIds.add(String(message.threadId));
+      }
+      for (const threadId of threadIds) {
+        try {
+          await ext.tabs.sendMessage(tab.id, { channel: WORKFLOW_CHANNEL, op: "wake", threadId });
+        } catch { /* tab may be gone */ }
+      }
+    }
+  } catch {
+    // Background wake polling is best effort and must never reject.
+  } finally {
+    wakeInFlight = false;
+  }
+}
+
+if (ext?.tabs?.query && ext?.tabs?.sendMessage && !globalThis.__gwwWakePolling) {
+  globalThis.__gwwWakePolling = true;
+  setInterval(() => { void wakeGeminiTabs(); }, 5000);
+  try {
+    if (ext?.alarms?.create) {
+      ext.alarms.create("gww-web-wake", { periodInMinutes: 1 });
+      if (ext.alarms.onAlarm?.addListener) {
+        ext.alarms.onAlarm.addListener((alarm) => {
+          if (alarm?.name === "gww-web-wake") void wakeGeminiTabs();
+        });
+      }
+    }
+  } catch { /* alarms optional */ }
+  void wakeGeminiTabs();
+}

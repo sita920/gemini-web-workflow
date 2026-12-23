@@ -233,6 +233,8 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     if (!(element instanceof Element)) return false;
     const style = getComputedStyle(element);
     if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
+    if (element.closest("[hidden],[aria-hidden=\"true\"]")) return false;
+    if (document.hidden) return true;
     const rect = element.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   }
@@ -329,6 +331,12 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       nudgeComposer(composer, text);
     } else if (composer.classList?.contains?.("ql-blank")) {
       nudgeComposer(composer, text);
+    }
+    if (!isSameComposerText(composerText(composer), text)) {
+      try {
+        composer.textContent = text;
+        composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+      } catch { /* ignore */ }
     }
     return true;
   }
@@ -1624,7 +1632,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       timer = setTimeout(async () => {
         await poll();
         schedule();
-      }, document.hidden ? 10000 : 3000);
+      }, document.hidden ? 5000 : 3000);
     }
     let injectingFirstTurn = false;
     function maybeInjectFirstTurnHeader(event) {
@@ -1708,6 +1716,17 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         void poll();
       }
     }, 800);
+    if (ext?.runtime?.onMessage?.addListener) {
+      ext.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+        if (!message || message.channel !== WORKFLOW_CHANNEL || message.op !== "wake") return false;
+        poll().then(() => maybeAutoRelay()).catch((error) => {
+          state.error = error?.message || String(error);
+          render();
+        });
+        try { sendResponse({ ok: true }); } catch { /* ignore */ }
+        return true;
+      });
+    }
     render();
     poll().finally(schedule);
   }
@@ -1749,6 +1768,10 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
   globalThis.shouldInjectWebBrief = shouldInjectWebBrief;
   globalThis.isSendButtonUsable = isSendButtonUsable;
   globalThis.isSameComposerText = isSameComposerText;
+  globalThis.visible = visible;
+  globalThis.findComposer = findComposer;
+  globalThis.insertComposer = insertComposer;
+  globalThis.composerText = composerText;
   globalThis.createConnectionStability = () => {
     let connected = false;
     let disconnectStreak = 0;
