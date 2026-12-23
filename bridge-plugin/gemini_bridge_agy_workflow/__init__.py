@@ -23,7 +23,7 @@ TOOLS = {
     "agy_workflow_claim_lease",
 }
 DEFAULT_ROLE_CHARTER = (
-    "Web: backend arch/review & 90% self-close (no small tasks to AGY; no frontend UI lead; subtract-before-add). "
+    "Web: backend arch/review & self-close within 90% capability (~10% headroom; no small tasks to AGY; no frontend UI lead; subtract-before-add). "
     "AGY: frontend UI + heavy debug/tests/restarts; pre-flight veto on patch stacking/dual truth/bloat; fixed lead, dispose polluted/one-shot subagents. "
     "<=500/<=1500; no ping-pong."
 )

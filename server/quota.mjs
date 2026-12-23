@@ -145,7 +145,7 @@ function modeHint(mode, recommendedModel = 'pro') {
       ? 'AGY额度紧张/限流：Web主力承接；已绑定AGY主脑不中途切模保缓存，新独立会话降档flash。'
       : 'AGY相对偏紧：Web优先承接，AGY聚焦前端视觉与必要重活（主脑定模保缓存，重活交子代理）。',
     agy_heavy: 'Web额度紧张：AGY整包承接重活与批处理，Web专注顶层决策与终审。',
-    balanced: '双端额度均衡：按能力边界正常分工（Web 90%后端自闭环，AGY主前端与重活+架构否决）。',
+    balanced: '双端额度均衡：按能力边界正常分工（Web自评90%能力内留10%余量自闭环，AGY主前端与重活+架构否决）。',
   }[mode];
 }
 

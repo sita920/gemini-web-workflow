@@ -424,7 +424,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
 
   const BRIEFED_PATHS_KEY = "gww_briefed_paths_v1";
   const NO_REPLY_KINDS = new Set(["fyi", "ack", "progress", "closed"]);
-  const CHARTER_LINE = "[分工与路由] Web 90%后端自闭环(禁派小活/禁主导前端视觉,先删后加); AGY接前端视觉与重活并拥施工前架构否决权(禁叠补丁,主脑定模保缓存,子代理污染即焚); 错峰git。≤500/≤1500字; 禁终态往返。";
+  const CHARTER_LINE = "[分工与路由] Web自评90%能力内(留10%余量)自闭环(禁派小活/禁主导前端视觉,先删后加); AGY接前端视觉与重活并拥施工前架构否决权(禁叠补丁,主脑定模保缓存,子代理污染即焚); 错峰git。≤500/≤1500字; 禁终态往返。";
 
   function isNoReply(message, policy = null) {
     if (message?.needsReply === false) return true;
@@ -1744,7 +1744,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     const tid = String(thread.threadId || thread.id || "").trim();
     const agyId = String(thread.agyConversationId || "").trim();
     if (!tid || !agyId) return "";
-    return `[AGY已联·th:${tid} 后端90%Web自闭环；前端视觉/改建调/重回归/重启派AGY，查路由调agy_workflow_status]`;
+    return `[AGY已联·th:${tid} Web自评90%能力内(留10%余量)自闭环；前端视觉/改建调/重回归/重启派AGY，查路由调agy_workflow_status]`;
   }
 
   function prependWebFirstTurnHeader(rawText, { thread, relayPolicy, alreadyBriefed = false } = {}) {

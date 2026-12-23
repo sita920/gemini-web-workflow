@@ -15,7 +15,7 @@ Gemini Web Workflow links a Gemini Web conversation with a local Antigravity AGY
 | Thin-shell Web mount (`web-mount/`) | MV3 background proxy + Shadow-DOM drawer inside `https://gemini.google.com` that consumes live Hub policies without requiring extension reloads on rule/backend updates. |
 | Hooks (`hooks/pre-invocation.mjs`) | Zero-overhead on unlinked chats; injects charter once on new linked windows and concise `[WEB-WORKFLOW ROUTING]` hints when dynamic routing shifts. |
 
-## Capability-Driven Division of Labor (~90% Web / ~10% Redundancy)
+## Capability-Driven Division of Labor (Web ~90% Capability Zone / ~10% Headroom)
 
 Instead of artificial file-count or line-count caps, tasks are divided by natural capability fit with ~10% headroom reserved on Web:
 
