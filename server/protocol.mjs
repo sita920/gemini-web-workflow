@@ -52,9 +52,9 @@ export function evaluateDispatchContract({ acceptance, ownedPaths } = {}) {
       : '',
   };
 }
-export const DEFAULT_WEB_SCOPE = '后端架构/审阅+90%能力内自闭环(文档/配置/可控改码单测/常规commit+push,留~10%余量,禁派小活,禁主导前端视觉;改前占租约;派单给目标/红线/验收/锚点且先删后加)';
+export const DEFAULT_WEB_SCOPE = '后端架构/审阅+90%能力内自闭环(文档/配置/可控改码单测/终审后常规commit+push与profile同步等收尾小活,留~10%余量,禁派小活与收尾推仓,禁主导前端视觉;改前占租约;派单给目标/红线/验收/锚点且先删后加)';
 export const DEFAULT_AGY_SCOPE = '主导前端视觉与3问重活(多轮改建调/并行重回归/服务重启受限环境),误派小活可退回;拥施工前架构否决权(遇叠补丁/双真相源/只增不减/二次补丁未断根须暂停带减法方案打回);主脑定模保缓存,子代理同域复用/跨域污染即焚';
-export const DEFAULT_ROLE_CHARTER = 'Web:后端架构/审阅+90%能力内自闭环(留~10%余量,禁派小活,禁主导前端视觉;派单给目标/红线/验收/锚点,先删后加)。AGY:接前端视觉+3问重活(改建调/并行重回归/重启受限),误派可退回;拥施工前架构否决权(遇叠补丁/双真相源/只增不减/二次补丁须带减法方案打回);主脑定模保缓存,子代理同域复用/跨域污染即焚。错峰git;≤500/≤1500字;禁终态往返。';
+export const DEFAULT_ROLE_CHARTER = 'Web:后端架构/审阅+90%能力内自闭环(留~10%余量,终审后常规commit/push/同步profile等收尾小活必须就地自闭环,禁派小活,禁主导前端视觉;派单给目标/红线/验收/锚点,先删后加)。AGY:接前端视觉+3问重活(改建调/并行重回归/重启受限),误派小活可退回;拥施工前架构否决权(遇叠补丁/双真相源/只增不减/二次补丁须带减法方案打回);主脑定模保缓存,子代理同域复用/跨域污染即焚。错峰git;≤500/≤1500字;禁终态往返。';
 export const RELAY_CHARTER_LINE = '[分工与路由] Web自评90%能力内(留10%余量)自闭环(禁派小活/禁主导前端视觉,先删后加); AGY接前端视觉与重活并拥施工前架构否决权(禁叠补丁,主脑定模保缓存,子代理污染即焚); 错峰git。≤500/≤1500字; 禁终态往返。';
 export const CHARTER_HASH = createHash('sha256').update(DEFAULT_ROLE_CHARTER).digest('hex').slice(0, 12);
 export const NO_REPLY_KINDS = new Set(['fyi', 'ack', 'progress', 'closed']);
