@@ -156,6 +156,7 @@ interface Snapshot {
   routing?: RoutingInfo;
   presence?: { webTabs?: PresenceWebTab[]; agySessions?: PresenceAgySession[] };
   pendingPairs?: PendingPair[];
+  pendingRolloverThreadIds?: string[];
 }
 
 type ToolResult = {
@@ -934,7 +935,11 @@ function renderHero(): void {
       : "⚡ 跟随最近活跃";
   const activeConv = activeAgyConversationId();
   const activeTitle = agyConversationTitle(activeConv);
-  $("hero-sub").textContent = `${hasWeb ? "双端已通" : "待连网页"} · ${bindingMode}${activeConv ? ` · ${activeTitle}` : ""}`;
+  const rollingOver = Boolean(
+    Array.isArray(state.snapshot?.pendingRolloverThreadIds)
+    && state.snapshot.pendingRolloverThreadIds.includes(linked.id),
+  );
+  $("hero-sub").textContent = `${hasWeb ? "双端已通" : "待连网页"}${rollingOver ? " · 🔄 网页切窗中…" : ""} · ${bindingMode}${activeConv ? ` · ${activeTitle}` : ""}`;
   hero.title = `显示 AGY 对话：${activeTitle || "未识别"}${activeConv ? `（${activeConv}）` : ""} · ${bindingMode}`;
   const switchBtn = $<HTMLButtonElement>("btn-hero-switch");
   switchBtn.hidden = bindingSource === "window";
@@ -1365,6 +1370,9 @@ function normalizeSnapshot(raw: unknown): Snapshot | null {
         }
       : { webTabs: [], agySessions: [] },
     pendingPairs: Array.isArray(data.pendingPairs) ? (data.pendingPairs as PendingPair[]) : [],
+    pendingRolloverThreadIds: Array.isArray(data.pendingRolloverThreadIds)
+      ? (data.pendingRolloverThreadIds as string[])
+      : [],
     focusedConversationId: text(data.focusedConversationId).trim() || null,
     panelConversationId: text(data.panelConversationId).trim() || null,
     cdpWindowCount: Number(data.cdpWindowCount) || 0,

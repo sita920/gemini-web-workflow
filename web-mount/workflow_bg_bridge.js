@@ -5,6 +5,31 @@ const ext = globalThis.browser ?? globalThis.chrome;
 
 let configPromise = null;
 let shellHashPromise = null;
+const tabRollovers = new Map();
+
+function pruneTabRollovers(now = Date.now()) {
+  for (const [tabId, entry] of tabRollovers) {
+    if (!entry || Number(entry.expiresAt) <= now) tabRollovers.delete(tabId);
+  }
+}
+
+function getTabRollover(tabId) {
+  if (!tabId) return null;
+  pruneTabRollovers();
+  return tabRollovers.get(tabId) || null;
+}
+
+function removeTabRolloverByToken(token = "") {
+  for (const [tabId, entry] of tabRollovers) {
+    if (!token || entry?.token === token) tabRollovers.delete(tabId);
+  }
+}
+
+if (ext?.tabs?.onRemoved?.addListener) {
+  ext.tabs.onRemoved.addListener((tabId) => {
+    tabRollovers.delete(tabId);
+  });
+}
 
 async function loadedShellHash() {
   if (!shellHashPromise) {
@@ -147,6 +172,12 @@ function geminiPathFrom(message, sender) {
   return webChatPath;
 }
 
+function rolloverUrlFor(fromWebChatPath, token) {
+  const path = normalizeGeminiPath(fromWebChatPath);
+  const account = /^(\/u\/\d+)(?:\/|$)/.exec(path || "");
+  return `${WORKFLOW_ORIGIN}${account ? account[1] : ""}/app#wf_rollover=${encodeURIComponent(token)}`;
+}
+
 async function handleWorkflowMessage(message, sender = {}) {
   const op = String(message?.op || "");
   switch (op) {
@@ -159,6 +190,9 @@ async function handleWorkflowMessage(message, sender = {}) {
       })}`);
     case "state": {
       const compact = message.compact === true || message.view === "compact";
+      const tabId = sender?.tab?.id;
+      const tabEntry = getTabRollover(tabId);
+      const rolloverToken = String(tabEntry?.token || message.rolloverToken || "").trim();
       const query = queryString({
         view: compact ? "compact" : message.view,
         to: message.to,
@@ -167,12 +201,16 @@ async function handleWorkflowMessage(message, sender = {}) {
         webChatTitle: message.webChatTitle,
         limit: compact ? (message.limit ?? 5) : message.limit,
         maxBodyChars: compact ? (message.maxBodyChars ?? 800) : message.maxBodyChars,
+        rolloverToken: rolloverToken || undefined,
       });
       const [data, shellHash] = await Promise.all([hubRequest(`/api/state${query}`), loadedShellHash()]);
-      if (data && typeof data === "object" && !Array.isArray(data) && shellHash) {
-        return { ...data, loadedShellHash: shellHash };
+      const enriched = data && typeof data === "object" && !Array.isArray(data) && shellHash
+        ? { ...data, loadedShellHash: shellHash }
+        : data;
+      if (enriched && typeof enriched === "object" && !Array.isArray(enriched) && tabEntry?.token) {
+        return { ...enriched, tabRolloverToken: tabEntry.token };
       }
-      return data;
+      return enriched;
     }
     case "reload_extension": {
       setTimeout(() => {
@@ -300,6 +338,64 @@ async function handleWorkflowMessage(message, sender = {}) {
           force: Boolean(message.force),
         },
       });
+    }
+    case "rollover_prepare_tab": {
+      const token = String(message.token || "").trim();
+      const threadId = String(message.threadId || "").trim();
+      const fromWebChatPath = normalizeGeminiPath(message.fromWebChatPath || sender?.tab?.url || "");
+      if (!token) throw Object.assign(new Error("token is required."), { code: "invalid_request" });
+      if (!fromWebChatPath || fromWebChatPath === "/") {
+        throw Object.assign(new Error("fromWebChatPath is required."), { code: "invalid_request" });
+      }
+      const tabId = sender?.tab?.id;
+      if (tabId !== undefined && tabId !== null) {
+        tabRollovers.set(tabId, {
+          token,
+          threadId,
+          expiresAt: Date.parse(String(message.expiresAt || "")) || (Date.now() + 300_000),
+        });
+      }
+      return { ok: true, url: rolloverUrlFor(fromWebChatPath, token), tabId: tabId ?? null };
+    }
+    case "rollover_mark_sent": {
+      const token = String(message.token || "").trim();
+      if (!token) throw Object.assign(new Error("token is required."), { code: "invalid_request" });
+      return hubRequest("/api/rollovers/mark-sent", { method: "POST", body: { token } });
+    }
+    case "rollover_complete": {
+      const token = String(message.token || "").trim();
+      if (!token) throw Object.assign(new Error("token is required."), { code: "invalid_request" });
+      const newWebChatPath = normalizeGeminiPath(message.newWebChatPath || sender?.tab?.url || "");
+      if (!newWebChatPath || newWebChatPath === "/") {
+        throw Object.assign(new Error("newWebChatPath is required."), { code: "invalid_request" });
+      }
+      const body = {
+        token,
+        newWebChatPath,
+        ...(optionalText(message.newWebChatTitle) ? { newWebChatTitle: optionalText(message.newWebChatTitle) } : {}),
+      };
+      try {
+        const data = await hubRequest("/api/rollovers/complete", { method: "POST", body });
+        if (sender?.tab?.id !== undefined) tabRollovers.delete(sender.tab.id);
+        removeTabRolloverByToken(token);
+        return data;
+      } catch (error) {
+        if (error?.code === "http_404") {
+          if (sender?.tab?.id !== undefined) tabRollovers.delete(sender.tab.id);
+          removeTabRolloverByToken(token);
+          return { ok: false, status: 404, error: error.message };
+        }
+        throw error;
+      }
+    }
+    case "rollover_cancel": {
+      const token = String(message.token || "").trim();
+      const threadId = String(message.threadId || "").trim();
+      const data = await hubRequest("/api/rollovers/cancel", { method: "POST", body: { ...(token ? { token } : {}), ...(threadId ? { threadId } : {}) } });
+      for (const [tabId, entry] of tabRollovers) {
+        if ((token && entry?.token === token) || (threadId && entry?.threadId === threadId)) tabRollovers.delete(tabId);
+      }
+      return data;
     }
     case "send": {
       const threadId = String(message.threadId || "");

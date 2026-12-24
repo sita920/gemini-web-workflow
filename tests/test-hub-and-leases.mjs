@@ -742,6 +742,107 @@ try {
   assert.equal(reduxProtected.agy.pctWeekly, 62.3);
   assert.equal(reduxProtected.agy.effectivePct, 62.3);
 
+  const rollThreadRes = await api('/api/threads/handshake', {
+    method: 'POST',
+    body: { project: 'rollover', webChatPath: '/app/rollover-old', agyConversationId: 'conv-rollover-1', proposal: 'rollover test' },
+  });
+  assert.equal(rollThreadRes.status, 201);
+  const rollThreadId = rollThreadRes.json.thread.id;
+  const rollStart = await api('/api/rollovers/start', {
+    method: 'POST',
+    body: { threadId: rollThreadId, fromWebChatPath: '/app/rollover-old', handoffBrief: 'continue in new chat', ttlSeconds: 300 },
+  });
+  assert.equal(rollStart.status, 200);
+  const rollToken = rollStart.json.rollover.token;
+  assert.equal(rollStart.json.rollover.token.length, 16);
+  assert.equal(rollStart.json.rollover.status, 'pending_navigate');
+  assert.equal(rollStart.json.rollover.initiatedBy, 'web_ai');
+  assert.equal((await api('/api/threads?threadId=' + rollThreadId)).json.threads[0].webChatPath, '/app/rollover-old');
+  const rollMatched = await api(`/api/state?rolloverToken=${rollToken}`);
+  assert.equal(rollMatched.json.matchedRollover.token, rollToken);
+  const activeRoll = await api('/api/state?view=compact&to=web&webChatPath=/app/rollover-old');
+  assert.equal(activeRoll.json.activeRolloverForPath.token, rollToken);
+  assert.equal(activeRoll.json.activeRolloverForPath.status, 'pending_navigate');
+  const unrelatedBefore = await api('/api/state?view=compact&to=web&webChatPath=/u/1/app/unrelated123');
+  assert.equal(unrelatedBefore.json.activeRolloverForPath, null);
+  assert.equal(unrelatedBefore.json.matchedRollover, undefined);
+  assert.equal(JSON.stringify(unrelatedBefore.json).includes(rollToken), false);
+  const sentFirst = await api('/api/rollovers/mark-sent', { method: 'POST', body: { token: rollToken } });
+  assert.equal(sentFirst.status, 200);
+  assert.equal(sentFirst.json.alreadySent, false);
+  assert.equal(sentFirst.json.rollover.status, 'sending');
+  const sentSecond = await api('/api/rollovers/mark-sent', { method: 'POST', body: { token: rollToken } });
+  assert.equal(sentSecond.status, 200);
+  assert.equal(sentSecond.json.alreadySent, true);
+  const rollComplete = await api('/api/rollovers/complete', {
+    method: 'POST',
+    body: { token: rollToken, newWebChatPath: '/app/rollover-new', newWebChatTitle: 'New chat' },
+  });
+  assert.equal(rollComplete.status, 200);
+  assert.equal(rollComplete.json.thread.webChatPath, '/app/rollover-new');
+  assert.equal(rollComplete.json.thread.agyConversationId, 'conv-rollover-1');
+  assert.equal(rollComplete.json.fromWebChatPath, '/app/rollover-old');
+  assert.equal(rollComplete.json.newWebChatPath, '/app/rollover-new');
+  assert.equal((await api(`/api/state?rolloverToken=${rollToken}`)).json.matchedRollover, undefined);
+  const oldTab = await api('/api/state?view=compact&to=web&webChatPath=/app/rollover-old');
+  assert.equal(oldTab.json.matchedThreadId, null);
+  assert.equal(oldTab.json.activeRolloverForPath, null);
+  assert.deepEqual(oldTab.json.inbox, []);
+  const unrelatedChat = await api('/api/state?view=compact&to=web&webChatPath=/u/1/app/unrelated123');
+  assert.equal(unrelatedChat.json.matchedThreadId, null);
+  assert.equal(unrelatedChat.json.activeRolloverForPath, null);
+  assert.equal(unrelatedChat.json.matchedRollover, undefined);
+  assert.equal(JSON.stringify(unrelatedChat.json).includes(rollToken), false);
+
+  const rollStart2 = await api('/api/rollovers/start', {
+    method: 'POST',
+    body: { threadId: rollThreadId, fromWebChatPath: '/app/rollover-new' },
+  });
+  const rollToken2 = rollStart2.json.rollover.token;
+  for (const invalidPath of ['/app', '/u/1/app', '/app/rollover-new']) {
+    const invalid = await api('/api/rollovers/complete', {
+      method: 'POST',
+      body: { token: rollToken2, newWebChatPath: invalidPath },
+    });
+    assert.equal(invalid.status, 400);
+  }
+  assert.equal((await api(`/api/state?rolloverToken=${rollToken2}`)).json.matchedRollover.token, rollToken2);
+  const conflictThread = await api('/api/threads/handshake', {
+    method: 'POST',
+    body: { project: 'rollover-b', webChatPath: '/app/rollover-conflict', agyConversationId: 'conv-rollover-2', proposal: 'conflict' },
+  });
+  assert.equal(conflictThread.status, 201);
+  const conflictComplete = await api('/api/rollovers/complete', {
+    method: 'POST',
+    body: { token: rollToken2, newWebChatPath: '/app/rollover-conflict' },
+  });
+  assert.equal(conflictComplete.status, 409);
+  assert.equal((await api('/api/threads?threadId=' + rollThreadId)).json.threads[0].webChatPath, '/app/rollover-new');
+  assert.equal((await api(`/api/state?rolloverToken=${rollToken2}`)).json.matchedRollover.token, rollToken2);
+
+  const cancel = await api('/api/rollovers/cancel', { method: 'POST', body: { token: rollToken2 } });
+  assert.equal(cancel.status, 200);
+  assert.equal(cancel.json.cancelled, true);
+  assert.equal((await api(`/api/state?rolloverToken=${rollToken2}`)).json.matchedRollover, undefined);
+  assert.equal((await api('/api/threads?threadId=' + rollThreadId)).json.threads[0].webChatPath, '/app/rollover-new');
+
+  const ttlStart = await api('/api/rollovers/start', {
+    method: 'POST',
+    body: { threadId: rollThreadId, fromWebChatPath: '/app/rollover-new', ttlSeconds: 30 },
+  });
+  const ttlToken = ttlStart.json.rollover.token;
+  const expired = store.state.rollovers.find((item) => item.token === ttlToken);
+  expired.expiresAt = new Date(Date.now() - 1000).toISOString();
+  store.save();
+  const expiredComplete = await api('/api/rollovers/complete', {
+    method: 'POST',
+    body: { token: ttlToken, newWebChatPath: '/app/rollover-expired-new' },
+  });
+  assert.equal(expiredComplete.status, 404);
+  assert.equal((await api('/api/threads?threadId=' + rollThreadId)).json.threads[0].webChatPath, '/app/rollover-new');
+  const cancelAgain = await api('/api/rollovers/cancel', { method: 'POST', body: { threadId: rollThreadId } });
+  assert.equal(cancelAgain.json.cancelled, false);
+
   const linkedHandshake = await api('/api/threads/handshake', {
     method: 'POST',
     body: { project: 'linked', webChatPath: 'C:\\Web\\chat-2', agyConversationId: 'conv-linked', proposal: 'linked mode' },

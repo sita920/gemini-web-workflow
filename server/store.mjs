@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, appendFileSync, statSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, randomBytes } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -82,6 +82,7 @@ function freshState() {
     messages: [],
     tasks: [],
     leases: [],
+    rollovers: [],
     lsRegistration: null,
     quota: {
       ...defaultDualQuota(),
@@ -153,6 +154,11 @@ export function normalizeWebChatPath(value) {
   if (!normalized || normalized === '/') return '';
   if (!normalized.startsWith('/')) normalized = `/${normalized}`;
   return normalized;
+}
+
+export function isConcreteWebChatPath(value) {
+  const normalized = normalizeWebChatPath(value).trim().toLowerCase();
+  return /^\/(?:u\/\d+\/)?(?:app|gem\/[^/]+)\/[a-zA-Z0-9_-]+$/.test(normalized);
 }
 
 export function pathsOverlap(a, b) {
@@ -423,6 +429,20 @@ export class WorkflowStore {
       messages: asArray(parsed?.messages),
       tasks: asArray(parsed?.tasks),
       leases: asArray(parsed?.leases),
+      rollovers: asArray(parsed?.rollovers)
+        .filter((item) => item && typeof item === 'object' && item.id && item.threadId && item.token)
+        .map((item) => ({
+          id: String(item.id),
+          threadId: String(item.threadId),
+          fromWebChatPath: normalizeWebChatPath(item.fromWebChatPath),
+          handoffBrief: String(item.handoffBrief || '').slice(0, 1200),
+          token: String(item.token),
+          initiatedBy: item.initiatedBy === 'web_ui' ? 'web_ui' : 'web_ai',
+          status: String(item.status || 'pending_navigate'),
+          sentAt: item.sentAt || null,
+          createdAt: item.createdAt || nowIso(),
+          expiresAt: item.expiresAt || nowIso(),
+        })),
       lsRegistration,
       quota: ensureDualQuota({
         ...(parsed?.quota && typeof parsed.quota === 'object' ? parsed.quota : {}),
@@ -1418,8 +1438,187 @@ export class WorkflowStore {
     );
   }
 
+  pruneRollovers(now = Date.now(), { persist = true } = {}) {
+    if (!Array.isArray(this.state.rollovers)) this.state.rollovers = [];
+    const before = this.state.rollovers.length;
+    this.state.rollovers = this.state.rollovers.filter((rollover) => {
+      const expiresAt = Date.parse(String(rollover?.expiresAt || ''));
+      return Number.isFinite(expiresAt) && expiresAt > now;
+    });
+    if (persist && this.state.rollovers.length !== before) this.save();
+    return this.state.rollovers;
+  }
+
+  startRollover({ threadId = '', fromWebChatPath = '', handoffBrief = '', ttlSeconds = 300, initiatedBy = 'web_ai' } = {}) {
+    const now = Date.now();
+    this.pruneRollovers(now, { persist: false });
+    const thread = this.findThread({ threadId });
+    if (!thread || (!thread.agyConversationId && !isActiveSlot(thread))) {
+      throw { status: 404, message: 'Thread not found' };
+    }
+    const fromPath = normalizeWebChatPath(fromWebChatPath || thread.webChatPath);
+    if (!fromPath) throw { status: 400, message: 'fromWebChatPath is required' };
+    const ttl = Math.min(900, Math.max(30, Number(ttlSeconds) || 300));
+    const fallbackBrief = `交接：${threadDisplayName(thread)}；项目：${thread.project || '未命名'}；原 AGY 会话：${thread.agyConversationId || '未绑定'}；请接入新 Gemini 对话并继续当前 workflow thread。`;
+    const brief = String(handoffBrief || fallbackBrief).trim().slice(0, 1200) || fallbackBrief.slice(0, 1200);
+    this.state.rollovers = this.state.rollovers.filter((rollover) => rollover.threadId !== thread.id);
+    if (this.state.rollovers.length >= 10) this.state.rollovers = this.state.rollovers.slice(-9);
+    const rollover = {
+      id: randomUUID(),
+      threadId: thread.id,
+      fromWebChatPath: fromPath,
+      handoffBrief: brief,
+      token: randomBytes(8).toString('hex'),
+      initiatedBy: initiatedBy === 'web_ui' ? 'web_ui' : 'web_ai',
+      status: 'pending_navigate',
+      sentAt: null,
+      createdAt: nowIso(),
+      expiresAt: new Date(now + ttl * 1000).toISOString(),
+    };
+    this.state.rollovers.push(rollover);
+    this.save();
+    this.event('rollover_started', {
+      rolloverId: rollover.id,
+      threadId: rollover.threadId,
+      fromWebChatPath: rollover.fromWebChatPath,
+      expiresAt: rollover.expiresAt,
+    });
+    return { rollover: clone(rollover) };
+  }
+
+  getRolloverByToken(token = '', now = Date.now()) {
+    const wanted = String(token || '').trim();
+    if (!wanted) {
+      this.pruneRollovers(now);
+      return null;
+    }
+    const rollovers = this.pruneRollovers(now);
+    return rollovers.find((rollover) => rollover.token === wanted) || null;
+  }
+
+  markRolloverSent({ token = '' } = {}) {
+    const rollover = this.getRolloverByToken(token, Date.now());
+    if (!rollover) return { ok: false, status: 404, error: 'Rollover token not found or expired' };
+    if (rollover.sentAt) return { ok: true, alreadySent: true, rollover: clone(rollover) };
+    rollover.sentAt = nowIso();
+    rollover.status = 'sending';
+    this.save();
+    this.event('rollover_sent', { rolloverId: rollover.id, threadId: rollover.threadId });
+    return { ok: true, alreadySent: false, rollover: clone(rollover) };
+  }
+
+  cancelRollover({ token = '', threadId = '' } = {}) {
+    this.pruneRollovers(Date.now(), { persist: false });
+    const wantedToken = String(token || '').trim();
+    const wantedThread = String(threadId || '').trim();
+    const before = this.state.rollovers.length;
+    this.state.rollovers = this.state.rollovers.filter((rollover) => {
+      if (wantedToken && rollover.token === wantedToken) return false;
+      if (wantedThread && rollover.threadId === wantedThread) return false;
+      return true;
+    });
+    const count = before - this.state.rollovers.length;
+    if (count > 0) {
+      this.save();
+      this.event('rollover_cancelled', { tokenUsed: Boolean(wantedToken), threadId: wantedThread, count });
+    }
+    return { cancelled: count > 0, count };
+  }
+
+  completeRollover({ token = '', newWebChatPath = '', newWebChatTitle = '' } = {}) {
+    const now = Date.now();
+    const rollover = this.getRolloverByToken(token, now);
+    if (!rollover) return { ok: false, status: 404, error: 'Rollover token not found or expired' };
+    const normalizedNewPath = normalizeWebChatPath(newWebChatPath);
+    if (!isConcreteWebChatPath(normalizedNewPath)) {
+      return { ok: false, status: 400, error: 'Invalid concrete Gemini chat path' };
+    }
+    if (normalizedNewPath.toLowerCase() === String(rollover.fromWebChatPath || '').toLowerCase()) {
+      return { ok: false, status: 400, error: 'New chat path must differ from original path' };
+    }
+    const thread = this.findThread({ threadId: rollover.threadId });
+    if (!thread) {
+      this.state.rollovers = this.state.rollovers.filter((item) => item.token !== rollover.token);
+      this.save();
+      return { ok: false, status: 404, error: 'Thread not found' };
+    }
+    const conflict = this.state.threads.find((other) => (
+      other.id !== thread.id
+      && isActiveSlot(other)
+      && Boolean(other.webChatPath)
+      && normalizeWebChatPath(other.webChatPath).toLowerCase() === normalizedNewPath.toLowerCase()
+    ));
+    if (conflict) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'New chat path is already bound to another active thread',
+        conflict: true,
+        existingThreadId: conflict.id,
+        existingThreadTitle: threadDisplayName(conflict),
+      };
+    }
+    const fromWebChatPath = rollover.fromWebChatPath;
+    thread.webChatPath = normalizedNewPath;
+    if (newWebChatTitle !== undefined && newWebChatTitle !== null && String(newWebChatTitle).trim()) {
+      thread.webChatTitle = String(newWebChatTitle).trim().slice(0, 120);
+    }
+    thread.previousWebChatPath = fromWebChatPath;
+    thread.rolledOverAt = nowIso();
+    thread.updatedAt = nowIso();
+    this.state.rollovers = this.state.rollovers.filter((item) => item.token !== rollover.token);
+    this.save();
+    this.event('rollover_completed', {
+      rolloverId: rollover.id,
+      threadId: thread.id,
+      fromWebChatPath,
+      newWebChatPath: normalizedNewPath,
+    });
+    return {
+      ok: true,
+      thread: publicThread(thread),
+      fromWebChatPath,
+      newWebChatPath: normalizedNewPath,
+    };
+  }
+
   snapshot(options = {}) {
     if (options.compactStatus) return this.compactStatusSnapshot(options);
+    this.pruneRollovers(Date.now(), { persist: false });
+    const rollovers = Array.isArray(this.state.rollovers) ? this.state.rollovers : [];
+    const publicRollover = (rollover) => ({
+      id: rollover.id,
+      threadId: rollover.threadId,
+      fromWebChatPath: rollover.fromWebChatPath,
+      handoffBrief: rollover.handoffBrief,
+      createdAt: rollover.createdAt,
+      expiresAt: rollover.expiresAt,
+    });
+    const rolloverToken = String(options.rolloverToken || '').trim();
+    const matchedRollover = rolloverToken
+      ? rollovers.find((rollover) => rollover.token === rolloverToken) || null
+      : null;
+    const requestedWebPath = normalizeWebChatPath(options.webChatPath || '');
+    const activeForPath = options.view === 'compact' && (options.to || 'agy') === 'web' && requestedWebPath
+      ? rollovers.find((rollover) => (
+        rollover.status === 'pending_navigate'
+        && String(rollover.fromWebChatPath || '').toLowerCase() === requestedWebPath.toLowerCase()
+      )) || null
+      : undefined;
+    const activeRolloverForPath = activeForPath === undefined
+      ? undefined
+      : activeForPath
+        ? {
+          id: activeForPath.id,
+          threadId: activeForPath.threadId,
+          token: activeForPath.token,
+          fromWebChatPath: activeForPath.fromWebChatPath,
+          handoffBrief: activeForPath.handoffBrief,
+          initiatedBy: activeForPath.initiatedBy,
+          status: activeForPath.status,
+          expiresAt: activeForPath.expiresAt,
+        }
+        : null;
     const activeLeases = this.activeLeases();
     const routing = this.getRouting();
     const relayPolicy = buildRelayPolicy(routing);
@@ -1445,6 +1644,11 @@ export class WorkflowStore {
       lsRegistration: registration,
       threads: options.view === 'compact' ? this.state.threads.map((thread) => this.compactThread(thread)) : this.state.threads.map(publicThread),
       activeLeases,
+      pendingRollovers: rollovers.map(publicRollover),
+      pendingRolloverThreadIds: [...new Set(rollovers.map((rollover) => rollover.threadId))],
+      hasPendingRollover: rollovers.length > 0,
+      ...(matchedRollover ? { matchedRollover: clone(matchedRollover) } : {}),
+      ...(activeRolloverForPath !== undefined ? { activeRolloverForPath } : {}),
     };
     if (options.view === 'compact') {
       const to = options.to || 'agy';

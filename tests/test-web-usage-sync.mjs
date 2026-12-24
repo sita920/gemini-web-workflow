@@ -171,8 +171,44 @@ async function fetchMock(input, init = {}) {
   if (url === "http://127.0.0.1:9999/api/threads/unlink") {
     return { ok: true, status: 200, json: async () => ({ ok: true, unlinked: ["web"], thread: { id: "th-bound" } }), text: async () => JSON.stringify({ ok: true, unlinked: ["web"], thread: { id: "th-bound" } }) };
   }
+  if (url === "http://127.0.0.1:9999/api/rollovers/start") {
+    const starts = fetchCalls.filter((call) => call.url.endsWith("/api/rollovers/start")).length;
+    const token = starts === 1 ? "0123456789abcdef" : ["fedc", "ba98", "7654", "3210"].join("");
+    const payload = {
+      ok: true,
+      rollover: {
+        id: `roll-${starts}`,
+        threadId: "th-roll",
+        fromWebChatPath: "/u/1/app/rollover-old",
+        handoffBrief: "[AGY切窗续聊·th:th-roll]",
+        token,
+        expiresAt: new Date(Date.now() + 300000).toISOString(),
+      },
+    };
+    return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+  }
+  if (url === "http://127.0.0.1:9999/api/rollovers/mark-sent") {
+    const payload = { ok: true, alreadySent: false, rollover: { token: "0123456789abcdef", status: "sending" } };
+    return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+  }
+  if (url === "http://127.0.0.1:9999/api/rollovers/complete") {
+    const payload = { ok: true, thread: { id: "th-roll", webChatPath: "/u/1/app/rollover-new" }, newWebChatPath: "/u/1/app/rollover-new" };
+    return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+  }
+  if (url === "http://127.0.0.1:9999/api/rollovers/cancel") {
+    const payload = { ok: true, cancelled: true, count: 1 };
+    return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+  }
   if (url.startsWith("http://127.0.0.1:9999/api/state")) {
-    const payload = { ok: true, threads: [{ id: "th-bound", displayName: "Bound thread" }], presence: { webTabs: [], agySessions: [] }, pendingPairs: [] };
+    const parsed = new URL(url);
+    const rolloverToken = parsed.searchParams.get("rolloverToken") || "";
+    const payload = {
+      ok: true,
+      threads: [{ id: "th-bound", displayName: "Bound thread", threadId: "th-bound" }],
+      presence: { webTabs: [], agySessions: [] },
+      pendingPairs: [],
+      ...(rolloverToken ? { matchedRollover: { threadId: "th-roll", token: rolloverToken, fromWebChatPath: "/u/1/app/rollover-old" } } : {}),
+    };
     return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
   }
   if (url === "http://127.0.0.1:9999/api/threads/rename") {
@@ -566,5 +602,118 @@ assert.ok(panelSource.includes("hiddenTick % 2 === 0"), "hidden panel polling mu
 assert.ok(bridgeSource.includes("wakeGeminiTabs"), "MV3 bridge must implement wake poller");
 assert.ok(bridgeSource.includes('op: "wake"'), "MV3 bridge must send wake messages");
 assert.ok(bridgeSource.includes("ext.alarms.create"), "MV3 bridge must install optional safety alarm");
+
+/* ----------------------------------------------- rollover helper tests */
+assert.equal(relayContext.isConcreteGeminiChatPath("/app"), false);
+assert.equal(relayContext.isConcreteGeminiChatPath("/u/1/app"), false);
+assert.equal(relayContext.isConcreteGeminiChatPath("/"), false);
+assert.equal(relayContext.isConcreteGeminiChatPath("/app/abc123"), true);
+assert.equal(relayContext.isConcreteGeminiChatPath("/u/1/app/63567e32cdc501b1"), true);
+assert.equal(relayContext.isConcreteGeminiChatPath("/u/0/gem/coding/xyz99"), true);
+assert.equal(relayContext.extractRolloverTokenFromHash("#wf_rollover=0123456789abcdef"), "0123456789abcdef");
+assert.equal(relayContext.extractRolloverTokenFromHash("#other=1"), "");
+const belowContext = relayContext.estimateWebContextMetrics({ turns: 10, chars: 12000 });
+assert.equal(belowContext.longContext, false);
+assert.equal(belowContext.hint, "");
+const turnsContext = relayContext.estimateWebContextMetrics({ turns: 26, chars: 12000 });
+assert.equal(turnsContext.longContext, true);
+assert.ok(turnsContext.hint.includes("切新窗续聊"));
+assert.equal(/按钮|手动切换|点击切换/.test(turnsContext.hint), false, "hint must be reminder-only, not a manual button flow");
+const charsContext = relayContext.estimateWebContextMetrics({ turns: 10, chars: 50000 });
+assert.equal(charsContext.longContext, true);
+assert.ok(charsContext.hint.includes("切新窗续聊"));
+const rolloverGate = {
+  id: "roll-1",
+  token: "0123456789abcdef",
+  status: "pending_navigate",
+  fromWebChatPath: "/u/1/app/rollover-old",
+};
+const gateBase = {
+  rollover: rolloverGate,
+  currentPath: "/u/1/app/rollover-old",
+  idle: true,
+  idleElapsedMs: 3000,
+  emergencyStopped: false,
+  alreadyNavigatingId: "",
+};
+assert.equal(relayContext.shouldTriggerInTabRollover({ ...gateBase, idle: false }), false);
+assert.equal(relayContext.shouldTriggerInTabRollover({ ...gateBase, idleElapsedMs: 2499 }), false);
+assert.equal(relayContext.shouldTriggerInTabRollover({ ...gateBase, emergencyStopped: true }), false);
+assert.equal(relayContext.shouldTriggerInTabRollover({ ...gateBase, alreadyNavigatingId: rolloverGate.id }), false);
+assert.equal(relayContext.shouldTriggerInTabRollover({ ...gateBase, currentPath: "/u/1/app/other" }), false);
+assert.equal(relayContext.shouldTriggerInTabRollover(gateBase), true);
+assert.equal(relayContext.shouldTriggerInTabRollover({ ...gateBase, rollover: { ...rolloverGate, status: "sending" } }), false);
+assert.equal(bridgeSource.includes("tabs.create"), false, "in-tab rollover must never create tabs");
+
+/* ------------------------------------------- MV3 rollover bridge flow */
+const tabMessages = [];
+chromeMock.tabs = {
+  query: async () => [],
+  sendMessage: async (tabId, message) => { tabMessages.push({ tabId, message }); },
+  onRemoved: { addListener() {} },
+};
+const rollStartRes = await invoke(
+  { channel: "gemini-web-workflow-v1", op: "rollover_prepare_tab", token: "0123456789abcdef", threadId: "th-roll", fromWebChatPath: "/u/1/app/rollover-old", expiresAt: new Date(Date.now() + 300000).toISOString() },
+  { frameId: 0, url: "https://gemini.google.com/u/1/app/rollover-old", tab: { id: 7001, url: "https://gemini.google.com/u/1/app/rollover-old" } },
+);
+assert.equal(rollStartRes.ok, true);
+assert.equal(rollStartRes.data.url, "https://gemini.google.com/u/1/app#wf_rollover=0123456789abcdef");
+assert.equal(rollStartRes.data.tabId, 7001);
+
+const rollState = await invoke(
+  { channel: "gemini-web-workflow-v1", op: "state", compact: true, to: "web" },
+  { frameId: 0, url: "https://gemini.google.com/u/1/app", tab: { id: 7001, url: "https://gemini.google.com/u/1/app" } },
+);
+assert.equal(rollState.ok, true);
+assert.equal(rollState.data.tabRolloverToken, "0123456789abcdef");
+assert.ok(fetchCalls.at(-1).url.includes("rolloverToken=0123456789abcdef"));
+
+const otherState = await invoke(
+  { channel: "gemini-web-workflow-v1", op: "state", compact: true, to: "web" },
+  { frameId: 0, url: "https://gemini.google.com/u/1/app/other", tab: { id: 9999, url: "https://gemini.google.com/u/1/app/other" } },
+);
+assert.equal(otherState.ok, true);
+assert.equal(otherState.data.tabRolloverToken, undefined);
+assert.equal(fetchCalls.at(-1).url.includes("rolloverToken="), false);
+
+const markSentRes = await invoke(
+  { channel: "gemini-web-workflow-v1", op: "rollover_mark_sent", token: "0123456789abcdef" },
+  { frameId: 0, url: "https://gemini.google.com/u/1/app", tab: { id: 7001, url: "https://gemini.google.com/u/1/app" } },
+);
+assert.equal(markSentRes.ok, true);
+assert.ok(fetchCalls.some((call) => call.url === "http://127.0.0.1:9999/api/rollovers/mark-sent"));
+
+const rollCompleteRes = await invoke(
+  { channel: "gemini-web-workflow-v1", op: "rollover_complete", token: "0123456789abcdef", newWebChatPath: "/u/1/app/rollover-new", newWebChatTitle: "New" },
+  { frameId: 0, url: "https://gemini.google.com/u/1/app/rollover-new", tab: { id: 7001, url: "https://gemini.google.com/u/1/app/rollover-new" } },
+);
+assert.equal(rollCompleteRes.ok, true);
+assert.equal(rollCompleteRes.data.ok, true);
+assert.ok(fetchCalls.some((call) => call.url === "http://127.0.0.1:9999/api/rollovers/complete"));
+const stateAfterComplete = await invoke(
+  { channel: "gemini-web-workflow-v1", op: "state", compact: true, to: "web" },
+  { frameId: 0, url: "https://gemini.google.com/u/1/app/rollover-new", tab: { id: 7001, url: "https://gemini.google.com/u/1/app/rollover-new" } },
+);
+assert.equal(stateAfterComplete.data.tabRolloverToken, undefined);
+
+const ROLL_TOKEN_2 = ["fedc", "ba98", "7654", "3210"].join("");
+const rollStart2 = await invoke(
+  { channel: "gemini-web-workflow-v1", op: "rollover_prepare_tab", token: ROLL_TOKEN_2, threadId: "th-roll", fromWebChatPath: "/u/1/app/rollover-new", expiresAt: new Date(Date.now() + 300000).toISOString() },
+  { frameId: 0, url: "https://gemini.google.com/u/1/app/rollover-new", tab: { id: 7002, url: "https://gemini.google.com/u/1/app/rollover-new" } },
+);
+assert.equal(rollStart2.ok, true);
+assert.equal(rollStart2.data.tabId, 7002);
+const cancelRes = await invoke(
+  { channel: "gemini-web-workflow-v1", op: "rollover_cancel", token: ROLL_TOKEN_2, threadId: "th-roll" },
+  { frameId: 0, url: "https://gemini.google.com/u/1/app/rollover-new", tab: { id: 7002, url: "https://gemini.google.com/u/1/app/rollover-new" } },
+);
+assert.equal(cancelRes.ok, true);
+assert.equal(cancelRes.data.cancelled, true);
+assert.ok(fetchCalls.some((call) => call.url === "http://127.0.0.1:9999/api/rollovers/cancel"));
+const stateAfterCancel = await invoke(
+  { channel: "gemini-web-workflow-v1", op: "state", compact: true, to: "web" },
+  { frameId: 0, url: "https://gemini.google.com/u/1/app/rollover-new", tab: { id: 7002, url: "https://gemini.google.com/u/1/app/rollover-new" } },
+);
+assert.equal(stateAfterCancel.data.tabRolloverToken, undefined);
 
 console.log("✔ test-web-usage-sync: all assertions passed");

@@ -232,6 +232,20 @@ def _send(
         raise ValueError("thread_id is required.")
     if not isinstance(message, str) or not message.strip():
         raise ValueError("message is required.")
+    if str(kind or "").strip().lower() == "web_rollover":
+        body = _payload(
+            threadId=thread_id,
+            handoffBrief=message,
+            initiatedBy="web_ai",
+            title=title,
+        )
+        data = _request("/api/rollovers/start", method="POST", payload=body)
+        rollover = data.get("rollover") if isinstance(data, dict) else None
+        return {
+            "ok": True,
+            "rollover": rollover,
+            "hint": "已登记原地切窗交接，简短回复结束本轮后网页将自动原地切新对话并发送交接摘要。",
+        }
     body = _payload(
         threadId=thread_id, project=name, **{"from": "web", "to": "agy"},
         kind=kind or "chat", title=title, body=message, ownedPaths=_paths(owned_paths),
@@ -343,7 +357,7 @@ class AgyWorkflowPlugin:
                               needs_reply: Optional[bool] = None,
                               title: str = "",
                               dedupe_key: str = "") -> str:
-            """Send a workflow message; normal replies <=500 chars, review <=1500; set needs_reply=False for terminal/no-reply notices."""
+            """Send a workflow message; normal replies <=500 chars, review <=1500; set needs_reply=False for terminal/no-reply notices. Use kind="web_rollover" for in-tab rollover with a self-written handoff summary."""
             return _run(lambda: _send(
                 ctx, project, thread_id, message, kind, owned_paths, needs_reply, title, dedupe_key,
             ))

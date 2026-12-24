@@ -108,6 +108,15 @@ class HubHandler(BaseHTTPRequestHandler):
                 "budget": {"actual": 2000, "overBudget": True, "limit": 1500},
                 "ls": {"ok": False, "error": "offline"},
             }
+        elif parsed.path == "/api/rollovers/start":
+            payload = {
+                "ok": True,
+                "rollover": {
+                    "id": "rollover-1", "threadId": "thread-1", "token": "0123456789abcdef",
+                    "fromWebChatPath": "/u/1/app/demo", "status": "pending_navigate",
+                    "initiatedBy": "web_ai",
+                },
+            }
         elif parsed.path == "/api/messages/inbox":
             payload = {"ok": True, "items": [{"id": "msg-1", "kind": "report", "body": "done"}]}
         else:
@@ -399,6 +408,28 @@ class BridgePluginTests(unittest.TestCase):
         self.assertEqual(send_record["body"]["title"], "Status")
         self.assertEqual(send_record["body"]["dedupeKey"], "sync-001")
         self.assertIs(send_record["body"]["needsReply"], False)
+
+    def test_web_rollover_uses_rollover_endpoint_and_keeps_tool_list(self):
+        result = self.call(
+            "agy_workflow_send", project="antigravity", thread_id="thread-1",
+            message="[AGY切窗续聊·th:thread-1] 交接摘要", kind="web_rollover", title="Handoff",
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["rollover"]["token"], "0123456789abcdef")
+        self.assertIn("原地切窗", result["hint"])
+        paths = [record["path"] for record in self.server.records]
+        self.assertIn("/api/rollovers/start", paths)
+        self.assertNotIn("/api/messages/send", paths)
+        start_record = next(r for r in self.server.records if r["path"] == "/api/rollovers/start")
+        self.assertEqual(start_record["body"]["threadId"], "thread-1")
+        self.assertEqual(start_record["body"]["handoffBrief"], "[AGY切窗续聊·th:thread-1] 交接摘要")
+        self.assertEqual(start_record["body"]["initiatedBy"], "web_ai")
+        self.assertEqual(start_record["body"]["title"], "Handoff")
+        self.assertEqual(set(TOOLS), {
+            "agy_workflow_handshake", "agy_workflow_dispatch", "agy_workflow_send",
+            "agy_workflow_status", "agy_workflow_check_lease", "agy_workflow_claim_lease",
+        })
+        self.assertEqual(set(self.ctx.mcp.tools), TOOLS)
 
     def test_offline_hub_returns_clear_error(self):
         os.environ["GEMINI_WEB_WORKFLOW_DATA_DIR"] = str(self.data / "missing")

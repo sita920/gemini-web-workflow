@@ -19,7 +19,51 @@ const USAGE_RESET_RE = /重置|刷新|恢复|恢復|reset|refresh/i;
 const USAGE_BREAK_RE = /额外用量|額外用量|用量设置|用量設定|升级|升級|AI\s*Ultra|Extra\s+usage|Usage\s+settings|Upgrade/i;
 const USAGE_CONTEXT_NOISE_RE = /\b\d+(?:\.\d+)?\s*[kKmM]\s*[·•|/]\s*\d{1,3}(?:\.\d+)?\s*%/;
 const USAGE_SYNC_COOLDOWN_MS = 60000;
+const ROLLOVER_STORAGE_KEY = "gemini-web-workflow-rollover-v1";
+const CONCRETE_GEMINI_CHAT_RE = /^\/(?:u\/\d+\/)?(?:app|gem\/[^/]+)\/[a-zA-Z0-9_-]+$/;
+const LONG_CONTEXT_TURNS_THRESHOLD = 24;
+const LONG_CONTEXT_CHARS_THRESHOLD = 45000;
 const EN_MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+
+function isConcreteGeminiChatPath(rawPath) {
+  const clean = normalizePath(rawPath);
+  return Boolean(clean && CONCRETE_GEMINI_CHAT_RE.test(clean));
+}
+
+function extractRolloverTokenFromHash(hash) {
+  const match = /(?:^|[#&])wf_rollover=([a-f0-9]{8,64})(?:&|$)/i.exec(String(hash || "").trim());
+  return match ? match[1] : "";
+}
+
+function estimateWebContextMetrics({ turns = 0, chars = 0 } = {}) {
+  const safeTurns = Math.max(0, Math.round(Number(turns) || 0));
+  const safeChars = Math.max(0, Math.round(Number(chars) || 0));
+  const longContext = safeTurns >= LONG_CONTEXT_TURNS_THRESHOLD || safeChars >= LONG_CONTEXT_CHARS_THRESHOLD;
+  const kChars = safeChars >= 1000 ? `${(safeChars / 1000).toFixed(1)}k` : `${safeChars}`;
+  const hint = longContext
+    ? `上下文较长（约 ${safeTurns} 轮 / ${kChars} 字），可告知网页端 AI「切新窗续聊」由其自动写摘要并原地换绑`
+    : "";
+  return { turns: safeTurns, chars: safeChars, longContext, hint };
+}
+
+function shouldTriggerInTabRollover({
+  rollover,
+  currentPath = "",
+  idle = false,
+  idleElapsedMs = 0,
+  minIdleMs = 2500,
+  emergencyStopped = false,
+  alreadyNavigatingId = "",
+} = {}) {
+  if (!rollover || emergencyStopped || !idle) return false;
+  if (String(rollover.status || "") !== "pending_navigate") return false;
+  if (!rollover.token || !rollover.id) return false;
+  if (alreadyNavigatingId && alreadyNavigatingId === rollover.id) return false;
+  if (idleElapsedMs < minIdleMs) return false;
+  const fromPath = normalizePath(rollover.fromWebChatPath || "");
+  const cur = normalizePath(currentPath);
+  return Boolean(fromPath && cur && fromPath === cur);
+}
 
 function adjustMeridiemHour(hour, meridiem) {
   const tag = String(meridiem || "").trim().toLowerCase();
@@ -341,6 +385,73 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     return true;
   }
 
+  function appendComposerText(text) {
+    const composer = findComposer();
+    if (!composer) return false;
+    const existing = composerText(composer).trim();
+    const hasChip = Boolean(
+      !(composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement)
+      && (existing || composer.querySelector?.('[contenteditable="false"], [data-mention], .mention-chip')),
+    );
+    if (!hasChip) return insertComposer(text);
+    composer.focus();
+    const payload = `\n${String(text || "")}`;
+    let appended = false;
+    try {
+      const selection = window.getSelection();
+      if (selection) {
+        const range = document.createRange();
+        range.selectNodeContents(composer);
+        range.collapse(false);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        appended = document.execCommand("insertText", false, payload);
+      }
+    } catch {
+      appended = false;
+    }
+    if (!appended) {
+      for (const line of String(text || "").replace(/\r\n/g, "\n").split("\n")) {
+        const p = document.createElement("p");
+        if (line) p.textContent = line;
+        else p.appendChild(document.createElement("br"));
+        composer.appendChild(p);
+      }
+      nudgeComposer(composer, payload);
+    }
+    return true;
+  }
+
+  function findBridgeActivateButton() {
+    const direct = document.querySelector?.('button[data-action="activate-connector"]');
+    if (direct) return direct;
+    const hosts = document.querySelectorAll?.("[data-gemini-bridge-host], #gemini-bridge-root, div") || [];
+    for (const host of hosts) {
+      const root = host?.shadowRoot;
+      if (!root) continue;
+      const btn = root.querySelector?.('button[data-action="activate-connector"]');
+      if (btn) return btn;
+    }
+    return null;
+  }
+
+  async function tryActivateGeminiBridgeConnector(timeoutMs = 1200) {
+    try {
+      const btn = findBridgeActivateButton();
+      if (!btn) return false;
+      if (btn.getAttribute("data-activated") === "true") return true;
+      if (btn.disabled) return false;
+      btn.click();
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        const cur = findBridgeActivateButton();
+        if (cur?.getAttribute("data-activated") === "true") return true;
+      }
+    } catch { /* fail-silent */ }
+    return false;
+  }
+
   function isSendButtonUsable(button) {
     if (!button) return false;
     if (button.disabled) return false;
@@ -616,6 +727,9 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         .inline-box input{flex:1 1 140px;min-width:0;background:rgba(8,12,22,.72);border:1px solid rgba(130,170,255,.28);border-radius:8px;color:#e9eef7;padding:5px 7px;font-size:10px}
         .danger-box{border-color:rgba(255,120,130,.4);background:rgba(180,45,55,.12)}
         .pair-alert{display:none;padding:8px;border:1px solid rgba(52,211,153,.45);border-radius:9px;background:rgba(52,211,153,.12);color:#b8f5d8;font-size:10.5px;margin-bottom:7px}
+        .rollover-banner{display:none;flex-direction:column;gap:6px;margin:0 0 8px;padding:8px 9px;border:1px solid rgba(52,211,153,.42);border-radius:9px;background:rgba(52,211,153,.1);color:#c8f7e0;font-size:10.5px;line-height:1.4}
+        .rollover-banner.warn{border-color:rgba(245,158,11,.45);background:rgba(245,158,11,.1);color:#fde68a}
+        .rollover-banner .actions{margin-top:0}
         .pair-item{display:flex;align-items:center;gap:6px;margin:4px 0;padding:5px 7px;border:1px solid rgba(130,170,255,.2);border-radius:8px;background:rgba(32,44,70,.5)}
         .pair-item .pair-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10.5px;color:#dce8ff}
         .pair-item .muted{white-space:nowrap}
@@ -633,6 +747,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         <div class="drawer">
           <div class="row"><span class="title">Gemini Web ↔ Antigravity</span><span class="muted" id="conn">连接中…</span></div>
           <div class="thread" id="thread">尚未握手</div>
+          <div class="rollover-banner" id="rollover-banner"></div>
           <div class="bound-actions" id="bound-actions">
             <button data-action="rename-toggle">✏️ 改名</button>
             <button data-action="unlink-web">解绑此页</button>
@@ -715,7 +830,83 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       briefedMap: loadBriefState(),
       lastUsageSyncAt: 0,
       lastUsageSig: "",
+      rolloverToken: "",
+      matchedRollover: null,
+      activeRolloverForPath: null,
+      pendingRolloverThreadIds: [],
+      rolloverIdleSince: 0,
+      rolloverNavigatingId: "",
+      rolloverSendingId: "",
+      rolloverSentIds: new Set(),
+      rolloverCompleting: false,
+      lastContextCheckAt: 0,
+      contextMetrics: { turns: 0, chars: 0, longContext: false, hint: "" },
     };
+
+    function loadSavedRollover() {
+      try {
+        const raw = sessionStorage.getItem(ROLLOVER_STORAGE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (parsed?.expiresAt && Number(parsed.expiresAt) <= Date.now()) {
+          sessionStorage.removeItem(ROLLOVER_STORAGE_KEY);
+          return null;
+        }
+        return parsed && parsed.token ? parsed : null;
+      } catch {
+        return null;
+      }
+    }
+
+    function saveRolloverState(token, { id = "", expiresAt = Date.now() + 300_000, sent = false } = {}) {
+      const clean = String(token || "").trim();
+      state.rolloverToken = clean;
+      try {
+        if (!clean) {
+          sessionStorage.removeItem(ROLLOVER_STORAGE_KEY);
+        } else {
+          const prev = loadSavedRollover();
+          const nextSent = Boolean(sent || (prev?.token === clean && prev?.sent));
+          sessionStorage.setItem(ROLLOVER_STORAGE_KEY, JSON.stringify({
+            token: clean,
+            id: id || prev?.id || "",
+            expiresAt,
+            sent: nextSent,
+          }));
+        }
+      } catch { /* ignore */ }
+    }
+
+    function initRolloverTokenFromLocation() {
+      const fromHash = extractRolloverTokenFromHash(location.hash);
+      if (fromHash) {
+        saveRolloverState(fromHash);
+        try {
+          history.replaceState(null, "", `${location.pathname || ""}${location.search || ""}`);
+        } catch { /* ignore */ }
+        return;
+      }
+      const saved = loadSavedRollover();
+      state.rolloverToken = String(saved?.token || "").trim();
+      if (saved?.sent && saved?.id) state.rolloverSentIds.add(saved.id);
+    }
+    initRolloverTokenFromLocation();
+
+    function measureWebContext(now = Date.now()) {
+      if (now - state.lastContextCheckAt < 10000) return state.contextMetrics;
+      state.lastContextCheckAt = now;
+      try {
+        const mainEl = document.querySelector("main, [role='main']") || document.body;
+        if (!mainEl) return state.contextMetrics;
+        const turnEls = mainEl.querySelectorAll(
+          "user-query, model-response, [data-test-id='user-query'], [data-test-id='model-response'], .conversation-container",
+        );
+        const turns = turnEls.length;
+        const chars = String(mainEl.textContent || "").length;
+        state.contextMetrics = estimateWebContextMetrics({ turns, chars });
+      } catch { /* ignore */ }
+      return state.contextMetrics;
+    }
 
     const esc = escapeHtml;
     const threadIdOf = (thread) => String(thread?.threadId || thread?.id || "");
@@ -1120,6 +1311,32 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       bindBox.style.display = state.connected && !hasThread ? "flex" : "none";
       const boundActions = $("bound-actions");
       boundActions.style.display = hasThread ? "flex" : "none";
+      const rolloverBanner = $("rollover-banner");
+      if (rolloverBanner) {
+        const pendingForCurrent = Boolean(
+          state.activeRolloverForPath
+          || (hasThread && state.pendingRolloverThreadIds.includes(state.threadId)),
+        );
+        if (state.matchedRollover) {
+          const targetName = String(state.matchedRollover.title || state.matchedRollover.project || "原 AGY 对话");
+          rolloverBanner.className = "rollover-banner";
+          rolloverBanner.style.display = "flex";
+          rolloverBanner.innerHTML = `<span>🔄 正在原地切新窗并自动交接（目标：${esc(targetName)}），发送完成后自动联通原 AGY 窗口…</span>
+            <div class="actions"><button data-action="rollover-cancel">取消切窗</button></div>`;
+        } else if (pendingForCurrent) {
+          rolloverBanner.className = "rollover-banner warn";
+          rolloverBanner.style.display = "flex";
+          rolloverBanner.innerHTML = `<span>🔄 网页端 AI 已发起原地切新窗，等待本轮回复结束后自动跳转新对话…</span>
+            <div class="actions"><button data-action="rollover-cancel">取消切窗</button></div>`;
+        } else if (hasThread && String(state.thread?.agyConversationId || "").trim() && state.contextMetrics?.longContext) {
+          rolloverBanner.className = "rollover-banner warn";
+          rolloverBanner.style.display = "flex";
+          rolloverBanner.innerHTML = `<span>💡 ${esc(state.contextMetrics.hint)}</span>`;
+        } else {
+          rolloverBanner.style.display = "none";
+          rolloverBanner.innerHTML = "";
+        }
+      }
       const renameBox = $("rename-box");
       renameBox.style.display = hasThread && state.renaming ? "flex" : "none";
       if (hasThread && state.renaming) {
@@ -1310,6 +1527,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
           threadId: requestedThreadId,
           webChatPath,
           webChatTitle: getCurrentChatTitle(),
+          rolloverToken: state.rolloverToken || undefined,
           limit: 10,
           maxBodyChars: 2400,
         });
@@ -1321,6 +1539,28 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         state.routing = snapshot.routing || null;
         state.webMountHash = String(snapshot.webMountHash || "");
         if (stateReply?.loadedShellHash) state.loadedShellHash = String(stateReply.loadedShellHash);
+        if (stateReply?.tabRolloverToken && !state.rolloverToken) {
+          saveRolloverState(stateReply.tabRolloverToken);
+        }
+        state.pendingRolloverThreadIds = Array.isArray(snapshot?.pendingRolloverThreadIds)
+          ? snapshot.pendingRolloverThreadIds.map((id) => String(id || "").trim()).filter(Boolean)
+          : [];
+        state.activeRolloverForPath = snapshot?.activeRolloverForPath && typeof snapshot.activeRolloverForPath === "object"
+          ? snapshot.activeRolloverForPath
+          : null;
+        const matchedRollover = snapshot?.matchedRollover && typeof snapshot.matchedRollover === "object"
+          ? snapshot.matchedRollover
+          : null;
+        state.matchedRollover = matchedRollover;
+        if (matchedRollover?.token) {
+          saveRolloverState(matchedRollover.token, {
+            id: matchedRollover.id || "",
+            expiresAt: Date.parse(String(matchedRollover.expiresAt || "")) || (Date.now() + 300_000),
+            sent: Boolean(matchedRollover.sentAt),
+          });
+        } else if (state.rolloverToken && !stateReply?.tabRolloverToken) {
+          saveRolloverState("");
+        }
         state.threads = normalize(snapshot?.threads, ["threads", "activeThreads", "items"]);
         state.presence = snapshot?.presence && typeof snapshot.presence === "object"
           ? snapshot.presence
@@ -1380,9 +1620,180 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         state.error = error?.message || String(error);
       } finally {
         state.polling = false;
+        if (state.connected && state.thread) measureWebContext();
         render();
         maybeSyncWebUsage();
+        void maybeProcessRollover();
         maybeAutoRelay();
+      }
+    }
+
+    async function cancelRollover() {
+      const token = state.rolloverToken || state.activeRolloverForPath?.token || "";
+      const threadId = state.matchedRollover?.threadId || state.activeRolloverForPath?.threadId || state.threadId || "";
+      if (!token && !threadId) return;
+      try {
+        await runtimeSend({
+          channel: WORKFLOW_CHANNEL,
+          op: "rollover_cancel",
+          ...(token ? { token } : {}),
+          ...(threadId ? { threadId } : {}),
+        });
+      } catch (error) {
+        state.error = error?.message || String(error);
+      } finally {
+        saveRolloverState("");
+        state.matchedRollover = null;
+        state.activeRolloverForPath = null;
+        state.rolloverIdleSince = 0;
+        state.rolloverNavigatingId = "";
+        state.rolloverSendingId = "";
+        await poll();
+      }
+    }
+
+    async function maybeProcessRollover() {
+      const now = Date.now();
+      const currentPath = normalizePath(location.pathname);
+
+      // Phase 1: Old chat tab sees pending_navigate rollover initiated by Web AI -> wait idle -> navigate in-place.
+      const pending = state.activeRolloverForPath;
+      if (pending && String(pending.status || "") === "pending_navigate" && !state.matchedRollover) {
+        const idle = isGeminiIdle();
+        if (!idle) {
+          state.rolloverIdleSince = 0;
+          return;
+        }
+        if (!state.rolloverIdleSince) {
+          state.rolloverIdleSince = now;
+          return;
+        }
+        if (!shouldTriggerInTabRollover({
+          rollover: pending,
+          currentPath,
+          idle,
+          idleElapsedMs: now - state.rolloverIdleSince,
+          minIdleMs: 2500,
+          emergencyStopped: Boolean(state.settings.emergencyStopped),
+          alreadyNavigatingId: state.rolloverNavigatingId,
+        })) {
+          return;
+        }
+        state.rolloverNavigatingId = pending.id;
+        try {
+          const prep = await runtimeSend({
+            channel: WORKFLOW_CHANNEL,
+            op: "rollover_prepare_tab",
+            token: pending.token,
+            threadId: pending.threadId,
+            fromWebChatPath: pending.fromWebChatPath || currentPath,
+            expiresAt: pending.expiresAt,
+          });
+          const targetUrl = String(prep?.url || "").trim();
+          if (!targetUrl) throw new Error("Missing rollover target URL");
+          saveRolloverState(pending.token, {
+            id: pending.id,
+            expiresAt: Date.parse(String(pending.expiresAt || "")) || (now + 300_000),
+            sent: false,
+          });
+          window.location.assign(targetUrl);
+        } catch (error) {
+          state.rolloverNavigatingId = "";
+          state.error = `原地切新窗失败：${error?.message || String(error)}`;
+          render();
+        }
+        return;
+      }
+      state.rolloverIdleSince = 0;
+
+      // Phase 2 & 3: New page in the SAME tab carries matchedRollover.
+      const rollover = state.matchedRollover;
+      const token = state.rolloverToken || rollover?.token || "";
+      if (!rollover || !token) return;
+      const fromPath = normalizePath(rollover.fromWebChatPath || "");
+
+      // Phase 2: Blank /app or /u/<n>/app -> strictly one-time auto-fill + auto-send handoff summary.
+      if (!isConcreteGeminiChatPath(currentPath)) {
+        const saved = loadSavedRollover();
+        const alreadySent = Boolean(
+          rollover.sentAt
+          || state.rolloverSentIds.has(rollover.id)
+          || (saved?.token === token && saved?.sent)
+          || state.rolloverSendingId === rollover.id,
+        );
+        if (alreadySent || state.settings.emergencyStopped) return;
+        const brief = String(rollover.handoffBrief || "").trim();
+        if (!brief) return;
+        state.rolloverSendingId = rollover.id;
+        state.rolloverSentIds.add(rollover.id);
+        saveRolloverState(token, {
+          id: rollover.id,
+          expiresAt: Date.parse(String(rollover.expiresAt || "")) || (now + 300_000),
+          sent: true,
+        });
+        try {
+          const mark = await runtimeSend({
+            channel: WORKFLOW_CHANNEL,
+            op: "rollover_mark_sent",
+            token,
+          });
+          if (mark?.alreadySent) return;
+          let composer = findComposer();
+          const waitUntil = Date.now() + 4000;
+          while (!composer && Date.now() < waitUntil) {
+            await new Promise((resolve) => setTimeout(resolve, 200));
+            composer = findComposer();
+          }
+          if (!composer) throw new Error("新对话输入框未就绪");
+          await tryActivateGeminiBridgeConnector(1200);
+          if (!appendComposerText(brief)) throw new Error("写入交接摘要失败");
+          await new Promise((resolve) => setTimeout(resolve, 240));
+          let sent = false;
+          for (let attempt = 0; attempt < 4; attempt += 1) {
+            if (clickSend()) {
+              sent = true;
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 180));
+          }
+          if (!sent) throw new Error("已填入交接摘要但未触发发送，请手动点一次发送");
+          state.error = "";
+          render();
+        } catch (error) {
+          state.error = `自动发送交接摘要异常：${error?.message || String(error)}`;
+          render();
+        } finally {
+          state.rolloverSendingId = "";
+        }
+        return;
+      }
+
+      // Phase 3: Concrete new chat path assigned -> auto-complete and rebind original AGY conversation.
+      if (currentPath === fromPath || state.rolloverCompleting) return;
+      state.rolloverCompleting = true;
+      try {
+        await runtimeSend({
+          channel: WORKFLOW_CHANNEL,
+          op: "rollover_complete",
+          token,
+          newWebChatPath: currentPath,
+          newWebChatTitle: getCurrentChatTitle(),
+        });
+        saveRolloverState("");
+        state.matchedRollover = null;
+        state.activeRolloverForPath = null;
+        state.error = "";
+        await poll();
+      } catch (error) {
+        const msg = error?.message || String(error);
+        if (error?.status === 404 || /expired|not found/i.test(msg)) {
+          saveRolloverState("");
+          state.matchedRollover = null;
+        }
+        state.error = `切窗重绑失败：${msg}`;
+        render();
+      } finally {
+        state.rolloverCompleting = false;
       }
     }
 
@@ -1589,6 +2000,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         state.deleting = false;
         render();
       }
+      if (action === "rollover-cancel") cancelRollover();
       if (action === "rename-save") renameThread();
       if (action === "rename-cancel") {
         state.renaming = false;
@@ -1772,6 +2184,11 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
   globalThis.findComposer = findComposer;
   globalThis.insertComposer = insertComposer;
   globalThis.composerText = composerText;
+  globalThis.isConcreteGeminiChatPath = isConcreteGeminiChatPath;
+  globalThis.extractRolloverTokenFromHash = extractRolloverTokenFromHash;
+  globalThis.estimateWebContextMetrics = estimateWebContextMetrics;
+  globalThis.shouldTriggerInTabRollover = shouldTriggerInTabRollover;
+  globalThis.appendComposerText = appendComposerText;
   globalThis.createConnectionStability = () => {
     let connected = false;
     let disconnectStreak = 0;

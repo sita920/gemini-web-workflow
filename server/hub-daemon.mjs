@@ -625,6 +625,7 @@ export function createHubServer(options = {}) {
         webChatPath: url.searchParams.get('webChatPath') || undefined,
         limit: url.searchParams.get('limit') || undefined,
         maxBodyChars: url.searchParams.get('maxBodyChars') || undefined,
+        rolloverToken: url.searchParams.get('rolloverToken') || '',
       });
       return { ok: true, ...snapshot };
     }
@@ -637,6 +638,7 @@ export function createHubServer(options = {}) {
       webChatPath: url.searchParams.get('webChatPath') || undefined,
       limit: url.searchParams.get('limit') || undefined,
       maxBodyChars: url.searchParams.get('maxBodyChars') || undefined,
+      rolloverToken: url.searchParams.get('rolloverToken') || '',
     });
     snapshot.bridgeStatus = await bridgeStatus();
     snapshot.hubOnline = true;
@@ -764,6 +766,57 @@ export function createHubServer(options = {}) {
       }
       const routing = store.calibrateQuota(patch);
       json(res, 200, { ok: true, quota: store.state.quota, routing });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/rollovers/start') {
+      const body = await readBody(req);
+      if (store.settings.emergencyStopped) {
+        json(res, 423, { ok: false, error: 'Emergency stop is active' });
+        return;
+      }
+      const result = store.startRollover({
+        threadId: body.threadId,
+        fromWebChatPath: body.fromWebChatPath,
+        handoffBrief: body.handoffBrief,
+        ttlSeconds: body.ttlSeconds,
+        initiatedBy: body.initiatedBy,
+      });
+      json(res, 200, { ok: true, ...result });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/rollovers/mark-sent') {
+      const body = await readBody(req);
+      if (store.settings.emergencyStopped) {
+        json(res, 423, { ok: false, error: 'Emergency stop is active' });
+        return;
+      }
+      const result = store.markRolloverSent({ token: body.token });
+      json(res, result.ok ? 200 : (Number(result.status) || 404), result);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/rollovers/complete') {
+      const body = await readBody(req);
+      if (store.settings.emergencyStopped) {
+        json(res, 423, { ok: false, error: 'Emergency stop is active' });
+        return;
+      }
+      const result = store.completeRollover({
+        token: body.token,
+        newWebChatPath: body.newWebChatPath,
+        newWebChatTitle: body.newWebChatTitle,
+      });
+      if (result.ok) webPresence.delete(normalizeWebChatPath(result.fromWebChatPath));
+      json(res, result.ok ? 200 : (Number(result.status) || 400), result);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/rollovers/cancel') {
+      const body = await readBody(req);
+      const result = store.cancelRollover({ token: body.token, threadId: body.threadId });
+      json(res, 200, { ok: true, ...result });
       return;
     }
 
