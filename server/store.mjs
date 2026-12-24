@@ -1688,6 +1688,26 @@ export class WorkflowStore {
           ...(inboxFilter.to === 'web' ? { renderedReceipt: renderReceipt(message) } : {}),
         };
       });
+    } else if (options.verbose === true) {
+      const cap = (value, limit = 1000) => String(value ?? '').slice(0, limit);
+      result.recentMessages = this.recentMessages(15).map((message) => {
+        const copy = clone(message);
+        const body = String(copy.body ?? '');
+        copy.bodyLength = body.length;
+        copy.truncated = body.length > 1000;
+        if (copy.truncated) copy.body = body.slice(0, 1000);
+        return copy;
+      });
+      result.tasks = this.state.tasks.slice(-15).map((task) => {
+        const copy = clone(task);
+        copy.goal = cap(copy.goal);
+        if (copy.result && typeof copy.result === 'object' && copy.result.summary) {
+          copy.result.summary = cap(copy.result.summary);
+        }
+        return copy;
+      });
+      result.totalTasks = this.state.tasks.length;
+      result.totalMessages = this.state.messages.length;
     } else {
       result.recentMessages = this.recentMessages(50);
       result.tasks = clone(this.state.tasks.slice(-30));

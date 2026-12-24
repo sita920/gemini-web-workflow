@@ -52,6 +52,7 @@ except Exception:
     sys.modules["gemini_bridge.permission_scope"] = permission_scope
 
 from gemini_bridge_agy_workflow import TOOLS, plugin  # noqa: E402
+import gemini_bridge_agy_workflow as workflow_plugin  # noqa: E402
 
 
 class HubHandler(BaseHTTPRequestHandler):
@@ -62,12 +63,13 @@ class HubHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b""
         parsed = urlparse(self.path)
+        request_body = json.loads(raw.decode("utf-8")) if raw else None
         self.server.records.append({
             "method": method,
             "path": parsed.path,
             "query": parse_qs(parsed.query),
             "token": self.headers.get("X-Workflow-Token"),
-            "body": json.loads(raw.decode("utf-8")) if raw else None,
+            "body": request_body,
         })
         if self.server.next_status != 200:
             payload = {"ok": False, "error": self.server.next_error or "mock error"}
@@ -76,20 +78,44 @@ class HubHandler(BaseHTTPRequestHandler):
         if parsed.path in ("/api/state", "/api/status"):
             requested_thread = (parse_qs(parsed.query).get("threadId") or [""])[0]
             threads = [
-                {"id": "thread-2", "threadId": "thread-2", "title": "Other"},
-                {"id": "thread-1", "threadId": "thread-1", "title": "Target"},
+                {"id": "thread-2", "threadId": "thread-2", "title": "Other", "project": "p2", "status": "active"},
+                {"id": "thread-1", "threadId": "thread-1", "title": "Target", "project": "p1", "status": "active"},
             ]
             payload = {
                 "ok": True,
-                "settings": {"autoRelayMaxTurns": 6},
+                "settings": {"autoRelayMaxTurns": 6, "autoRelayEnabled": False},
+                "charterHash": "charter-hash-v1",
+                "roleCharter": self.server.role_charter or "test charter",
+                "routing": {"mode": "balanced", "label": "均衡", "recommendedAgyModel": "pro", "hint": "xx" * 100},
                 "threads": threads,
+                "activeLeases": [],
                 "matchedThreadId": requested_thread or None,
                 "unreadCount": 1,
+                "emergencyStopped": bool(self.server.state_emergency),
                 "csrfToken": "should-never-leak",
                 "lsRegistration": {"token": "also-secret"},
             }
             if self.server.state_include_inbox:
                 payload["inbox"] = [{"id": "msg-1", "kind": "report", "body": "x" * 1500}]
+            if (parse_qs(parsed.query).get("verbose") or [""])[0] in ("1", "true", "yes"):
+                payload["tasks"] = [{"id": f"task-{i}", "goal": "g" * 1200} for i in range(15)]
+                payload["recentMessages"] = [{"id": f"msg-v-{i}", "body": "m" * 1200} for i in range(15)]
+        elif parsed.path == "/api/messages/send":
+            body_text = str((request_body or {}).get("body") or "")
+            payload = {
+                "ok": True,
+                "message": {
+                    "id": "msg-sent-1",
+                    "threadId": (request_body or {}).get("threadId"),
+                    "kind": (request_body or {}).get("kind"),
+                    "needsReply": (request_body or {}).get("needsReply"),
+                    "body": body_text,
+                },
+                "threadId": (request_body or {}).get("threadId"),
+                "deduplicated": False,
+                "budget": {"actual": len(body_text), "limit": 1500, "overBudget": len(body_text) > 1500},
+                **({"budgetWarning": "over budget"} if len(body_text) > 1500 else {}),
+            }
         elif parsed.path == "/api/tasks/dispatch-agy":
             payload = {
                 "ok": True,
@@ -208,7 +234,9 @@ class BridgePluginTests(unittest.TestCase):
         self.server.next_status = 200
         self.server.next_error = None
         self.server.state_include_inbox = True
+        self.server.state_emergency = False
         self.server.role_charter = None
+        workflow_plugin._LAST_STATUS_CHARTER_HASH = None
         self.root = self.data / "project"
         self.root.mkdir()
         self.ctx = FakeContext(self.root)
@@ -284,9 +312,52 @@ class BridgePluginTests(unittest.TestCase):
     def test_status_verbose_forwards_flag(self):
         status = self.call("agy_workflow_status", project="antigravity", verbose=True)
         self.assertEqual(status["project"], "antigravity")
+        self.assertIn("roleCharter", status["state"])
+        self.assertIn("settings", status["state"])
+        self.assertIn("threads", status["state"])
+        self.assertEqual(len(status["state"]["tasks"]), 15)
+        self.assertEqual(len(status["state"]["recentMessages"]), 15)
         records = [r for r in self.server.records if r["path"] == "/api/status"]
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["query"].get("verbose"), ["1"])
+
+    def test_status_repeat_omits_repeated_charter_and_settings(self):
+        first = self.call("agy_workflow_status", project="antigravity", thread_id="thread-1")
+        self.assertEqual(first["state"]["roleCharter"], "test charter")
+        self.assertIn("settings", first["state"])
+        second = self.call("agy_workflow_status", project="antigravity", thread_id="thread-1")
+        self.assertNotIn("roleCharter", second["state"])
+        self.assertNotIn("settings", second["state"])
+        self.assertEqual(second["state"]["charterHash"], "charter-hash-v1")
+        self.assertEqual(second["state"]["routing"]["mode"], "balanced")
+        self.assertNotIn("hint", second["state"]["routing"])
+        self.assertEqual(len(second["state"]["threads"]), 1)
+        self.assertEqual(second["state"]["threads"][0]["threadId"], "thread-1")
+        self.assertLess(len(json.dumps(second, ensure_ascii=False)), len(json.dumps(first, ensure_ascii=False)))
+
+    def test_status_emergency_keeps_full_context(self):
+        self.server.state_emergency = True
+        status = self.call("agy_workflow_status", project="antigravity")
+        self.assertIn("roleCharter", status["state"])
+        self.assertIn("settings", status["state"])
+        self.assertIs(status["state"]["emergencyStopped"], True)
+
+    def test_send_compact_receipt_does_not_echo_body(self):
+        body = "x" * 1500
+        sent = self.call(
+            "agy_workflow_send", project="antigravity", thread_id="thread-1",
+            message=body, kind="chat", needs_reply=True,
+        )
+        self.assertTrue(sent["ok"])
+        self.assertEqual(sent["messageId"], "msg-sent-1")
+        self.assertEqual(sent["threadId"], "thread-1")
+        self.assertEqual(sent["kind"], "chat")
+        self.assertEqual(sent["budget"]["actual"], 1500)
+        dumped = json.dumps(sent, ensure_ascii=False)
+        self.assertNotIn(body, dumped)
+        self.assertLess(len(dumped), 500)
+        send_record = next(r for r in self.server.records if r["path"] == "/api/messages/send")
+        self.assertEqual(send_record["body"]["body"], body)
 
     def test_status_falls_back_for_older_hub_without_inbox(self):
         self.server.state_include_inbox = False

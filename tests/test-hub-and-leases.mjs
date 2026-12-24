@@ -630,6 +630,17 @@ try {
   assert.ok(slimStatus.json.inbox.every((message) => message.body.length <= 800));
   assert.ok(slimStatus.json.inbox.some((message) => message.body.length >= 240), 'explicit maxBodyChars=800 must not be crushed to tiny text');
   assert.ok(JSON.stringify(slimStatus.json).length <= 5380, `compact status is ${JSON.stringify(slimStatus.json).length} chars`);
+  const savedTasks = store.state.tasks;
+  const savedMessages = store.state.messages;
+  const nowStamp = new Date().toISOString();
+  store.state.tasks = Array.from({ length: 20 }, (_, i) => ({
+    id: `verbose-task-${i}`, threadId, status: 'completed', goal: `g${i}`.repeat(1500), createdAt: nowStamp,
+    result: { summary: `s${i}`.repeat(1500) },
+  }));
+  store.state.messages = Array.from({ length: 20 }, (_, i) => ({
+    id: `verbose-msg-${i}`, threadId, to: 'web', from: 'agy', kind: 'chat', body: `v${i}`.repeat(1500), createdAt: nowStamp, unread: false,
+  }));
+  store.save();
   const verboseStatus = await api('/api/status?verbose=1&view=compact&to=web');
   assert.equal(verboseStatus.status, 200);
   assert.equal('leases' in verboseStatus.json, false);
@@ -637,6 +648,15 @@ try {
   assert.ok(Array.isArray(verboseStatus.json.openWindows));
   assert.equal(typeof verboseStatus.json.presence, 'object');
   assert.ok(verboseStatus.json.threads.every((thread) => typeof thread.roleBrief === 'string'));
+  assert.equal(verboseStatus.json.tasks.length, 15);
+  assert.equal(verboseStatus.json.recentMessages.length, 15);
+  assert.equal(verboseStatus.json.totalTasks, 20);
+  assert.equal(verboseStatus.json.totalMessages, 20);
+  assert.ok(verboseStatus.json.tasks.every((task) => task.goal.length <= 1000));
+  assert.ok(verboseStatus.json.recentMessages.every((message) => message.body.length <= 1000 && message.truncated === true));
+  store.state.tasks = savedTasks;
+  store.state.messages = savedMessages;
+  store.save();
 
   // Explicit threadId/thread_id in compact mode keeps the target thread and matches it.
   const focusedStatus = await api(`/api/status?view=compact&to=web&threadId=${threadId}`);

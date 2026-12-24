@@ -27,6 +27,7 @@ DEFAULT_ROLE_CHARTER = (
     "AGY: frontend UI + heavy debug/tests/restarts; pre-flight veto on patch stacking/dual truth/bloat; fixed lead, dispose polluted/one-shot subagents. "
     "<=500/<=1500; no ping-pong."
 )
+_LAST_STATUS_CHARTER_HASH: Optional[str] = None
 
 
 def _data_dir() -> Path:
@@ -251,7 +252,18 @@ def _send(
         kind=kind or "chat", title=title, body=message, ownedPaths=_paths(owned_paths),
         dedupeKey=dedupe_key, needsReply=needs_reply,
     )
-    return _request("/api/messages/send", method="POST", payload=body)
+    data = _request("/api/messages/send", method="POST", payload=body)
+    sent = data.get("message") if isinstance(data, dict) and isinstance(data.get("message"), dict) else {}
+    return _payload(
+        ok=data.get("ok", True) if isinstance(data, dict) else True,
+        messageId=sent.get("id") or data.get("messageId") if isinstance(data, dict) else None,
+        threadId=sent.get("threadId") or data.get("threadId") if isinstance(data, dict) else thread_id,
+        kind=sent.get("kind") or kind or "chat",
+        deduplicated=bool(data.get("deduplicated")) if isinstance(data, dict) else False,
+        needsReply=sent.get("needsReply", data.get("needsReply")) if isinstance(data, dict) else needs_reply,
+        budget=data.get("budget") if isinstance(data, dict) else None,
+        budgetWarning=data.get("budgetWarning") if isinstance(data, dict) else None,
+    )
 
 
 def _sanitize(value):
@@ -266,7 +278,64 @@ def _sanitize(value):
     return value
 
 
+def _strip_status_empty(value):
+    if isinstance(value, dict):
+        return {
+            key: _strip_status_empty(item)
+            for key, item in value.items()
+            if item not in (None, "", [], {})
+        }
+    if isinstance(value, list):
+        return [_strip_status_empty(item) for item in value]
+    return value
+
+
+def _compact_status_routing(routing):
+    if not isinstance(routing, dict):
+        return routing
+    return _payload(
+        mode=routing.get("mode"),
+        label=routing.get("label"),
+        recommendedAgyModel=routing.get("recommendedAgyModel"),
+    )
+
+
+def _compact_status_thread(thread):
+    if not isinstance(thread, dict):
+        return None
+    return _payload(
+        id=thread.get("id"),
+        threadId=thread.get("threadId") or thread.get("id"),
+        title=thread.get("title"),
+        displayName=thread.get("displayName"),
+        project=thread.get("project"),
+        webChatPath=thread.get("webChatPath"),
+        agyConversationId=thread.get("agyConversationId"),
+        status=thread.get("status"),
+        updatedAt=thread.get("updatedAt"),
+    )
+
+
+def _compact_repeat_status(state):
+    if not isinstance(state, dict):
+        return state
+    matched = state.get("matchedThreadId")
+    threads = state.get("threads") if isinstance(state.get("threads"), list) else []
+    matched_thread = next((item for item in threads if (item.get("threadId") or item.get("id")) == matched), None)
+    if not matched_thread and matched:
+        matched_thread = next((item for item in threads if (item.get("id") or item.get("threadId")) == matched), None)
+    compact = {
+        key: state.get(key)
+        for key in ("ok", "charterHash", "emergencyStopped", "unreadCount", "matchedThreadId", "inbox", "activeLeases")
+        if key in state
+    }
+    compact["routing"] = _compact_status_routing(state.get("routing"))
+    compact["threads"] = [_compact_status_thread(matched_thread)] if matched_thread else []
+    return _strip_status_empty(compact)
+
+
 def _status(ctx, project, thread_id, chat_path, include_inbox, verbose=False):
+    global _LAST_STATUS_CHARTER_HASH
     name, _ = _project(ctx, project)
     thread_id = thread_id.strip() if isinstance(thread_id, str) else ""
     query = {"view": "compact", "to": "web", "limit": 5, "maxBodyChars": 1600}
@@ -276,9 +345,21 @@ def _status(ctx, project, thread_id, chat_path, include_inbox, verbose=False):
         query["webChatPath"] = chat_path
     if verbose:
         query["verbose"] = 1
-    state = _sanitize(_request("/api/status", query=query))
+    raw_state = _sanitize(_request("/api/status", query=query))
+    state = raw_state
+    if not verbose:
+        abnormal = not isinstance(raw_state, dict) or raw_state.get("ok") is False or bool(raw_state.get("error")) or bool(raw_state.get("emergencyStopped"))
+        charter_hash = str(raw_state.get("charterHash") or "") if isinstance(raw_state, dict) else ""
+        signature = charter_hash or (str(raw_state.get("roleCharter") or "") if isinstance(raw_state, dict) else "")
+        changed = _LAST_STATUS_CHARTER_HASH is None or (signature and signature != _LAST_STATUS_CHARTER_HASH)
+        if abnormal or changed:
+            state = raw_state
+            if not abnormal:
+                _LAST_STATUS_CHARTER_HASH = signature
+        else:
+            state = _compact_repeat_status(raw_state)
     result = {"project": name, "state": state}
-    if include_inbox and not (isinstance(state, dict) and "inbox" in state):
+    if include_inbox and not (isinstance(raw_state, dict) and "inbox" in raw_state):
         result["inbox"] = _request(
             "/api/messages/inbox",
             query={"to": "web", "threadId": thread_id, "webChatPath": chat_path, "unreadOnly": "true"},

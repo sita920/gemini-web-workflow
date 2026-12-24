@@ -595,7 +595,7 @@ export function createHubServer(options = {}) {
     return value;
   }
 
-  async function buildStateResponse(url, { compactStatus = false } = {}) {
+  async function buildStateResponse(url, { compactStatus = false, verboseDetail = false } = {}) {
     void maybeSyncAgyReduxQuota(store);
     const requestedWebPath = url.searchParams.get('webChatPath') || '';
     if (requestedWebPath && !geminiWebChatPathError(requestedWebPath)) {
@@ -632,7 +632,8 @@ export function createHubServer(options = {}) {
     await refreshLsConversations(refreshConversations);
     const focusedWindow = await getFocusedWindow(refreshConversations);
     const snapshot = store.snapshot({
-      view: url.searchParams.get('view') || '',
+      view: verboseDetail ? '' : (url.searchParams.get('view') || ''),
+      verbose: verboseDetail,
       to: url.searchParams.get('to') || 'agy',
       threadId: requestedThreadId,
       webChatPath: url.searchParams.get('webChatPath') || undefined,
@@ -700,7 +701,7 @@ export function createHubServer(options = {}) {
 
     if (req.method === 'GET' && pathname === '/api/status') {
       const verbose = ['1', 'true', 'yes'].includes(String(url.searchParams.get('verbose') || '').toLowerCase());
-      json(res, 200, await buildStateResponse(url, { compactStatus: !verbose }));
+      json(res, 200, await buildStateResponse(url, { compactStatus: !verbose, verboseDetail: verbose }));
       return;
     }
 
