@@ -73,17 +73,41 @@ class HubHandler(BaseHTTPRequestHandler):
             payload = {"ok": False, "error": self.server.next_error or "mock error"}
             self._write(self.server.next_status, payload)
             return
-        if parsed.path == "/api/state":
+        if parsed.path in ("/api/state", "/api/status"):
+            requested_thread = (parse_qs(parsed.query).get("threadId") or [""])[0]
+            threads = [
+                {"id": "thread-2", "threadId": "thread-2", "title": "Other"},
+                {"id": "thread-1", "threadId": "thread-1", "title": "Target"},
+            ]
             payload = {
                 "ok": True,
                 "settings": {"autoRelayMaxTurns": 6},
-                "threads": [{"threadId": "thread-1"}],
+                "threads": threads,
+                "matchedThreadId": requested_thread or None,
                 "unreadCount": 1,
                 "csrfToken": "should-never-leak",
                 "lsRegistration": {"token": "also-secret"},
             }
             if self.server.state_include_inbox:
                 payload["inbox"] = [{"id": "msg-1", "kind": "report", "body": "done"}]
+        elif parsed.path == "/api/tasks/dispatch-agy":
+            payload = {
+                "ok": True,
+                "task": {
+                    "id": "task-1", "status": "pending_inbox", "model": "pro",
+                    "goal": "x" * 2000, "constraints": ["c" * 500], "acceptance": ["a" * 500],
+                },
+                "thread": {"id": "thread-1", "title": "t", "webChatPath": "/u/1/app/demo"},
+                "message": {
+                    "id": "msg-9", "body": "x" * 2000,
+                    "payload": {"constraints": ["c" * 500], "acceptance": ["a" * 500]},
+                },
+                "mode": "dedicated_session", "pending": True,
+                "routing": {"mode": "balanced", "label": "均衡", "recommendedAgyModel": "pro"},
+                "contract": {"ok": True, "missing": []},
+                "budget": {"actual": 2000, "overBudget": True, "limit": 1500},
+                "ls": {"ok": False, "error": "offline"},
+            }
         elif parsed.path == "/api/messages/inbox":
             payload = {"ok": True, "items": [{"id": "msg-1", "kind": "report", "body": "done"}]}
         else:
@@ -214,11 +238,11 @@ class BridgePluginTests(unittest.TestCase):
         self.assertEqual(status["state"]["settings"]["autoRelayMaxTurns"], 6)
         self.assertEqual(status["state"]["inbox"][0]["id"], "msg-1")
         self.assertEqual(status["state"]["unreadCount"], 1)
-        self.assertLessEqual(len(status["roleCharter"]), 320)
-        self.assertTrue(status["roleCharter"])
+        self.assertNotIn("roleCharter", status)
+        self.assertNotIn("routing", status)
         self.assertNotIn("csrfToken", json.dumps(status))
         self.assertNotIn("lsRegistration", json.dumps(status))
-        state_records = [r for r in self.server.records if r["path"] == "/api/state"]
+        state_records = [r for r in self.server.records if r["path"] == "/api/status"]
         inbox_records = [r for r in self.server.records if r["path"] == "/api/messages/inbox"]
         self.assertEqual(len(state_records), 1)
         self.assertEqual(inbox_records, [])
@@ -229,13 +253,30 @@ class BridgePluginTests(unittest.TestCase):
         self.assertEqual(query["maxBodyChars"], ["800"])
         self.assertEqual(query["threadId"], ["thread-1"])
         self.assertEqual(query["webChatPath"], ["/u/1/app/demo"])
+        self.assertNotIn("verbose", query)
+
+    def test_status_explicit_thread_id_retains_target_and_matched_thread(self):
+        status = self.call("agy_workflow_status", project="antigravity", thread_id="  thread-1  ")
+        state = status["state"]
+        self.assertEqual(state["matchedThreadId"], "thread-1")
+        self.assertEqual([t.get("threadId") for t in state["threads"]], ["thread-2", "thread-1"])
+        self.assertEqual(state["threads"].count(next(t for t in state["threads"] if t.get("threadId") == "thread-1")), 1)
+        record = [r for r in self.server.records if r["path"] == "/api/status"][-1]
+        self.assertEqual(record["query"]["threadId"], ["thread-1"])
+
+    def test_status_verbose_forwards_flag(self):
+        status = self.call("agy_workflow_status", project="antigravity", verbose=True)
+        self.assertEqual(status["project"], "antigravity")
+        records = [r for r in self.server.records if r["path"] == "/api/status"]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["query"].get("verbose"), ["1"])
 
     def test_status_falls_back_for_older_hub_without_inbox(self):
         self.server.state_include_inbox = False
         status = self.call("agy_workflow_status", project="antigravity", include_inbox=True)
         self.assertEqual(status["state"]["unreadCount"], 1)
         self.assertEqual(status["inbox"]["items"][0]["id"], "msg-1")
-        self.assertEqual(len([r for r in self.server.records if r["path"] == "/api/state"]), 1)
+        self.assertEqual(len([r for r in self.server.records if r["path"] == "/api/status"]), 1)
         self.assertEqual(len([r for r in self.server.records if r["path"] == "/api/messages/inbox"]), 1)
 
     def test_lease_checks_and_claims(self):
@@ -298,6 +339,17 @@ class BridgePluginTests(unittest.TestCase):
             acceptance=["tests pass"], chat_path="/u/1/app/demo", thread_id="thread-1",
         )
         self.assertTrue(dispatch["ok"])
+        self.assertEqual(dispatch["taskId"], "task-1")
+        self.assertEqual(dispatch["threadId"], "thread-1")
+        self.assertEqual(dispatch["mode"], "dedicated_session")
+        self.assertEqual(dispatch["status"], "pending_inbox")
+        self.assertEqual(dispatch["routing"]["mode"], "balanced")
+        dispatch_json = json.dumps(dispatch, ensure_ascii=False)
+        self.assertNotIn("goal", dispatch)
+        self.assertNotIn("constraints", dispatch)
+        self.assertNotIn("acceptance", dispatch)
+        self.assertNotIn("x" * 100, dispatch_json)
+        self.assertLessEqual(len(dispatch_json), 500)
         sent = self.call(
             "agy_workflow_send", project="antigravity", thread_id="thread-1",
             message="Please review", kind="chat", owned_paths=["src/app.py"], needs_reply=False,
@@ -315,7 +367,7 @@ class BridgePluginTests(unittest.TestCase):
     def test_hub_role_charter_takes_precedence(self):
         self.server.role_charter = "Hub-specific charter: Web reviews; AGY executes."
         status = self.call("agy_workflow_status", project="antigravity")
-        self.assertEqual(status["roleCharter"], self.server.role_charter)
+        self.assertEqual(status["state"]["roleCharter"], self.server.role_charter)
         handshake = self.call(
             "agy_workflow_handshake", project="antigravity", proposal="Test charter precedence",
         )

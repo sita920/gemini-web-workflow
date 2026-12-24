@@ -165,6 +165,43 @@ def _handshake(ctx, project, proposal, chat_path, web_scope, agy_scope, thread_i
     )
 
 
+def _dispatch_receipt(data):
+    if not isinstance(data, dict):
+        return data
+    if data.get("ok") is False:
+        return data
+    task = data.get("task") if isinstance(data.get("task"), dict) else {}
+    thread = data.get("thread") if isinstance(data.get("thread"), dict) else {}
+    message = data.get("message") if isinstance(data.get("message"), dict) else {}
+    ls = data.get("ls") if isinstance(data.get("ls"), dict) else {}
+    window = data.get("window") if isinstance(data.get("window"), dict) else {}
+    routing = data.get("routing") if isinstance(data.get("routing"), dict) else {}
+    routing_compact = {
+        key: routing[key]
+        for key in ("mode", "label", "recommendedAgyModel")
+        if routing.get(key) not in (None, "")
+    }
+    return _payload(
+        ok=data.get("ok", True),
+        taskId=task.get("id") or task.get("taskId") or data.get("taskId"),
+        threadId=thread.get("id") or thread.get("threadId") or data.get("threadId"),
+        mode=data.get("mode"),
+        model=task.get("model") or data.get("model"),
+        status=task.get("status") or data.get("status"),
+        pending=data.get("pending"),
+        routing=routing_compact or None,
+        messageId=message.get("id"),
+        autoBoundWebChatPath=data.get("autoBoundWebChatPath"),
+        window={k: window[k] for k in ("ok", "skipped", "reason") if k in window} or None,
+        contract=data.get("contract"),
+        budget=data.get("budget"),
+        ls=ls or None,
+        contractWarning=data.get("contractWarning"),
+        budgetWarning=data.get("budgetWarning"),
+        dispatchError=task.get("dispatchError"),
+    )
+
+
 def _dispatch(ctx, project, title, goal, mode, model, owned_paths, constraints, acceptance, chat_path, thread_id):
     name, root = _project(ctx, project)
     if not isinstance(title, str) or not title.strip():
@@ -176,7 +213,7 @@ def _dispatch(ctx, project, title, goal, mode, model, owned_paths, constraints, 
         title=title, goal=goal, mode=mode or "auto", model=model or "auto",
         ownedPaths=_paths(owned_paths), constraints=constraints, acceptance=acceptance,
     )
-    return _request("/api/tasks/dispatch-agy", method="POST", payload=body)
+    return _dispatch_receipt(_request("/api/tasks/dispatch-agy", method="POST", payload=body))
 
 
 def _send(
@@ -215,17 +252,18 @@ def _sanitize(value):
     return value
 
 
-def _status(ctx, project, thread_id, chat_path, include_inbox):
+def _status(ctx, project, thread_id, chat_path, include_inbox, verbose=False):
     name, _ = _project(ctx, project)
+    thread_id = thread_id.strip() if isinstance(thread_id, str) else ""
     query = {"view": "compact", "to": "web", "limit": 5, "maxBodyChars": 800}
     if thread_id:
         query["threadId"] = thread_id
     if chat_path:
         query["webChatPath"] = chat_path
-    state = _sanitize(_request("/api/state", query=query))
-    result = {"project": name, "state": state, "roleCharter": _role_charter(state)}
-    if isinstance(state, dict) and isinstance(state.get("routing"), dict):
-        result["routing"] = state["routing"]
+    if verbose:
+        query["verbose"] = 1
+    state = _sanitize(_request("/api/status", query=query))
+    result = {"project": name, "state": state}
     if include_inbox and not (isinstance(state, dict) and "inbox" in state):
         result["inbox"] = _request(
             "/api/messages/inbox",
@@ -312,9 +350,9 @@ class AgyWorkflowPlugin:
 
         @mcp.tool()
         def agy_workflow_status(project: str, thread_id: str = "", chat_path: str = "",
-                                include_inbox: bool = True) -> str:
+                                include_inbox: bool = True, verbose: bool = False) -> str:
             """Read Hub state and, optionally, the unread inbox for this thread or Gemini chat."""
-            return _run(lambda: _status(ctx, project, thread_id, chat_path, include_inbox))
+            return _run(lambda: _status(ctx, project, thread_id, chat_path, include_inbox, verbose))
 
         @mcp.tool()
         def agy_workflow_check_lease(project: str, paths: list[str], project_root: str = "") -> str:

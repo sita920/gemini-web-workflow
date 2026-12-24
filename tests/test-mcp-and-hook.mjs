@@ -13,6 +13,7 @@ const PLUGIN_ROOT = resolve(__dirname, '..');
 const TOKEN = 'c'.repeat(64);
 process.env.GEMINI_WEB_WORKFLOW_CDP_PORT = '1';
 const root = mkdtempSync(join(tmpdir(), 'gww-mcp-test-'));
+process.env.GEMINI_WEB_WORKFLOW_CONTROL_DB = join(root, 'no-control.sqlite3');
 const dataDir = join(root, 'data');
 const TEST_CSRF = ['unit', 'test', 'csrf'].join('-');
 process.env.GEMINI_WEB_WORKFLOW_AGY_SNAPSHOT = join(root, 'no-agy-snapshot.json');

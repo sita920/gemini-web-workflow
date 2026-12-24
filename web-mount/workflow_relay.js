@@ -437,9 +437,9 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
   function shouldAutoRelay(message, policy = null) {
     if (!message || typeof message !== "object") return false;
     const kind = String(message.kind || "").toLowerCase();
-    // Task completion reports are AGY's deliverables to Web: always auto-relay even when
-    // needsReply=false (which only tells Web not to bounce a reply back to AGY).
-    if (kind === "task_report") return true;
+    // Terminal task_report (needsReply=false) stays unread for the badge/manual relay
+    // instead of consuming a Gemini Web chat turn automatically.
+    if (kind === "task_report") return message.needsReply !== false;
     return !isNoReply(message, policy);
   }
 
@@ -1341,7 +1341,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         });
         state.thread = thread;
         state.threadId = thread ? threadIdOf(thread) : "";
-        const leases = normalize(snapshot?.leases ?? snapshot?.fileLeases, ["leases", "fileLeases", "items"]);
+        const leases = normalize(snapshot?.activeLeases ?? snapshot?.leases ?? snapshot?.fileLeases, ["activeLeases", "leases", "fileLeases", "items"]);
         state.leases = leases.filter((lease) =>
           lease && lease.active !== false && ["web", "agy"].includes(String(lease.owner || "web").toLowerCase()));
         if (!thread) {

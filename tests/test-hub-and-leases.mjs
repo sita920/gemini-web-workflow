@@ -1,18 +1,20 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHubServer } from '../server/hub-daemon.mjs';
 import { WorkflowStore, normalizePath, normalizeWebChatPath, pathsOverlap, resolveLeasePath, atomicWriteFile } from '../server/store.mjs';
 import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, DEFAULT_WEB_SCOPE, DEFAULT_AGY_SCOPE, inferNeedsReply, buildRoleBrief, buildRelayPolicy, renderReceipt } from '../server/protocol.mjs';
-import { evaluateRouting } from '../server/quota.mjs';
+import { evaluateRouting, readControlMcpUsage, resetControlUsageCache } from '../server/quota.mjs';
 import { normalizeReduxQuota, readAgyReduxQuota, resetAgyQuotaReaderCache, maybeSyncAgyReduxQuota, parseAgyConversationFromUrl, readFocusedAgyWindow, discoverAgyLsSession, openAgyConversationWindow, buildAgyConversationUrl } from '../server/agy-quota-reader.mjs';
 import { createAgyClient } from '../server/agy-client.mjs';
 
 const TOKEN = 'a'.repeat(64);
 process.env.GEMINI_WEB_WORKFLOW_CDP_PORT = '1';
 const root = mkdtempSync(join(tmpdir(), 'gww-hub-test-'));
+process.env.GEMINI_WEB_WORKFLOW_CONTROL_DB = join(root, 'no-control.sqlite3');
 const dataDir = join(root, 'data');
 const bridgeDir = join(root, 'bridge-memory');
 mkdirSync(bridgeDir, { recursive: true });
@@ -149,6 +151,49 @@ assert.doesNotMatch(relWebHeavy.hint, /降档flash/);
 const expiredQuota = { web: { pct5h: 100, pctWeekly: 100, calibratedAt: new Date(quotaNow - 7 * 3600_000).toISOString(), burn5h: [{ at: quotaNow - 6 * 3600_000, delta: 50 }], burnWeekly: [] }, agy: { pct5h: 100, pctWeekly: 100, calibratedAt, burn5h: [], burnWeekly: [] } };
 evaluateRouting({ quotaState: expiredQuota, snapshot: { available: false }, now: quotaNow });
 assert.equal(expiredQuota.web.burn5h.length, 0);
+
+// P1.4: MCP 3h activity + low Web weekly quota must route agy_heavy without breaking priority rules.
+const mcpQuota = {
+  web: { pct5h: 100, pctWeekly: 100, calibratedAt, burn5h: [], burnWeekly: [] },
+  agy: { pct5h: 100, pctWeekly: 100, calibratedAt, burn5h: [], burnWeekly: [] },
+};
+const zeroMcp = { calls3h: 0, estTokens3h: 0, available: true };
+assert.equal(evaluateRouting({ quotaState: mcpQuota, snapshot: { available: false }, now: quotaNow, mcpUsage3h: zeroMcp }).mode, 'balanced');
+assert.equal(evaluateRouting({ quotaState: mcpQuota, snapshot: { available: false }, now: quotaNow, mcpUsage3h: { calls3h: 39, estTokens3h: 79999 } }).mode, 'balanced');
+const callsHeavy = evaluateRouting({ quotaState: mcpQuota, snapshot: { available: false }, now: quotaNow, mcpUsage3h: { calls3h: 40, estTokens3h: 0 } });
+assert.equal(callsHeavy.mode, 'agy_heavy');
+assert.equal(callsHeavy.mcpCalls3h, 40);
+const tokensHeavy = evaluateRouting({ quotaState: mcpQuota, snapshot: { available: false }, now: quotaNow, mcpUsage3h: { calls3h: 0, estTokens3h: 80000 } });
+assert.equal(tokensHeavy.mode, 'agy_heavy');
+assert.equal(tokensHeavy.mcpEstTokens3h, 80000);
+const weeklyLowQuota = {
+  web: { pct5h: 100, pctWeekly: 30, calibratedAt, burn5h: [], burnWeekly: [] },
+  agy: { pct5h: 100, pctWeekly: 40, calibratedAt, burn5h: [], burnWeekly: [] },
+};
+assert.equal(evaluateRouting({ quotaState: weeklyLowQuota, snapshot: { available: false }, now: quotaNow, mcpUsage3h: zeroMcp }).mode, 'agy_heavy');
+const limitedQuota = {
+  ...mcpQuota,
+  agyRateLimitedUntil: new Date(quotaNow + 600000).toISOString(),
+  agy: { ...mcpQuota.agy, rateLimitedUntil: new Date(quotaNow + 600000).toISOString() },
+};
+assert.equal(evaluateRouting({ quotaState: limitedQuota, snapshot: { available: false }, now: quotaNow, mcpUsage3h: { calls3h: 100, estTokens3h: 200000 } }).mode, 'web_heavy');
+const controlDbPath = join(root, 'control-test.sqlite3');
+const controlDb = new DatabaseSync(controlDbPath);
+controlDb.exec('CREATE TABLE activity(seq INTEGER PRIMARY KEY AUTOINCREMENT, created REAL, est_tokens INTEGER)');
+const insertActivity = controlDb.prepare('INSERT INTO activity(created, est_tokens) VALUES (?, ?)');
+const nowSec = Date.now() / 1000;
+insertActivity.run(nowSec - 60, 1200);
+insertActivity.run(nowSec - 3600, 800);
+insertActivity.run(nowSec - 4 * 3600, 9999);
+controlDb.close();
+resetControlUsageCache();
+const controlUsage = readControlMcpUsage({ dbPath: controlDbPath, now: Date.now(), force: true });
+assert.equal(controlUsage.available, true);
+assert.equal(controlUsage.calls3h, 2);
+assert.equal(controlUsage.estTokens3h, 2000);
+const missingUsage = readControlMcpUsage({ dbPath: join(root, 'missing-control.sqlite3'), now: Date.now(), force: true });
+assert.equal(missingUsage.available, false);
+assert.equal(missingUsage.calls3h, 0);
 
 assert.equal(normalizePath('.\\Foo\\Bar\\'), 'foo/bar');
 assert.equal(normalizePath('C:\\Repo\\Src\\'), 'c:/repo/src');
@@ -504,7 +549,8 @@ try {
   assert.equal(afterComplete.json.activeLeases.length, 0);
   assert.equal(afterComplete.json.hubOnline, true);
   assert.ok(afterComplete.json.hubPort > 0);
-  assert.deepEqual(afterComplete.json.leases, afterComplete.json.activeLeases);
+  assert.equal('leases' in afterComplete.json, false, 'duplicate leases field must be removed');
+  assert.ok(Array.isArray(afterComplete.json.activeLeases));
   assert.ok(afterComplete.json.threads.some((thread) => thread.threadId === threadId));
 
   await api('/api/messages/ack', { method: 'POST', body: { messageIds: [], incrementAutoRelayThreadId: threadId } });
@@ -540,6 +586,41 @@ try {
   assert.equal(typeof bigInboxItem.renderedReceipt, 'string');
   assert.ok(bigInboxItem.renderedReceipt.length <= 2400);
   assert.match(bigInboxItem.renderedReceipt, /\[Antigravity 回执\]/);
+
+  // P1.3: /api/status defaults to compact <=1500 chars; verbose=1 restores full fields.
+  const slimStatus = await api('/api/status?view=compact&to=web&limit=5&maxBodyChars=800');
+  assert.equal(slimStatus.status, 200);
+  assert.equal('leases' in slimStatus.json, false);
+  assert.equal('presence' in slimStatus.json, false);
+  assert.equal('openWindows' in slimStatus.json, false);
+  assert.equal('bridgeStatus' in slimStatus.json, false);
+  assert.equal(slimStatus.json.threads.every((thread) => !('roleBrief' in thread)), true);
+  assert.equal(slimStatus.json.inbox.every((message) => !('renderedReceipt' in message)), true);
+  assert.ok(JSON.stringify(slimStatus.json).length <= 1500, `compact status is ${JSON.stringify(slimStatus.json).length} chars`);
+  const verboseStatus = await api('/api/status?verbose=1&view=compact&to=web');
+  assert.equal(verboseStatus.status, 200);
+  assert.equal('leases' in verboseStatus.json, false);
+  assert.equal(typeof verboseStatus.json.bridgeStatus, 'object');
+  assert.ok(Array.isArray(verboseStatus.json.openWindows));
+  assert.equal(typeof verboseStatus.json.presence, 'object');
+  assert.ok(verboseStatus.json.threads.every((thread) => typeof thread.roleBrief === 'string'));
+
+  // Explicit threadId/thread_id in compact mode keeps the target thread and matches it.
+  const focusedStatus = await api(`/api/status?view=compact&to=web&threadId=${threadId}`);
+  assert.equal(focusedStatus.status, 200);
+  assert.equal(focusedStatus.json.matchedThreadId, threadId);
+  assert.ok(focusedStatus.json.threads.some((thread) => thread.id === threadId));
+  assert.equal(focusedStatus.json.threads.filter((thread) => thread.id === threadId).length, 1);
+  assert.ok(JSON.stringify(focusedStatus.json).length <= 1500);
+  const focusedAlias = await api(`/api/status?view=compact&to=web&thread_id=${threadId}`);
+  assert.equal(focusedAlias.status, 200);
+  assert.equal(focusedAlias.json.matchedThreadId, threadId);
+  assert.ok(focusedAlias.json.threads.some((thread) => thread.id === threadId));
+  const focusedStateCompact = await api(`/api/state?view=compact&to=web&threadId=${threadId}`);
+  assert.equal(focusedStateCompact.status, 200);
+  assert.equal(focusedStateCompact.json.matchedThreadId, threadId);
+  assert.ok(focusedStateCompact.json.threads.some((thread) => thread.id === threadId));
+  assert.equal(focusedStateCompact.json.threads.filter((thread) => thread.id === threadId).length, 1);
 
   const quotaInitial = await api('/api/quota');
   assert.equal(quotaInitial.status, 200);

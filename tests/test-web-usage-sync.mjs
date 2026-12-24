@@ -453,8 +453,9 @@ assert.equal(conflictRes.conflictSide, "web");
 assert.equal(conflictRes.existingThreadId, "th-existing");
 
 assert.equal(typeof relayContext.shouldAutoRelay, "function", "shouldAutoRelay must be exposed for tests");
-assert.equal(relayContext.shouldAutoRelay({ kind: "task_report", needsReply: false }), true, "task_report must still auto-relay when needsReply=false");
+assert.equal(relayContext.shouldAutoRelay({ kind: "task_report", needsReply: false }), false, "terminal task_report must stay unread for badge/manual relay");
 assert.equal(relayContext.shouldAutoRelay({ kind: "task_report", needsReply: true }), true);
+assert.equal(relayContext.shouldAutoRelay({ kind: "task_report" }), true);
 assert.equal(relayContext.shouldAutoRelay({ kind: "fyi", needsReply: false }), false);
 assert.equal(relayContext.shouldAutoRelay({ kind: "progress" }), false);
 assert.equal(relayContext.shouldAutoRelay({ kind: "chat", needsReply: false }), false);

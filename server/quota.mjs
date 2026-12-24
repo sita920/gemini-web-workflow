@@ -1,14 +1,83 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+const require = createRequire(import.meta.url);
 const THREE_HOURS_MS = 3 * 3600_000;
 const FIVE_HOURS_MS = 5 * 3600_000;
 const DAY_MS = 24 * 3600_000;
 const WEEK_MS = 7 * DAY_MS;
 const SNAPSHOT_STALE_MS = 10 * 60_000;
+const MCP_CALLS_3H_LIMIT = 40;
+const MCP_EST_TOKENS_3H_LIMIT = 80000;
+const WEB_WEEKLY_LOW_PCT = 30;
+const CONTROL_USAGE_CACHE_MS = 20_000;
 const RATE_LIMIT_RE = /\b429\b|RESOURCE_EXHAUSTED|quota\s*(?:reached|exceeded)|rate[-_\s]?limit/i;
+let controlUsageCache = { key: '', at: 0, value: null };
+
+export function defaultControlDbPath() {
+  const explicit = String(process.env.GEMINI_WEB_WORKFLOW_CONTROL_DB || '').trim();
+  if (explicit) return explicit;
+  const local = process.env.LOCALAPPDATA || join(process.env.USERPROFILE || homedir(), 'AppData', 'Local');
+  return join(local, 'GeminiBridge', 'control.sqlite3');
+}
+
+export function resetControlUsageCache() {
+  controlUsageCache = { key: '', at: 0, value: null };
+}
+
+export function readControlMcpUsage({ dbPath = '', now = Date.now(), cacheMs = CONTROL_USAGE_CACHE_MS, force = false } = {}) {
+  const target = String(dbPath || defaultControlDbPath()).trim();
+  const ttl = Math.max(0, Number(cacheMs) || 0);
+  if (!force && ttl > 0 && controlUsageCache.value && controlUsageCache.key === target
+    && now - controlUsageCache.at >= 0 && now - controlUsageCache.at < ttl) {
+    return { ...controlUsageCache.value };
+  }
+  let value;
+  if (!target || !existsSync(target)) {
+    value = { available: false, reason: 'missing', calls3h: 0, estTokens3h: 0 };
+  } else {
+    let db = null;
+    try {
+      const { DatabaseSync } = require('node:sqlite');
+      db = new DatabaseSync(target, { readOnly: true });
+      const cutoffSec = (now - THREE_HOURS_MS) / 1000;
+      const row = db.prepare(
+        'SELECT COUNT(*) AS calls, COALESCE(SUM(est_tokens), 0) AS tokens FROM activity WHERE created >= ?',
+      ).get(cutoffSec);
+      value = {
+        available: true,
+        calls3h: Math.max(0, Number(row?.calls) || 0),
+        estTokens3h: Math.max(0, Number(row?.tokens) || 0),
+      };
+    } catch (error) {
+      value = {
+        available: false,
+        reason: 'unreadable',
+        error: error instanceof Error ? error.message : String(error),
+        calls3h: 0,
+        estTokens3h: 0,
+      };
+    } finally {
+      try { db?.close?.(); } catch { /* best effort */ }
+    }
+  }
+  controlUsageCache = { key: target, at: now, value };
+  return { ...value };
+}
+
+function normalizeMcpUsage(value) {
+  const calls3h = Math.max(0, Number(value?.calls3h ?? value?.mcpCalls3h ?? 0) || 0);
+  const estTokens3h = Math.max(0, Number(value?.estTokens3h ?? value?.mcpEstTokens3h ?? 0) || 0);
+  return {
+    calls3h,
+    estTokens3h,
+    available: Boolean(value?.available),
+    heavy: calls3h >= MCP_CALLS_3H_LIMIT || estTokens3h >= MCP_EST_TOKENS_3H_LIMIT,
+  };
+}
 
 export function defaultAgySnapshotPath() {
   return join(homedir(), '.gemini', 'antigravity', 'sidecar_data', 'agy-monitor', 'panel', 'data', 'cli-status-snapshot.json');
@@ -149,7 +218,7 @@ function modeHint(mode, recommendedModel = 'pro') {
   }[mode];
 }
 
-function evaluateDualRouting(quotaState, now) {
+function evaluateDualRouting(quotaState, now, usage = null) {
   const quota = quotaState && quotaState.web && quotaState.agy ? quotaState : ensureDualQuota({ ...(quotaState || {}) });
   const web5h = evaluateSideWindow(quota.web, '5h', now);
   const webWeek = evaluateSideWindow(quota.web, 'weekly', now);
@@ -165,10 +234,12 @@ function evaluateDualRouting(quotaState, now) {
   const webSharePct = totalEff > 0 ? Math.round((webEffRaw / totalEff) * 100) : 50;
   const agySharePct = totalEff > 0 ? 100 - webSharePct : 50;
   const agyRateLimited = Boolean(quota.agy.rateLimitedUntil && Date.parse(quota.agy.rateLimitedUntil) > now);
+  const mcpHeavy = Boolean(usage?.heavy);
+  const webWeeklyLow = Number(quota.web?.pctWeekly ?? 100) <= WEB_WEEKLY_LOW_PCT;
   let mode;
   if (webEffRaw <= 15 && agyEffRaw <= 15) mode = 'conserve';
   else if (agyRateLimited || agyEffRaw <= 20 || agyEffRaw + 15 <= webEffRaw) mode = 'web_heavy';
-  else if (webEffRaw <= 20 || webEffRaw + 15 <= agyEffRaw) mode = 'agy_heavy';
+  else if (webEffRaw <= 20 || webEffRaw + 15 <= agyEffRaw || mcpHeavy || webWeeklyLow) mode = 'agy_heavy';
   else mode = 'balanced';
   const recommendedAgyModel = (agyRateLimited || mode === 'conserve' || agyEffRaw < 40) ? 'flash' : 'pro';
   const label = `${modeLabel(mode)} W${Math.round(webEffRaw)}/A${Math.round(agyEffRaw)} (${webSharePct}:${agySharePct})`;
@@ -204,7 +275,7 @@ function evaluateDualRouting(quotaState, now) {
   };
 }
 
-function evaluateLegacyRouting({ quotaState = {}, snapshot = { available: false }, now = Date.now(), thresholds = null } = {}) {
+function evaluateLegacyRouting({ quotaState = {}, snapshot = { available: false }, now = Date.now(), thresholds = null, usage = null, webPctWeekly = 100 } = {}) {
   const web3hLimit = Number(thresholds?.web3hLimit ?? process.env.GEMINI_WEB_WORKFLOW_WEB_3H_THRESHOLD ?? 24) || 24;
   const web24hLimit = Number(thresholds?.web24hLimit ?? process.env.GEMINI_WEB_WORKFLOW_WEB_24H_THRESHOLD ?? 80) || 80;
   const agyHighContextPct = Number(thresholds?.agyHighContextPct ?? 75) || 75;
@@ -216,6 +287,8 @@ function evaluateLegacyRouting({ quotaState = {}, snapshot = { available: false 
   const webBurn3h = stamps.filter((ts) => ts >= now - THREE_HOURS_MS).length;
   const webBurn24h = stamps.length;
   const webHeavyBurn = webBurn3h >= web3hLimit || webBurn24h >= web24hLimit;
+  const mcpHeavy = Boolean(usage?.heavy);
+  const webWeeklyLow = Number(webPctWeekly) <= WEB_WEEKLY_LOW_PCT;
   let mode = 'balanced';
   let label = '均衡';
   let hint = '能力驱动默认分工：Web主力开发(留10%冗余)，AGY专攻排障/构建/并行/受限目录';
@@ -224,22 +297,34 @@ function evaluateLegacyRouting({ quotaState = {}, snapshot = { available: false 
     mode = 'conserve'; label = '双端省流'; hint = 'AGY限流且Web高强度消耗：仅处理P0阻塞，合并批处理，AGY优先降档flash/dsh'; recommendedAgyModel = 'flash';
   } else if (agyRateLimited || agyBusy) {
     mode = 'web_heavy'; label = 'Web主力'; hint = agyRateLimited ? 'AGY近期触发限流：Web主动承接更多顺手编码与重构，AGY仅做构建/受限目录并降档flash' : 'AGY高并发/高异常负载：Web优先承接顺手开发，减少AGY队列积压'; recommendedAgyModel = 'flash';
-  } else if (webHeavyBurn && (!snapshot?.available || (!agyHighContext && (Number(snapshot.runningCount) || 0) === 0))) {
-    mode = 'agy_heavy'; label = 'AGY分担'; hint = 'Web近3h高强度消耗且AGY空闲：Web单轮打包指令省轮次，可批处理编码/单测分摊给AGY'; recommendedAgyModel = 'pro';
+  } else if (mcpHeavy || webWeeklyLow || (webHeavyBurn && (!snapshot?.available || (!agyHighContext && (Number(snapshot.runningCount) || 0) === 0)))) {
+    mode = 'agy_heavy'; label = 'AGY分担'; hint = mcpHeavy ? '近3h MCP调用/令牌消耗偏高：AGY分担重活与批处理，Web专注决策与终审' : 'Web近3h高强度消耗且AGY空闲：Web单轮打包指令省轮次，可批处理编码/单测分摊给AGY'; recommendedAgyModel = 'pro';
   }
   return { mode, label, hint, recommendedAgyModel, agyRateLimited, agyBusy, agyHighContext, webBurn3h, webBurn24h, webHeavyBurn };
 }
 
-export function evaluateRouting({ quotaState = {}, snapshot = { available: false }, now = Date.now(), thresholds = null } = {}) {
-  const dual = evaluateDualRouting(quotaState, now);
-  const legacy = evaluateLegacyRouting({ quotaState, snapshot, now, thresholds });
+export function evaluateRouting({
+  quotaState = {},
+  snapshot = { available: false },
+  now = Date.now(),
+  thresholds = null,
+  mcpUsage3h = undefined,
+  controlDbPath = '',
+} = {}) {
+  const usageRaw = mcpUsage3h === undefined || mcpUsage3h === null
+    ? readControlMcpUsage({ dbPath: controlDbPath, now })
+    : mcpUsage3h;
+  const usage = normalizeMcpUsage(usageRaw);
+  const q = quotaState && typeof quotaState === 'object' ? quotaState : {};
+  const webPctWeekly = Number(q.web?.pctWeekly ?? 100);
+  const dual = evaluateDualRouting(quotaState, now, usage);
+  const legacy = evaluateLegacyRouting({ quotaState, snapshot, now, thresholds, usage, webPctWeekly });
   const agyHighContextPct = Number(thresholds?.agyHighContextPct ?? 75) || 75;
   const highContextWarning = Boolean(snapshot?.available)
     && snapshot.usedPct !== null
     && Number(snapshot.usedPct) >= agyHighContextPct
     ? `当前AGY窗口上下文已达${snapshot.usedPct}%，重型任务建议新开dedicated_session或先/compact`
     : '';
-  const q = quotaState && typeof quotaState === 'object' ? quotaState : {};
   const dualSignals = Boolean(q.web && q.agy) && (
     Boolean(q.web.calibratedAt || q.agy.calibratedAt)
     || (Array.isArray(q.web.burn5h) && q.web.burn5h.length > 0)
@@ -264,6 +349,10 @@ export function evaluateRouting({ quotaState = {}, snapshot = { available: false
     highContextWarning,
     webSharePct: dual.webSharePct,
     agySharePct: dual.agySharePct,
+    mcpCalls3h: usage.calls3h,
+    mcpEstTokens3h: usage.estTokens3h,
+    mcpHeavy: usage.heavy,
+    mcpUsageAvailable: usage.available,
     agy: {
       ...dual.agy,
       rateLimited: agyRateLimited,

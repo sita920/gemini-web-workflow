@@ -146,7 +146,12 @@ function buildAgyPrompt({ task, thread, routing }) {
 }
 
 export function createHubServer(options = {}) {
-  const store = options.store || new WorkflowStore({ dataDir: options.dataDir, pluginRoot: options.pluginRoot });
+  const store = options.store || new WorkflowStore({
+    dataDir: options.dataDir,
+    pluginRoot: options.pluginRoot,
+    controlDbPath: options.controlDbPath,
+    mcpUsage3h: options.mcpUsage3h,
+  });
   let persistedToken = '';
   try {
     const rtPath = join(resolveDataDir(options.dataDir), 'hub-runtime.json');
@@ -590,6 +595,65 @@ export function createHubServer(options = {}) {
     return value;
   }
 
+  async function buildStateResponse(url, { compactStatus = false } = {}) {
+    void maybeSyncAgyReduxQuota(store);
+    const requestedWebPath = url.searchParams.get('webChatPath') || '';
+    if (requestedWebPath && !geminiWebChatPathError(requestedWebPath)) {
+      const normalized = normalizeWebChatPath(requestedWebPath);
+      if (normalized) upsertWebPresence(normalized, url.searchParams.get('webChatTitle') || '');
+    }
+    const requestedConversationId = String(url.searchParams.get('agyConversationId') || '').trim();
+    if (requestedConversationId) {
+      upsertAgyPresence(
+        requestedConversationId,
+        url.searchParams.get('agyTitle') || '',
+        url.searchParams.get('agyProject') || '',
+        Date.now(),
+        { source: 'panel' },
+      );
+    }
+    const refreshConversations = ['1', 'true', 'yes'].includes(String(url.searchParams.get('refreshConversations') || '').toLowerCase());
+    const requestedThreadId = String(
+      url.searchParams.get('threadId') || url.searchParams.get('thread_id') || '',
+    ).trim() || undefined;
+    if (compactStatus) {
+      const snapshot = store.snapshot({
+        view: 'compact',
+        compactStatus: true,
+        to: url.searchParams.get('to') || 'agy',
+        threadId: requestedThreadId,
+        webChatPath: url.searchParams.get('webChatPath') || undefined,
+        limit: url.searchParams.get('limit') || undefined,
+        maxBodyChars: url.searchParams.get('maxBodyChars') || undefined,
+      });
+      return { ok: true, ...snapshot };
+    }
+    await refreshLsConversations(refreshConversations);
+    const focusedWindow = await getFocusedWindow(refreshConversations);
+    const snapshot = store.snapshot({
+      view: url.searchParams.get('view') || '',
+      to: url.searchParams.get('to') || 'agy',
+      threadId: requestedThreadId,
+      webChatPath: url.searchParams.get('webChatPath') || undefined,
+      limit: url.searchParams.get('limit') || undefined,
+      maxBodyChars: url.searchParams.get('maxBodyChars') || undefined,
+    });
+    snapshot.bridgeStatus = await bridgeStatus();
+    snapshot.hubOnline = true;
+    snapshot.hubPort = server.address()?.port || 0;
+    snapshot.currentConversationId = null;
+    const registration = store.getLsRegistration();
+    snapshot.lastHookConversationId = String(registration?.conversationId || '').trim() || null;
+    snapshot.activeHookAt = registration?.updatedAt || null;
+    snapshot.focusedConversationId = focusedWindow.focusedConversationId || null;
+    snapshot.panelConversationId = focusedWindow.panelConversationId || null;
+    snapshot.cdpWindowCount = Number(focusedWindow.windowCount) || 0;
+    snapshot.openWindows = focusedWindow.windows;
+    snapshot.presence = buildPresenceSnapshot(focusedWindow);
+    snapshot.pendingPairs = getPendingPairsSnapshot();
+    return { ok: true, ...snapshot };
+  }
+
   async function handle(req, res) {
     const origin = String(req.headers.origin || '');
     if (!validHost(req.headers.host)) {
@@ -628,47 +692,13 @@ export function createHubServer(options = {}) {
     }
 
     if (req.method === 'GET' && pathname === '/api/state') {
-      void maybeSyncAgyReduxQuota(store);
-      const requestedWebPath = url.searchParams.get('webChatPath') || '';
-      if (requestedWebPath && !geminiWebChatPathError(requestedWebPath)) {
-        const normalized = normalizeWebChatPath(requestedWebPath);
-        if (normalized) upsertWebPresence(normalized, url.searchParams.get('webChatTitle') || '');
-      }
-      const requestedConversationId = String(url.searchParams.get('agyConversationId') || '').trim();
-      if (requestedConversationId) {
-        upsertAgyPresence(
-          requestedConversationId,
-          url.searchParams.get('agyTitle') || '',
-          url.searchParams.get('agyProject') || '',
-          Date.now(),
-          { source: 'panel' },
-        );
-      }
-      const refreshConversations = ['1', 'true', 'yes'].includes(String(url.searchParams.get('refreshConversations') || '').toLowerCase());
-      await refreshLsConversations(refreshConversations);
-      const focusedWindow = await getFocusedWindow(refreshConversations);
-      const snapshot = store.snapshot({
-        view: url.searchParams.get('view') || '',
-        to: url.searchParams.get('to') || 'agy',
-        threadId: url.searchParams.get('threadId') || undefined,
-        webChatPath: url.searchParams.get('webChatPath') || undefined,
-        limit: url.searchParams.get('limit') || undefined,
-        maxBodyChars: url.searchParams.get('maxBodyChars') || undefined,
-      });
-      snapshot.bridgeStatus = await bridgeStatus();
-      snapshot.hubOnline = true;
-      snapshot.hubPort = server.address()?.port || req.socket.localPort || 0;
-      snapshot.currentConversationId = null;
-      const registration = store.getLsRegistration();
-      snapshot.lastHookConversationId = String(registration?.conversationId || '').trim() || null;
-      snapshot.activeHookAt = registration?.updatedAt || null;
-      snapshot.focusedConversationId = focusedWindow.focusedConversationId || null;
-      snapshot.panelConversationId = focusedWindow.panelConversationId || null;
-      snapshot.cdpWindowCount = Number(focusedWindow.windowCount) || 0;
-      snapshot.openWindows = focusedWindow.windows;
-      snapshot.presence = buildPresenceSnapshot(focusedWindow);
-      snapshot.pendingPairs = getPendingPairsSnapshot();
-      json(res, 200, { ok: true, ...snapshot });
+      json(res, 200, await buildStateResponse(url));
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/status') {
+      const verbose = ['1', 'true', 'yes'].includes(String(url.searchParams.get('verbose') || '').toLowerCase());
+      json(res, 200, await buildStateResponse(url, { compactStatus: !verbose }));
       return;
     }
 
@@ -1442,6 +1472,11 @@ export function createHubServer(options = {}) {
         message,
         mode: resolvedMode,
         pending,
+        routing: {
+          mode: routing.mode,
+          label: routing.label,
+          recommendedAgyModel: routing.recommendedAgyModel,
+        },
         autoBoundWebChatPath: Boolean(autoWebChatPath),
         window: windowResult,
         contract,

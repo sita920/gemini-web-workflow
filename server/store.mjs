@@ -228,6 +228,125 @@ export function publicThread(thread) {
   };
 }
 
+const COMPACT_STATUS_MAX_CHARS = 1380;
+
+function compactStatusThread(thread) {
+  if (!thread) return null;
+  return {
+    id: thread.id,
+    threadId: thread.id,
+    title: cleanThreadTitle(thread.title),
+    project: thread.project,
+    webChatPath: thread.webChatPath,
+    agyConversationId: thread.agyConversationId,
+    status: thread.status,
+    updatedAt: thread.updatedAt,
+  };
+}
+
+function prioritizeStatusThreads(threads = [], matchedThreadId = null) {
+  const ordered = [];
+  const seen = new Set();
+  const push = (thread) => {
+    if (!thread || !thread.id || seen.has(thread.id)) return;
+    seen.add(thread.id);
+    ordered.push(thread);
+  };
+  if (matchedThreadId) push(threads.find((thread) => thread.id === matchedThreadId));
+  for (const thread of threads) push(thread);
+  return ordered;
+}
+
+function compactStatusLease(lease) {
+  const paths = Array.isArray(lease?.paths) ? lease.paths.map(String) : [];
+  return {
+    leaseId: lease?.leaseId || lease?.id || '',
+    owner: lease?.owner || 'web',
+    threadId: lease?.threadId || '',
+    pathCount: paths.length,
+    paths: paths.slice(0, 1).map((p) => (p.length > 80 ? `${p.slice(0, 79)}…` : p)),
+    expiresAt: lease?.expiresAt || null,
+  };
+}
+
+function compactStatusRouting(routing) {
+  if (!routing || typeof routing !== 'object') return null;
+  return {
+    mode: routing.mode,
+    label: routing.label,
+    hint: routing.hint,
+    recommendedAgyModel: routing.recommendedAgyModel,
+    highContextWarning: routing.highContextWarning,
+    webSharePct: routing.webSharePct,
+    agySharePct: routing.agySharePct,
+    mcpCalls3h: routing.mcpCalls3h,
+    mcpEstTokens3h: routing.mcpEstTokens3h,
+  };
+}
+
+function fitCompactStatus(status, maxChars = COMPACT_STATUS_MAX_CHARS) {
+  const size = () => JSON.stringify(status).length;
+  if (size() <= maxChars) return status;
+  const truncateBodies = (limit) => {
+    for (const message of status.inbox || []) {
+      const body = String(message.body ?? '');
+      if (body.length > limit) {
+        message.body = body.slice(0, limit);
+        message.truncated = true;
+      }
+    }
+  };
+  for (const limit of [200, 120, 60, 30]) {
+    truncateBodies(limit);
+    if (size() <= maxChars) return status;
+  }
+  for (const keep of [3, 2, 1]) {
+    if ((status.inbox || []).length > keep) {
+      status.inbox = status.inbox.slice(-keep);
+      if (size() <= maxChars) return status;
+    }
+  }
+  if (Array.isArray(status.threads) && status.threads.length > 1) {
+    const matched = status.matchedThreadId || null;
+    status.threads = [...status.threads].sort((a, b) => {
+      if (matched) {
+        if (a.id === matched && b.id !== matched) return -1;
+        if (b.id === matched && a.id !== matched) return 1;
+      }
+      return (Date.parse(b.updatedAt || 0) || 0) - (Date.parse(a.updatedAt || 0) || 0);
+    });
+    for (const keep of [3, 2, 1]) {
+      status.threads = status.threads.slice(0, keep);
+      if (size() <= maxChars) return status;
+    }
+  }
+  for (const lease of status.activeLeases || []) delete lease.paths;
+  if (size() <= maxChars) return status;
+  for (const keep of [2, 1, 0]) {
+    if ((status.activeLeases || []).length > keep) {
+      status.activeLeases = status.activeLeases.slice(0, keep);
+      if (size() <= maxChars) return status;
+    }
+  }
+  if (status.routing) {
+    delete status.routing.hint;
+    if (size() <= maxChars) return status;
+    delete status.routing.highContextWarning;
+    if (size() <= maxChars) return status;
+  }
+  for (const key of ['settings', 'roleCharter', 'charterHash', 'lsConnected']) {
+    if (key in status) {
+      delete status[key];
+      if (size() <= maxChars) return status;
+    }
+  }
+  if (status.routing) {
+    delete status.routing;
+    if (size() <= maxChars) return status;
+  }
+  return status;
+}
+
 function bindingConflictError(conflict) {
   const error = new Error(`Binding conflict: ${conflict.existingThreadTitle || conflict.existingThreadId} is already linked`);
   error.status = 409;
@@ -244,6 +363,8 @@ export class WorkflowStore {
     this.bridgeMemoryDir = options.bridgeMemoryDir || process.env.GEMINI_WEB_WORKFLOW_BRIDGE_MEMORY_DIR || DEFAULT_BRIDGE_MEMORY_DIR;
     this.agySnapshotPath = options.agySnapshotPath || '';
     this.routingThresholds = options.routingThresholds || null;
+    this.controlDbPath = options.controlDbPath || '';
+    this.mcpUsage3h = options.mcpUsage3h ?? null;
     this.state = this.load();
   }
 
@@ -1186,11 +1307,14 @@ export class WorkflowStore {
     const before = JSON.stringify(this.state.quota.agy);
     applyAgySnapshotCost(this.state.quota, snapshot, now);
     if (JSON.stringify(this.state.quota.agy) !== before) this.save();
+    const injectedUsage = typeof this.mcpUsage3h === 'function' ? this.mcpUsage3h(now) : this.mcpUsage3h;
     return evaluateRouting({
       quotaState: this.state.quota,
       snapshot,
       now,
       thresholds: this.routingThresholds,
+      ...(injectedUsage !== null && injectedUsage !== undefined ? { mcpUsage3h: injectedUsage } : {}),
+      ...(this.controlDbPath ? { controlDbPath: this.controlDbPath } : {}),
     });
   }
 
@@ -1218,7 +1342,71 @@ export class WorkflowStore {
     return this.getRouting(now);
   }
 
+  compactStatusSnapshot(options = {}) {
+    const activeLeases = this.activeLeases();
+    const routing = this.getRouting();
+    const to = options.to || 'agy';
+    const hasWebFilter = typeof options.webChatPath === 'string' && options.webChatPath.trim() !== '';
+    const explicitThreadId = String(options.threadId || options.thread_id || '').trim();
+    let matchedThreadId = null;
+    let isolatedThreadId = explicitThreadId || options.threadId;
+    if (explicitThreadId) {
+      matchedThreadId = this.state.threads.find((thread) => thread.id === explicitThreadId)?.id || null;
+    } else if (to === 'web' && hasWebFilter) {
+      const matches = this.getThreads({ webChatPath: options.webChatPath });
+      matchedThreadId = matches[0]?.id || null;
+      isolatedThreadId = matchedThreadId || '__web_path_no_match__';
+    }
+    const limit = Math.max(1, Math.min(50, Number(options.limit) || 5));
+    const maxBodyChars = Math.max(0, Math.min(MAX_MESSAGE_BODY_CHARS, Number(options.maxBodyChars) || 800));
+    const page = this.getInboxPage({
+      to,
+      threadId: isolatedThreadId,
+      webChatPath: options.webChatPath,
+      unreadOnly: true,
+      limit,
+    });
+    const bodyLimit = Math.min(maxBodyChars || 240, 240);
+    const inbox = page.messages.map((message) => {
+      const bodyLength = String(message.body || '').length;
+      const truncated = bodyLimit > 0 && bodyLength > bodyLimit;
+      return {
+        id: message.id,
+        threadId: message.threadId,
+        from: message.from,
+        to: message.to,
+        kind: message.kind,
+        title: message.title,
+        body: truncated ? message.body.slice(0, bodyLimit) : message.body,
+        truncated,
+        bodyLength,
+        needsReply: message.needsReply,
+        unread: message.unread,
+        createdAt: message.createdAt,
+      };
+    });
+    const status = {
+      settings: clone(this.state.settings),
+      emergencyStopped: Boolean(this.state.settings.emergencyStopped),
+      hubOnline: true,
+      roleCharter: DEFAULT_ROLE_CHARTER,
+      charterHash: CHARTER_HASH,
+      routing: compactStatusRouting(routing),
+      lsConnected: Boolean(this.state.lsRegistration?.lsAddress),
+      threads: prioritizeStatusThreads(
+        this.state.threads.map(compactStatusThread).filter(Boolean),
+        matchedThreadId,
+      ),
+      activeLeases: activeLeases.map(compactStatusLease),
+      matchedThreadId,
+      unreadCount: page.total,
+      inbox,
+    };
+    return fitCompactStatus(status);
+  }
+
   snapshot(options = {}) {
+    if (options.compactStatus) return this.compactStatusSnapshot(options);
     const activeLeases = this.activeLeases();
     const routing = this.getRouting();
     const relayPolicy = buildRelayPolicy(routing);
@@ -1244,14 +1432,16 @@ export class WorkflowStore {
       lsRegistration: registration,
       threads: options.view === 'compact' ? this.state.threads.map((thread) => this.compactThread(thread)) : this.state.threads.map(publicThread),
       activeLeases,
-      leases: activeLeases,
     };
     if (options.view === 'compact') {
       const to = options.to || 'agy';
       const hasWebFilter = typeof options.webChatPath === 'string' && options.webChatPath.trim() !== '';
+      const explicitThreadId = String(options.threadId || options.thread_id || '').trim();
       let matchedThreadId = null;
-      let isolatedThreadId = options.threadId;
-      if (to === 'web' && hasWebFilter && !options.threadId) {
+      let isolatedThreadId = explicitThreadId || options.threadId;
+      if (explicitThreadId) {
+        matchedThreadId = this.state.threads.find((thread) => thread.id === explicitThreadId)?.id || null;
+      } else if (to === 'web' && hasWebFilter) {
         const matches = this.getThreads({ webChatPath: options.webChatPath });
         matchedThreadId = matches[0]?.id || null;
         // A non-matching web path must never fall back to all (or empty-path)
@@ -1259,6 +1449,7 @@ export class WorkflowStore {
         isolatedThreadId = matchedThreadId || '__web_path_no_match__';
       }
       result.matchedThreadId = matchedThreadId;
+      result.threads = prioritizeStatusThreads(result.threads, matchedThreadId);
       const inboxFilter = {
         to,
         threadId: isolatedThreadId,
