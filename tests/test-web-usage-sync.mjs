@@ -514,8 +514,16 @@ const firstTurn = relayContext.prependWebFirstTurnHeader("帮我排查一个构�
   alreadyBriefed: false,
 });
 assert.equal(firstTurn.injected, true);
-assert.equal(firstTurn.text, "[AGY已联·th:th-live-1 Web自评90%能力内(留10%余量)自闭环；前端视觉/改建调/重回归/重启派AGY，查路由调agy_workflow_status]\n帮我排查一个构建问题");
-assert.ok(firstTurn.header.length <= 100, "first-turn header must stay compact");
+assert.equal(firstTurn.text, "[AGY已联·th:th-live-1 Web自评90%能力内(留10%余量)自闭环；前端视觉/改建调/重回归/重启派AGY，查路由调agy_workflow_status；切新窗续聊必调agy_workflow_send(kind=\"web_rollover\")传交接摘要，勿只贴文本]\n帮我排查一个构建问题");
+assert.ok(firstTurn.header.includes('kind="web_rollover"'), "first-turn header must teach web_rollover tool usage");
+assert.ok(firstTurn.header.length <= 150, "first-turn header must stay compact");
+const badgeBlockStart = relaySource.indexOf("const suggestRollover = Boolean(");
+const badgeBlockEnd = relaySource.indexOf("const slotLabel", badgeBlockStart);
+const badgeBlock = relaySource.slice(badgeBlockStart, badgeBlockEnd);
+assert.ok(badgeBlockStart >= 0 && badgeBlockEnd > badgeBlockStart);
+assert.ok(badgeBlock.includes("state.inbox.length === 0"));
+assert.ok(badgeBlock.includes("state.contextMetrics?.longContext"));
+assert.ok(badgeBlock.includes("💡 建议切窗"), "collapsed capsule must show rollover suggestion badge for long context with zero unread");
 const secondTurn = relayContext.prependWebFirstTurnHeader("继续下一个任务", {
   thread: pairedActive,
   alreadyBriefed: true,
@@ -610,6 +618,13 @@ assert.equal(relayContext.isConcreteGeminiChatPath("/"), false);
 assert.equal(relayContext.isConcreteGeminiChatPath("/app/abc123"), true);
 assert.equal(relayContext.isConcreteGeminiChatPath("/u/1/app/63567e32cdc501b1"), true);
 assert.equal(relayContext.isConcreteGeminiChatPath("/u/0/gem/coding/xyz99"), true);
+const rolloverDirective = relayContext.buildWebRolloverDirective({ threadId: "th-9" });
+assert.ok(rolloverDirective.includes('thread_id="th-9"'));
+assert.ok(rolloverDirective.includes('kind="web_rollover"'));
+assert.equal(relayContext.ROLLOVER_INTENT_RE.test("切新窗续聊"), true);
+assert.equal(relayContext.ROLLOVER_INTENT_RE.test("换新对话"), true);
+assert.equal(relayContext.ROLLOVER_INTENT_RE.test("帮我查日志"), false);
+assert.ok(relaySource.includes('data-action="rollover-ask"'), "one-click rollover-ask action must exist in relay");
 assert.equal(relayContext.extractRolloverTokenFromHash("#wf_rollover=0123456789abcdef"), "0123456789abcdef");
 assert.equal(relayContext.extractRolloverTokenFromHash("#other=1"), "");
 const belowContext = relayContext.estimateWebContextMetrics({ turns: 10, chars: 12000 });

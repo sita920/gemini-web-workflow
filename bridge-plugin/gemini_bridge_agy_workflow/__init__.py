@@ -357,7 +357,7 @@ class AgyWorkflowPlugin:
                               needs_reply: Optional[bool] = None,
                               title: str = "",
                               dedupe_key: str = "") -> str:
-            """Send a workflow message; normal replies <=500 chars, review <=1500; set needs_reply=False for terminal/no-reply notices. Use kind="web_rollover" for in-tab rollover with a self-written handoff summary."""
+            """Send a workflow message (<=500 chars, reports <=1500). For rollover/switch to a new chat (切新窗/换新对话续聊), MUST call kind="web_rollover" with a concise handoff summary; never only paste a handoff document."""
             return _run(lambda: _send(
                 ctx, project, thread_id, message, kind, owned_paths, needs_reply, title, dedupe_key,
             ))

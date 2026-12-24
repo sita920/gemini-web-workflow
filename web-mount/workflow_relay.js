@@ -24,6 +24,13 @@ const ROLLOVER_MIN_IDLE_MS = 1200;
 const CONCRETE_GEMINI_CHAT_RE = /^\/(?:u\/\d+\/)?(?:app|gem\/[^/]+)\/[a-zA-Z0-9_-]+$/;
 const LONG_CONTEXT_TURNS_THRESHOLD = 24;
 const LONG_CONTEXT_CHARS_THRESHOLD = 45000;
+const ROLLOVER_INTENT_RE = /切新窗|换新窗|开新窗|换新对话|切到新对话|原地切窗|\brollover\b/i;
+
+function buildWebRolloverDirective(thread) {
+  const tid = String(thread?.threadId || thread?.id || "").trim();
+  if (!tid) return "";
+  return `[工作流切窗指令：请整理精简交接摘要并立即调用 agy_workflow_send(thread_id="${tid}", kind="web_rollover", message="<交接摘要>")，切勿只贴交接文档；调用后简短回复即可，扩展会自动原地切新对话并换绑原 AGY 窗口]`;
+}
 const EN_MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
 
 function normalizePath(value) {
@@ -840,6 +847,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
           <div class="thread" id="thread">尚未握手</div>
           <div class="rollover-banner" id="rollover-banner"></div>
           <div class="bound-actions" id="bound-actions">
+            <button data-action="rollover-ask" id="btn-rollover-ask">🔄 切新窗</button>
             <button data-action="rename-toggle">✏️ 改名</button>
             <button data-action="unlink-web">解绑此页</button>
             <button class="danger" data-action="delete-toggle">🗑️ 删除</button>
@@ -1417,7 +1425,15 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
           $("badge").textContent = "待切新窗…";
         }
       } else {
-        $("badge").textContent = hasThread ? `${state.inbox.length} 未读` : agyPair ? "⚡ AGY 等待配对" : "未绑定";
+        const suggestRollover = Boolean(
+          hasThread
+          && state.inbox.length === 0
+          && String(state.thread?.agyConversationId || "").trim()
+          && state.contextMetrics?.longContext,
+        );
+        $("badge").textContent = hasThread
+          ? (suggestRollover ? "💡 建议切窗" : `${state.inbox.length} 未读`)
+          : agyPair ? "⚡ AGY 等待配对" : "未绑定";
       }
       const slotLabel = !isActiveSlot(state.thread)
         ? "[已完成]"
@@ -1429,6 +1445,16 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       bindBox.style.display = state.connected && !hasThread ? "flex" : "none";
       const boundActions = $("bound-actions");
       boundActions.style.display = hasThread ? "flex" : "none";
+      const askRolloverBtn = $("btn-rollover-ask");
+      if (askRolloverBtn) {
+        const canAskRollover = Boolean(
+          hasThread
+          && String(state.thread?.agyConversationId || "").trim()
+          && !state.activeRolloverForPath
+          && !state.matchedRollover,
+        );
+        askRolloverBtn.style.display = canAskRollover ? "" : "none";
+      }
       const rolloverBanner = $("rollover-banner");
       if (rolloverBanner) {
         const pendingForCurrent = Boolean(
@@ -1479,7 +1505,8 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         } else if (hasThread && String(state.thread?.agyConversationId || "").trim() && state.contextMetrics?.longContext) {
           rolloverBanner.className = "rollover-banner warn";
           rolloverBanner.style.display = "flex";
-          rolloverBanner.innerHTML = `<span>💡 ${esc(state.contextMetrics.hint)}</span>`;
+          rolloverBanner.innerHTML = `<span>💡 ${esc(state.contextMetrics.hint)}</span>
+            <div class="actions"><button class="primary" data-action="rollover-ask">🔄 让 AI 写摘要并切新窗</button></div>`;
         } else if (!isConcreteGeminiChatPath(location.pathname) && state.pendingRolloverThreadIds.length > 0) {
           rolloverBanner.className = "rollover-banner warn";
           rolloverBanner.style.display = "flex";
@@ -1828,6 +1855,39 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
           queueMicrotask(() => { void poll(); });
         }
       }
+    }
+
+    async function askAiToRollover() {
+      if (!state.connected || !state.thread || !state.threadId) {
+        state.error = "当前页面尚未绑定工作流线程，无法发起切新窗。";
+        render();
+        return false;
+      }
+      if (!String(state.thread.agyConversationId || "").trim()) {
+        state.error = "当前线程尚未关联 AGY 对话，无法切窗换绑。";
+        render();
+        return false;
+      }
+      const directive = buildWebRolloverDirective(state.thread);
+      const prompt = `${directive}\n请整理当前对话的精简交接摘要并执行原地切新窗续聊。`;
+      await tryActivateGeminiBridgeConnector(400);
+      if (!appendComposerText(prompt)) {
+        state.error = "未找到 Gemini 输入框，请确认页面已加载。";
+        render();
+        return false;
+      }
+      state.error = "";
+      render();
+      injectingFirstTurn = true;
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      const sent = clickSend() || pressEnterSend();
+      setTimeout(() => { injectingFirstTurn = false; }, 120);
+      if (!sent) {
+        state.error = "已填入切窗指令，但未找到发送按钮；请手动点击发送。";
+        render();
+        return false;
+      }
+      return true;
     }
 
     async function cancelRollover() {
@@ -2339,6 +2399,9 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         state.deleting = false;
         render();
       }
+      if (action === "rollover-ask") {
+        void askAiToRollover();
+      }
       if (action === "rollover-now" && state.activeRolloverForPath) {
         void executeInTabRollover(state.activeRolloverForPath);
       }
@@ -2404,6 +2467,28 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       if (!composer) return false;
       const raw = composerText(composer);
       if (!raw.trim()) return false;
+      const wantsRollover = ROLLOVER_INTENT_RE.test(raw) && !raw.includes("[工作流切窗指令");
+      if (wantsRollover) {
+        const directive = buildWebRolloverDirective(state.thread);
+        if (directive && insertComposer(`${directive}\n${raw}`)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          injectingFirstTurn = true;
+          const retryRolloverSend = (attempt) => {
+            if (clickSend()) {
+              injectingFirstTurn = false;
+              return;
+            }
+            if (attempt < 2) {
+              setTimeout(() => retryRolloverSend(attempt + 1), 120);
+              return;
+            }
+            injectingFirstTurn = false;
+          };
+          setTimeout(() => retryRolloverSend(0), 60);
+          return true;
+        }
+      }
       const now = Date.now();
       const key = briefKey();
       const entry = state.briefedMap[key];
@@ -2506,7 +2591,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     const tid = String(thread.threadId || thread.id || "").trim();
     const agyId = String(thread.agyConversationId || "").trim();
     if (!tid || !agyId) return "";
-    return `[AGY已联·th:${tid} Web自评90%能力内(留10%余量)自闭环；前端视觉/改建调/重回归/重启派AGY，查路由调agy_workflow_status]`;
+    return `[AGY已联·th:${tid} Web自评90%能力内(留10%余量)自闭环；前端视觉/改建调/重回归/重启派AGY，查路由调agy_workflow_status；切新窗续聊必调agy_workflow_send(kind="web_rollover")传交接摘要，勿只贴文本]`;
   }
 
   function prependWebFirstTurnHeader(rawText, { thread, relayPolicy, alreadyBriefed = false } = {}) {
@@ -2535,6 +2620,8 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
   globalThis.findComposer = findComposer;
   globalThis.insertComposer = insertComposer;
   globalThis.composerText = composerText;
+  globalThis.ROLLOVER_INTENT_RE = ROLLOVER_INTENT_RE;
+  globalThis.buildWebRolloverDirective = buildWebRolloverDirective;
   globalThis.isConcreteGeminiChatPath = isConcreteGeminiChatPath;
   globalThis.extractRolloverTokenFromHash = extractRolloverTokenFromHash;
   globalThis.estimateWebContextMetrics = estimateWebContextMetrics;
