@@ -636,14 +636,143 @@ const gateBase = {
   emergencyStopped: false,
   alreadyNavigatingId: "",
 };
+assert.equal(relayContext.ROLLOVER_MIN_IDLE_MS, 1200);
 assert.equal(relayContext.shouldTriggerInTabRollover({ ...gateBase, idle: false }), false);
-assert.equal(relayContext.shouldTriggerInTabRollover({ ...gateBase, idleElapsedMs: 2499 }), false);
+assert.equal(relayContext.shouldTriggerInTabRollover({ ...gateBase, idleElapsedMs: relayContext.ROLLOVER_MIN_IDLE_MS - 1 }), false);
+assert.equal(relayContext.shouldTriggerInTabRollover({ ...gateBase, idleElapsedMs: relayContext.ROLLOVER_MIN_IDLE_MS }), true);
 assert.equal(relayContext.shouldTriggerInTabRollover({ ...gateBase, emergencyStopped: true }), false);
 assert.equal(relayContext.shouldTriggerInTabRollover({ ...gateBase, alreadyNavigatingId: rolloverGate.id }), false);
 assert.equal(relayContext.shouldTriggerInTabRollover({ ...gateBase, currentPath: "/u/1/app/other" }), false);
 assert.equal(relayContext.shouldTriggerInTabRollover(gateBase), true);
+assert.equal(relayContext.shouldTriggerInTabRollover({
+  ...gateBase,
+  currentPath: "/U/1/App/ABC",
+  rollover: { ...rolloverGate, fromWebChatPath: "/u/1/app/abc" },
+}), true, "rollover path matching must be case-insensitive");
 assert.equal(relayContext.shouldTriggerInTabRollover({ ...gateBase, rollover: { ...rolloverGate, status: "sending" } }), false);
 assert.equal(bridgeSource.includes("tabs.create"), false, "in-tab rollover must never create tabs");
+
+/* ------------------------------------- native SPA new-chat + composer tests */
+relayContext.document.hidden = false;
+const newChatClick = { count: 0 };
+const newChatNode = ({
+  label = "New chat", disabled = false, hidden = false, internal = false, width = 40, height = 40,
+  testId = null, href = "",
+} = {}) => ({
+  disabled,
+  offsetParent: { id: "visible" },
+  click() { newChatClick.count += 1; },
+  getAttribute(name) {
+    if (name === "aria-label") return label;
+    if (name === "aria-hidden") return hidden ? "true" : null;
+    if (name === "aria-disabled") return disabled ? "true" : null;
+    if (name === "data-test-id") return testId;
+    if (name === "href") return href;
+    return null;
+  },
+  closest(selector) {
+    if (hidden && /hidden/.test(selector)) return {};
+    if (internal && /data-gemini-(?:bridge|workflow)-host/.test(selector)) return {};
+    return null;
+  },
+  getBoundingClientRect() { return { width, height }; },
+});
+const nativeNewChat = newChatNode({ label: "New chat" });
+const newChatDoc = {
+  querySelectorAll() {
+    return [
+      newChatNode({ label: "New chat disabled", disabled: true }),
+      newChatNode({ label: "New chat hidden", hidden: true }),
+      newChatNode({ label: "New chat internal", internal: true }),
+      nativeNewChat,
+    ];
+  },
+};
+assert.equal(relayContext.findNewChatButton(newChatDoc), nativeNewChat);
+relayContext.findNewChatButton(newChatDoc).click();
+assert.equal(newChatClick.count, 1);
+assert.equal(relayContext.findNewChatButton({ querySelectorAll: () => [] }), null);
+const sparkleButton = newChatNode({
+  label: "Gemini – 发起新对话", testId: "side-nav-sparkle-button", href: "/",
+});
+const rootHomeLink = newChatNode({ label: "Home", href: "/" });
+const spaNewChatLink = newChatNode({ label: "发起新对话", href: "/app" });
+const selectorDoc = { querySelectorAll: () => [sparkleButton, rootHomeLink, spaNewChatLink] };
+assert.equal(relayContext.findNewChatButton(selectorDoc), spaNewChatLink, "must skip side-nav-sparkle-button and href=/ and select /app SPA link");
+assert.equal(relayContext.findNewChatButton({ querySelectorAll: () => [sparkleButton, rootHomeLink] }), null);
+
+const exactBrief = "[AGY切窗续聊·th:th-roll]\n继续处理剩余任务";
+assert.equal(relayContext.composerContainsText(exactBrief, exactBrief), true);
+assert.equal(relayContext.composerContainsText(`@Gemini Bridge\n${exactBrief}`, exactBrief), true);
+assert.equal(relayContext.composerContainsText("   ", exactBrief), false);
+assert.equal(relayContext.composerContainsText("完全无关的草稿内容", exactBrief), false);
+assert.equal(relayContext.composerContainsText("", exactBrief), false);
+
+const navigateStart = relaySource.indexOf("async function navigateToNewChatInPlace");
+const navigateEnd = relaySource.indexOf("async function executeInTabRollover", navigateStart);
+const navigateBody = relaySource.slice(navigateStart, navigateEnd);
+assert.ok(navigateStart >= 0 && navigateEnd > navigateStart);
+assert.ok(navigateBody.indexOf("findNewChatButton") >= 0);
+assert.ok(navigateBody.indexOf("findNewChatButton") < navigateBody.indexOf("window.location.assign"), "SPA New Chat button must be tried before hard navigation");
+const phase2Start = relaySource.indexOf("// Phase 2:");
+const phase3Start = relaySource.indexOf("// Phase 3:", phase2Start);
+const phase2Body = relaySource.slice(phase2Start, phase3Start);
+assert.ok(phase2Body.indexOf("clickSend()") >= 0);
+assert.ok(phase2Body.indexOf("clickSend()") < phase2Body.indexOf("rollover_mark_sent"), "clickSend must precede mark-sent");
+assert.ok(phase2Body.indexOf("pressEnterSend()") >= 0);
+assert.ok(phase2Body.indexOf("pressEnterSend()") < phase2Body.indexOf("rollover_mark_sent"), "pressEnterSend fallback must precede mark-sent");
+assert.ok(relaySource.includes("rollover-retry-send"), "retry-send fallback action must exist");
+
+/* ------------------------------------------------ inspectGeminiIdle tests */
+relayContext.document.hidden = false;
+const idleNode = ({
+  label = "", busy = null, disabled = false, width = 32, height = 32, text = "", inComposer = false,
+} = {}) => ({
+  disabled,
+  textContent: text,
+  offsetParent: { id: "visible" },
+  getAttribute(name) {
+    if (name === "aria-label") return label;
+    if (name === "aria-busy") return busy;
+    if (name === "aria-disabled") return disabled ? "true" : null;
+    return null;
+  },
+  closest(selector) {
+    if (inComposer && /input-container|input-area|input-buttons|send-button/.test(selector)) return {};
+    return null;
+  },
+  getBoundingClientRect() { return { width, height }; },
+});
+const idleDoc = ({ buttons = [], responses = [] } = {}) => ({
+  querySelectorAll(selector) {
+    return selector.startsWith("model-response") ? responses : buttons;
+  },
+});
+const unrelatedButtons = [
+  idleNode({ label: "Stop listening" }),
+  idleNode({ label: "停止朗读" }),
+  idleNode({ label: "Stop recording" }),
+  idleNode({ label: "Stop response", disabled: true }),
+  idleNode({ label: "Stop response", width: 0, height: 0 }),
+];
+const unrelatedIdle = relayContext.inspectGeminiIdle(idleDoc({ buttons: unrelatedButtons }));
+assert.equal(unrelatedIdle.idle, true, "unrelated or invisible Stop buttons must not mark busy");
+assert.equal(unrelatedIdle.reason, "");
+const genStopEn = relayContext.inspectGeminiIdle(idleDoc({ buttons: [idleNode({ label: "Stop response" })] }));
+assert.equal(genStopEn.idle, false);
+assert.ok(genStopEn.reason.length > 0);
+const genStopZh = relayContext.inspectGeminiIdle(idleDoc({ buttons: [idleNode({ label: "停止生成" })] }));
+assert.equal(genStopZh.idle, false);
+assert.ok(genStopZh.reason.length > 0);
+const staleBusy = relayContext.inspectGeminiIdle(idleDoc({
+  responses: [idleNode({ busy: "true", width: 400, height: 120 }), idleNode({ busy: null, width: 400, height: 120 })],
+}));
+assert.equal(staleBusy.idle, true, "stale earlier aria-busy response must be ignored when latest is settled");
+const latestBusy = relayContext.inspectGeminiIdle(idleDoc({
+  responses: [idleNode({ busy: null, width: 400, height: 120 }), idleNode({ busy: "true", width: 400, height: 120 })],
+}));
+assert.equal(latestBusy.idle, false);
+assert.ok(latestBusy.reason.length > 0);
 
 /* ------------------------------------------- MV3 rollover bridge flow */
 const tabMessages = [];
@@ -715,5 +844,27 @@ const stateAfterCancel = await invoke(
   { frameId: 0, url: "https://gemini.google.com/u/1/app/rollover-new", tab: { id: 7002, url: "https://gemini.google.com/u/1/app/rollover-new" } },
 );
 assert.equal(stateAfterCancel.data.tabRolloverToken, undefined);
+
+/* ------------------------------------------------ strict-mode regression */
+const strictContext = {
+  location: { pathname: "/u/1/app/abc123", hash: "" },
+  document: { readyState: "loading", hidden: false, addEventListener() {}, title: "Gemini", querySelectorAll: () => [] },
+  sessionStorage: { getItem: () => null, setItem() {} },
+  console,
+  setTimeout,
+  clearTimeout,
+  URL,
+  URLSearchParams,
+};
+vm.createContext(strictContext);
+vm.runInContext(`"use strict";\n${relaySource}`, strictContext);
+assert.equal(strictContext.isConcreteGeminiChatPath("/u/1/app/abc123"), true);
+assert.equal(strictContext.isConcreteGeminiChatPath("/u/1/app"), false);
+assert.equal(strictContext.shouldTriggerInTabRollover({
+  rollover: { id: "strict-roll", token: "0123456789abcdef", status: "pending_navigate", fromWebChatPath: "/u/1/app/abc123" },
+  currentPath: "/u/1/app/abc123",
+  idle: true,
+  idleElapsedMs: strictContext.ROLLOVER_MIN_IDLE_MS,
+}), true);
 
 console.log("✔ test-web-usage-sync: all assertions passed");

@@ -20,10 +20,19 @@ const USAGE_BREAK_RE = /额外用量|額外用量|用量设置|用量設定|升�
 const USAGE_CONTEXT_NOISE_RE = /\b\d+(?:\.\d+)?\s*[kKmM]\s*[·•|/]\s*\d{1,3}(?:\.\d+)?\s*%/;
 const USAGE_SYNC_COOLDOWN_MS = 60000;
 const ROLLOVER_STORAGE_KEY = "gemini-web-workflow-rollover-v1";
+const ROLLOVER_MIN_IDLE_MS = 1200;
 const CONCRETE_GEMINI_CHAT_RE = /^\/(?:u\/\d+\/)?(?:app|gem\/[^/]+)\/[a-zA-Z0-9_-]+$/;
 const LONG_CONTEXT_TURNS_THRESHOLD = 24;
 const LONG_CONTEXT_CHARS_THRESHOLD = 45000;
 const EN_MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+
+function normalizePath(value) {
+  try {
+    return new URL(String(value || ""), location.origin).pathname.replace(/\/+$/, "") || "/";
+  } catch {
+    return String(value || "").replace(/\/+$/, "");
+  }
+}
 
 function isConcreteGeminiChatPath(rawPath) {
   const clean = normalizePath(rawPath);
@@ -46,12 +55,15 @@ function estimateWebContextMetrics({ turns = 0, chars = 0 } = {}) {
   return { turns: safeTurns, chars: safeChars, longContext, hint };
 }
 
+const NON_GENERATING_STOP_RE = /listen|read|speak|audio|voice|mic|record|dictat|live|video|share|朗读|播放|语音|录音|麦克风|听写/i;
+const GENERATING_STOP_RE = /stop\s*(?:generat|respons|answer|stream)|停止(?:生成|回复|回答)/i;
+
 function shouldTriggerInTabRollover({
   rollover,
   currentPath = "",
   idle = false,
   idleElapsedMs = 0,
-  minIdleMs = 2500,
+  minIdleMs = ROLLOVER_MIN_IDLE_MS,
   emergencyStopped = false,
   alreadyNavigatingId = "",
 } = {}) {
@@ -60,8 +72,8 @@ function shouldTriggerInTabRollover({
   if (!rollover.token || !rollover.id) return false;
   if (alreadyNavigatingId && alreadyNavigatingId === rollover.id) return false;
   if (idleElapsedMs < minIdleMs) return false;
-  const fromPath = normalizePath(rollover.fromWebChatPath || "");
-  const cur = normalizePath(currentPath);
+  const fromPath = normalizePath(rollover.fromWebChatPath || "").toLowerCase();
+  const cur = normalizePath(currentPath).toLowerCase();
   return Boolean(fromPath && cur && fromPath === cur);
 }
 
@@ -283,11 +295,52 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     return rect.width > 0 && rect.height > 0;
   }
 
+  function isGeneratingNodeVisible(element) {
+    if (!element || typeof element.getAttribute !== "function") return false;
+    if (element.disabled) return false;
+    if (String(element.getAttribute("aria-disabled") || "").toLowerCase() === "true") return false;
+    if (typeof element.closest === "function" && element.closest('[hidden],[aria-hidden="true"],.ng-hide')) return false;
+    if (typeof getComputedStyle === "function") {
+      const style = getComputedStyle(element);
+      if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
+      if (document.hidden && (style.width === "0px" || style.height === "0px")) return false;
+    }
+    if (typeof element.getBoundingClientRect === "function") {
+      const rect = element.getBoundingClientRect();
+      if (!document.hidden) return rect.width >= 8 && rect.height >= 8;
+      if (rect.width === 0 && rect.height === 0 && element.offsetParent === null) return false;
+    }
+    return true;
+  }
+
+  function inspectGeminiIdle(doc = document) {
+    if (!doc || typeof doc.querySelectorAll !== "function") return { idle: true, reason: "" };
+    const stopButtons = [...doc.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"]')];
+    for (const btn of stopButtons) {
+      if (!isGeneratingNodeVisible(btn)) continue;
+      const label = String(btn.getAttribute("aria-label") || btn.textContent || "").trim();
+      if (NON_GENERATING_STOP_RE.test(label)) continue;
+      const inComposer = typeof btn.closest === "function" && Boolean(
+        btn.closest("input-container, .input-area, .input-area-container, .text-input-field, [class*='input-buttons'], [class*='send-button']"),
+      );
+      if (GENERATING_STOP_RE.test(label) || inComposer) {
+        return { idle: false, reason: "等待 Gemini 完成本轮回复（生成中）" };
+      }
+    }
+    const responses = [...doc.querySelectorAll("model-response")];
+    const latestResponse = responses.length ? responses[responses.length - 1] : null;
+    if (
+      latestResponse
+      && String(latestResponse.getAttribute("aria-busy") || "").toLowerCase() === "true"
+      && isGeneratingNodeVisible(latestResponse)
+    ) {
+      return { idle: false, reason: "等待 Gemini 完成本轮回复（响应输出中）" };
+    }
+    return { idle: true, reason: "" };
+  }
+
   function isGeminiIdle() {
-    const stop = [...document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"]')]
-      .some(visible);
-    const busy = [...document.querySelectorAll('model-response[aria-busy="true"]')].some(visible);
-    return !stop && !busy;
+    return inspectGeminiIdle(document).idle;
   }
 
   function findComposer() {
@@ -318,6 +371,15 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     const a = normalizeComposerCompare(left);
     const b = normalizeComposerCompare(right);
     return Boolean(a && b && a === b);
+  }
+
+  function composerContainsText(haystack, needle) {
+    const a = normalizeComposerCompare(haystack);
+    const b = normalizeComposerCompare(needle);
+    if (!a || !b) return false;
+    if (a === b || a.includes(b)) return true;
+    const probe = b.slice(0, Math.min(32, b.length));
+    return probe.length >= 8 && a.includes(probe);
   }
 
   function nudgeComposer(composer, text = "") {
@@ -417,9 +479,44 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         else p.appendChild(document.createElement("br"));
         composer.appendChild(p);
       }
-      nudgeComposer(composer, payload);
     }
+    nudgeComposer(composer, payload);
     return true;
+  }
+
+  function findNewChatButton(doc = document) {
+    if (!doc || typeof doc.querySelectorAll !== "function") return null;
+    const selectors = [
+      'a[aria-label="发起新对话"]',
+      'a[aria-label="New chat" i]',
+      'button[aria-label="发起新对话"]',
+      'button[aria-label="New chat" i]',
+      'a[href="/app"]',
+      'a[href^="/u/"][href$="/app"]',
+      '[data-test-id="new-chat-button"] a',
+      '[data-test-id="new-chat-button"] button',
+      '[data-test-id="new-chat-button"]',
+      'a[aria-label*="新对话"]',
+      'button[aria-label*="新对话"]',
+      'a[aria-label*="新對話"]',
+      'button[aria-label*="新對話"]',
+      'a[aria-label*="New chat" i]',
+      'button[aria-label*="New chat" i]',
+    ];
+    for (const selector of selectors) {
+      for (const el of doc.querySelectorAll(selector)) {
+        if (!el || typeof el.click !== "function") continue;
+        if (el.getAttribute?.("data-test-id") === "side-nav-sparkle-button") continue;
+        const href = String(el.getAttribute?.("href") || "").trim();
+        if (href === "/") continue;
+        if (el.disabled || String(el.getAttribute?.("aria-disabled") || "").toLowerCase() === "true") continue;
+        if (typeof el.closest === "function" && el.closest(`[data-gemini-bridge-host], [data-gemini-workflow-host], #${HOST_ID}`)) continue;
+        if (typeof Element !== "undefined" && el instanceof Element && !visible(el)) continue;
+        if (!(typeof Element !== "undefined" && el instanceof Element) && !isGeneratingNodeVisible(el)) continue;
+        return el;
+      }
+    }
+    return null;
   }
 
   function findBridgeActivateButton() {
@@ -469,6 +566,8 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
 
   function sendButton() {
     const selectors = [
+      '[data-test-id="send-button-container"] button',
+      "gem-icon-button.send-button button",
       'button[aria-label*="Send" i]',
       'button[aria-label*="发送"]',
       'button[aria-label*="傳送"]',
@@ -619,14 +718,6 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
   function toMs(value) {
     if (typeof value === "number") return value;
     return Date.parse(String(value || "")) || 0;
-  }
-
-  function normalizePath(value) {
-    try {
-      return new URL(String(value || ""), location.origin).pathname.replace(/\/+$/, "") || "/";
-    } catch {
-      return String(value || "").replace(/\/+$/, "");
-    }
   }
 
   function isActiveSlot(thread) {
@@ -823,6 +914,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       pendingAutoSend: null,
       autoSending: false,
       polling: false,
+      repollRequested: false,
       relayPolicy: null,
       routing: null,
       webMountHash: "",
@@ -835,8 +927,10 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       activeRolloverForPath: null,
       pendingRolloverThreadIds: [],
       rolloverIdleSince: 0,
+      rolloverIdleReason: "",
       rolloverNavigatingId: "",
       rolloverSendingId: "",
+      rolloverSendFailedId: "",
       rolloverSentIds: new Set(),
       rolloverCompleting: false,
       lastContextCheckAt: 0,
@@ -1300,7 +1394,31 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       $("label").textContent = hasThread
         ? `Workflow · ${displayName}`
         : state.connected ? "Workflow · 未绑定此页" : "Antigravity Workflow";
-      $("badge").textContent = hasThread ? `${state.inbox.length} 未读` : agyPair ? "⚡ AGY 等待配对" : "未绑定";
+      if (state.matchedRollover) {
+        const alreadySent = Boolean(state.matchedRollover.sentAt || state.rolloverSentIds.has(state.matchedRollover.id));
+        if (state.rolloverSendFailedId === state.matchedRollover.id) {
+          $("badge").textContent = "切窗待发送";
+        } else if (state.rolloverCompleting) {
+          $("badge").textContent = "自动换绑中…";
+        } else if (alreadySent) {
+          $("badge").textContent = "等新网址换绑…";
+        } else {
+          $("badge").textContent = "自动发交接…";
+        }
+      } else if (state.activeRolloverForPath) {
+        if (state.rolloverNavigatingId === state.activeRolloverForPath.id) {
+          $("badge").textContent = "切窗跳转中…";
+        } else if (state.rolloverIdleReason) {
+          $("badge").textContent = "等回复完切窗";
+        } else if (state.rolloverIdleSince) {
+          const left = Math.max(0, Math.ceil((ROLLOVER_MIN_IDLE_MS - (Date.now() - state.rolloverIdleSince)) / 1000));
+          $("badge").textContent = left > 0 ? `切窗 ${left}s` : "切窗就绪";
+        } else {
+          $("badge").textContent = "待切新窗…";
+        }
+      } else {
+        $("badge").textContent = hasThread ? `${state.inbox.length} 未读` : agyPair ? "⚡ AGY 等待配对" : "未绑定";
+      }
       const slotLabel = !isActiveSlot(state.thread)
         ? "[已完成]"
         : state.thread?.agyConversationId ? "AGY已联" : "待AGY联通";
@@ -1319,19 +1437,53 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         );
         if (state.matchedRollover) {
           const targetName = String(state.matchedRollover.title || state.matchedRollover.project || "原 AGY 对话");
-          rolloverBanner.className = "rollover-banner";
+          const sendFailed = state.rolloverSendFailedId === state.matchedRollover.id;
+          const alreadySent = Boolean(state.matchedRollover.sentAt || state.rolloverSentIds.has(state.matchedRollover.id));
+          let statusText = `🔄 正在新对话中填入并发送交接摘要（目标：${targetName}）…`;
+          if (state.rolloverCompleting) {
+            statusText = `🔄 新对话路径已生成，正在自动换绑回「${targetName}」…`;
+          } else if (sendFailed) {
+            statusText = `⚠️ 交接摘要未自动触发发送（目标：${targetName}），可点「重试发送」或手动发送后自动换绑`;
+          } else if (alreadySent) {
+            statusText = `🔄 交接摘要已发送，等待新对话路径生成后自动换绑回「${targetName}」…`;
+          }
+          rolloverBanner.className = sendFailed ? "rollover-banner warn" : "rollover-banner";
           rolloverBanner.style.display = "flex";
-          rolloverBanner.innerHTML = `<span>🔄 正在原地切新窗并自动交接（目标：${esc(targetName)}），发送完成后自动联通原 AGY 窗口…</span>
-            <div class="actions"><button data-action="rollover-cancel">取消切窗</button></div>`;
+          rolloverBanner.innerHTML = `<span>${esc(statusText)}</span>
+            <div class="actions">
+              ${sendFailed ? '<button class="primary" data-action="rollover-retry-send">重试发送</button>' : ""}
+              <button data-action="rollover-cancel">取消切窗</button>
+            </div>`;
         } else if (pendingForCurrent) {
+          const pending = state.activeRolloverForPath;
+          let statusLine = "🔄 网页端 AI 已发起原地切新窗，等待当前页空闲后自动跳转…";
+          if (pending && state.rolloverNavigatingId === pending.id) {
+            statusLine = "🔄 正在原地切换至新对话…";
+          } else if (state.settings.emergencyStopped) {
+            statusLine = "⚠️ 熔断已开启，自动切窗已暂停（可点「立即切窗」手动继续）";
+          } else if (pending && state.rolloverIdleReason) {
+            statusLine = `⏳ 切窗等待中：${state.rolloverIdleReason}`;
+          } else if (pending && state.rolloverIdleSince) {
+            const left = Math.max(0, Math.ceil((ROLLOVER_MIN_IDLE_MS - (Date.now() - state.rolloverIdleSince)) / 1000));
+            statusLine = left > 0
+              ? `🔄 切新窗倒计时 ${left}s 后自动原地切换…`
+              : "🔄 空闲确认完成，正在触发原地切新窗…";
+          }
           rolloverBanner.className = "rollover-banner warn";
           rolloverBanner.style.display = "flex";
-          rolloverBanner.innerHTML = `<span>🔄 网页端 AI 已发起原地切新窗，等待本轮回复结束后自动跳转新对话…</span>
-            <div class="actions"><button data-action="rollover-cancel">取消切窗</button></div>`;
+          rolloverBanner.innerHTML = `<span>${esc(statusLine)}</span>
+            <div class="actions">
+              ${pending ? '<button class="primary" data-action="rollover-now">立即切窗</button>' : ""}
+              <button data-action="rollover-cancel">取消</button>
+            </div>`;
         } else if (hasThread && String(state.thread?.agyConversationId || "").trim() && state.contextMetrics?.longContext) {
           rolloverBanner.className = "rollover-banner warn";
           rolloverBanner.style.display = "flex";
           rolloverBanner.innerHTML = `<span>💡 ${esc(state.contextMetrics.hint)}</span>`;
+        } else if (!isConcreteGeminiChatPath(location.pathname) && state.pendingRolloverThreadIds.length > 0) {
+          rolloverBanner.className = "rollover-banner warn";
+          rolloverBanner.style.display = "flex";
+          rolloverBanner.innerHTML = `<span>ℹ️ 检测到其他标签页有待切窗任务；请在原对话标签页等待自动切换或点「立即切窗」，勿在无关新标签页手动开启。</span>`;
         } else {
           rolloverBanner.style.display = "none";
           rolloverBanner.innerHTML = "";
@@ -1487,8 +1639,39 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     }
 
     function resetForPathChange() {
+      const prevPath = state.lastPath;
       const currentPath = normalizePath(location.pathname);
-      if (currentPath === state.lastPath) return false;
+      if (currentPath === prevPath) return false;
+      // If the user manually clicked "New chat" in the same tab while a rollover was pending on prevPath,
+      // promote it into matchedRollover so Phase 2 (auto-send) and Phase 3 (auto-rebind) still run seamlessly.
+      const pending = state.activeRolloverForPath;
+      if (
+        pending
+        && pending.token
+        && !state.matchedRollover
+        && !isConcreteGeminiChatPath(currentPath)
+        && normalizePath(pending.fromWebChatPath || "").toLowerCase() === prevPath.toLowerCase()
+      ) {
+        state.matchedRollover = { ...pending };
+        state.activeRolloverForPath = null;
+        state.rolloverNavigatingId = "";
+        state.rolloverIdleSince = 0;
+        state.rolloverIdleReason = "";
+        state.rolloverSendFailedId = "";
+        saveRolloverState(pending.token, {
+          id: pending.id || "",
+          expiresAt: Date.parse(String(pending.expiresAt || "")) || (Date.now() + 300_000),
+          sent: false,
+        });
+        runtimeSend({
+          channel: WORKFLOW_CHANNEL,
+          op: "rollover_prepare_tab",
+          token: pending.token,
+          threadId: pending.threadId,
+          fromWebChatPath: pending.fromWebChatPath || prevPath,
+          expiresAt: pending.expiresAt,
+        }).catch(() => { /* sessionStorage already holds the rollover token */ });
+      }
       state.lastPath = currentPath;
       state.thread = null;
       state.threadId = "";
@@ -1506,9 +1689,21 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       return true;
     }
 
+    function requestPoll() {
+      if (state.polling) {
+        state.repollRequested = true;
+        return;
+      }
+      void poll();
+    }
+
     async function poll() {
-      if (state.polling) return;
+      if (state.polling) {
+        state.repollRequested = true;
+        return;
+      }
       state.polling = true;
+      state.repollRequested = false;
       try {
         resetForPathChange();
         const webChatPath = location.pathname || "";
@@ -1551,15 +1746,18 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         const matchedRollover = snapshot?.matchedRollover && typeof snapshot.matchedRollover === "object"
           ? snapshot.matchedRollover
           : null;
-        state.matchedRollover = matchedRollover;
         if (matchedRollover?.token) {
+          state.matchedRollover = matchedRollover;
           saveRolloverState(matchedRollover.token, {
             id: matchedRollover.id || "",
             expiresAt: Date.parse(String(matchedRollover.expiresAt || "")) || (Date.now() + 300_000),
             sent: Boolean(matchedRollover.sentAt),
           });
-        } else if (state.rolloverToken && !stateReply?.tabRolloverToken) {
-          saveRolloverState("");
+        } else if (!state.rolloverSendingId && !state.rolloverCompleting) {
+          state.matchedRollover = null;
+          if (state.rolloverToken && !stateReply?.tabRolloverToken) {
+            saveRolloverState("");
+          }
         }
         state.threads = normalize(snapshot?.threads, ["threads", "activeThreads", "items"]);
         state.presence = snapshot?.presence && typeof snapshot.presence === "object"
@@ -1625,6 +1823,10 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         maybeSyncWebUsage();
         void maybeProcessRollover();
         maybeAutoRelay();
+        if (state.repollRequested) {
+          state.repollRequested = false;
+          queueMicrotask(() => { void poll(); });
+        }
       }
     }
 
@@ -1646,9 +1848,98 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         state.matchedRollover = null;
         state.activeRolloverForPath = null;
         state.rolloverIdleSince = 0;
+        state.rolloverIdleReason = "";
         state.rolloverNavigatingId = "";
         state.rolloverSendingId = "";
+        state.rolloverSendFailedId = "";
+        syncRolloverTicker();
         await poll();
+      }
+    }
+
+    async function navigateToNewChatInPlace(targetUrl) {
+      const newChatBtn = findNewChatButton(document);
+      if (newChatBtn) {
+        try {
+          newChatBtn.click();
+          const deadline = Date.now() + 700;
+          while (Date.now() < deadline) {
+            if (!isConcreteGeminiChatPath(location.pathname)) return "spa";
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
+        } catch { /* fall back to hard navigation */ }
+      }
+      window.location.assign(targetUrl);
+      return "assign";
+    }
+
+    async function executeInTabRollover(pending) {
+      if (!pending || !pending.id || !pending.token) return false;
+      if (state.rolloverNavigatingId === pending.id) return false;
+      const now = Date.now();
+      const currentPath = normalizePath(location.pathname);
+      state.rolloverNavigatingId = pending.id;
+      state.error = "";
+      render();
+      try {
+        const prep = await runtimeSend({
+          channel: WORKFLOW_CHANNEL,
+          op: "rollover_prepare_tab",
+          token: pending.token,
+          threadId: pending.threadId,
+          fromWebChatPath: pending.fromWebChatPath || currentPath,
+          expiresAt: pending.expiresAt,
+        });
+        const targetUrl = String(prep?.url || "").trim();
+        if (!targetUrl) throw new Error("Missing rollover target URL");
+        saveRolloverState(pending.token, {
+          id: pending.id,
+          expiresAt: Date.parse(String(pending.expiresAt || "")) || (now + 300_000),
+          sent: false,
+        });
+        const navMode = await navigateToNewChatInPlace(targetUrl);
+        if (navMode === "spa") {
+          state.activeRolloverForPath = null;
+          state.matchedRollover = { ...pending };
+          state.rolloverNavigatingId = "";
+          state.rolloverIdleSince = 0;
+          state.rolloverIdleReason = "";
+          state.rolloverSendFailedId = "";
+          resetForPathChange();
+          render();
+          syncRolloverTicker();
+          void maybeProcessRollover();
+          requestPoll();
+        }
+        return true;
+      } catch (error) {
+        state.rolloverNavigatingId = "";
+        state.error = `原地切新窗失败：${error?.message || String(error)}`;
+        render();
+        return false;
+      }
+    }
+
+    let rolloverTickTimer = 0;
+    function syncRolloverTicker() {
+      const needPhase1Tick = Boolean(
+        state.activeRolloverForPath
+        && String(state.activeRolloverForPath.status || "") === "pending_navigate"
+        && state.rolloverNavigatingId !== state.activeRolloverForPath.id,
+      );
+      const needPhase23Tick = Boolean(state.matchedRollover && state.rolloverToken);
+      const needTick = needPhase1Tick || needPhase23Tick;
+      if (needTick && !rolloverTickTimer) {
+        rolloverTickTimer = window.setInterval(() => {
+          if (resetForPathChange()) {
+            render();
+            requestPoll();
+          }
+          void maybeProcessRollover();
+        }, 300);
+      } else if (!needTick && rolloverTickTimer) {
+        clearInterval(rolloverTickTimer);
+        rolloverTickTimer = 0;
       }
     }
 
@@ -1658,53 +1949,51 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
 
       // Phase 1: Old chat tab sees pending_navigate rollover initiated by Web AI -> wait idle -> navigate in-place.
       const pending = state.activeRolloverForPath;
+      const staleMatched = Boolean(pending && state.matchedRollover && state.matchedRollover.token !== pending.token);
+      if (staleMatched) {
+        saveRolloverState("");
+        state.matchedRollover = null;
+      }
       if (pending && String(pending.status || "") === "pending_navigate" && !state.matchedRollover) {
-        const idle = isGeminiIdle();
-        if (!idle) {
+        syncRolloverTicker();
+        if (state.settings.emergencyStopped) {
           state.rolloverIdleSince = 0;
+          state.rolloverIdleReason = "熔断已开启";
+          render();
           return;
         }
+        const idleInfo = inspectGeminiIdle(document);
+        if (!idleInfo.idle) {
+          state.rolloverIdleSince = 0;
+          state.rolloverIdleReason = idleInfo.reason || "等待 Gemini 完成回复";
+          render();
+          return;
+        }
+        state.rolloverIdleReason = "";
         if (!state.rolloverIdleSince) {
           state.rolloverIdleSince = now;
+          render();
           return;
         }
         if (!shouldTriggerInTabRollover({
           rollover: pending,
           currentPath,
-          idle,
+          idle: true,
           idleElapsedMs: now - state.rolloverIdleSince,
-          minIdleMs: 2500,
+          minIdleMs: ROLLOVER_MIN_IDLE_MS,
           emergencyStopped: Boolean(state.settings.emergencyStopped),
           alreadyNavigatingId: state.rolloverNavigatingId,
         })) {
+          render();
           return;
         }
-        state.rolloverNavigatingId = pending.id;
-        try {
-          const prep = await runtimeSend({
-            channel: WORKFLOW_CHANNEL,
-            op: "rollover_prepare_tab",
-            token: pending.token,
-            threadId: pending.threadId,
-            fromWebChatPath: pending.fromWebChatPath || currentPath,
-            expiresAt: pending.expiresAt,
-          });
-          const targetUrl = String(prep?.url || "").trim();
-          if (!targetUrl) throw new Error("Missing rollover target URL");
-          saveRolloverState(pending.token, {
-            id: pending.id,
-            expiresAt: Date.parse(String(pending.expiresAt || "")) || (now + 300_000),
-            sent: false,
-          });
-          window.location.assign(targetUrl);
-        } catch (error) {
-          state.rolloverNavigatingId = "";
-          state.error = `原地切新窗失败：${error?.message || String(error)}`;
-          render();
-        }
+        await executeInTabRollover(pending);
+        syncRolloverTicker();
         return;
       }
       state.rolloverIdleSince = 0;
+      state.rolloverIdleReason = "";
+      syncRolloverTicker();
 
       // Phase 2 & 3: New page in the SAME tab carries matchedRollover.
       const rollover = state.matchedRollover;
@@ -1719,45 +2008,88 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
           rollover.sentAt
           || state.rolloverSentIds.has(rollover.id)
           || (saved?.token === token && saved?.sent)
-          || state.rolloverSendingId === rollover.id,
+          || state.rolloverSendingId === rollover.id
+          || state.rolloverSendFailedId === rollover.id,
         );
         if (alreadySent || state.settings.emergencyStopped) return;
         const brief = String(rollover.handoffBrief || "").trim();
         if (!brief) return;
         state.rolloverSendingId = rollover.id;
-        state.rolloverSentIds.add(rollover.id);
-        saveRolloverState(token, {
-          id: rollover.id,
-          expiresAt: Date.parse(String(rollover.expiresAt || "")) || (now + 300_000),
-          sent: true,
-        });
+        state.error = "";
+        render();
         try {
-          const mark = await runtimeSend({
-            channel: WORKFLOW_CHANNEL,
-            op: "rollover_mark_sent",
-            token,
-          });
-          if (mark?.alreadySent) return;
           let composer = findComposer();
-          const waitUntil = Date.now() + 4000;
+          const waitUntil = Date.now() + 10000;
           while (!composer && Date.now() < waitUntil) {
-            await new Promise((resolve) => setTimeout(resolve, 200));
+            if (isConcreteGeminiChatPath(location.pathname) || state.matchedRollover?.token !== token) return;
+            await new Promise((resolve) => setTimeout(resolve, 150));
             composer = findComposer();
           }
           if (!composer) throw new Error("新对话输入框未就绪");
-          await tryActivateGeminiBridgeConnector(1200);
-          if (!appendComposerText(brief)) throw new Error("写入交接摘要失败");
-          await new Promise((resolve) => setTimeout(resolve, 240));
+          if (isConcreteGeminiChatPath(location.pathname) || state.matchedRollover?.token !== token) return;
+          await tryActivateGeminiBridgeConnector(400);
+          composer = findComposer();
+          if (!composer) throw new Error("新对话输入框未就绪");
+          if (!composerContainsText(composerText(composer), brief)) {
+            if (!appendComposerText(brief)) throw new Error("写入交接摘要失败");
+          } else {
+            nudgeComposer(composer, brief);
+          }
+          await new Promise((resolve) => setTimeout(resolve, 180));
+          const filledComposer = findComposer();
+          if (!filledComposer || !composerContainsText(composerText(filledComposer), brief)) {
+            throw new Error("交接摘要未能写入新对话输入框");
+          }
           let sent = false;
-          for (let attempt = 0; attempt < 4; attempt += 1) {
-            if (clickSend()) {
+          for (let attempt = 0; attempt < 8; attempt += 1) {
+            if (isConcreteGeminiChatPath(location.pathname)) {
               sent = true;
               break;
             }
-            await new Promise((resolve) => setTimeout(resolve, 180));
+            const clicked = clickSend();
+            const triggered = clicked || (attempt >= 3 && pressEnterSend());
+            if (triggered) {
+              for (let check = 0; check < 3; check += 1) {
+                await new Promise((resolve) => setTimeout(resolve, 120));
+                const afterComposer = findComposer();
+                const afterText = composerText(afterComposer).trim();
+                const cleared = !afterText || !composerContainsText(afterText, brief);
+                if (cleared || !isGeminiIdle() || isConcreteGeminiChatPath(location.pathname)) {
+                  sent = true;
+                  break;
+                }
+              }
+              if (sent) break;
+              nudgeComposer(findComposer(), brief);
+            } else {
+              if (attempt === 1 || attempt === 3 || attempt === 5) {
+                nudgeComposer(findComposer(), brief);
+              }
+              await new Promise((resolve) => setTimeout(resolve, 220));
+            }
           }
-          if (!sent) throw new Error("已填入交接摘要但未触发发送，请手动点一次发送");
+          if (!sent) {
+            state.rolloverSendFailedId = rollover.id;
+            throw new Error("已填入交接摘要但未触发发送，可点「重试发送」或手动发送（发送后自动换绑）");
+          }
+          // Only mark sent AFTER delivery is confirmed so transient DOM readiness issues never lock out retry.
+          state.rolloverSentIds.add(rollover.id);
+          state.rolloverSendFailedId = "";
+          saveRolloverState(token, {
+            id: rollover.id,
+            expiresAt: Date.parse(String(rollover.expiresAt || "")) || (Date.now() + 300_000),
+            sent: true,
+          });
+          if (state.matchedRollover && state.matchedRollover.id === rollover.id) {
+            state.matchedRollover = { ...state.matchedRollover, sentAt: new Date().toISOString(), status: "sending" };
+          }
+          runtimeSend({
+            channel: WORKFLOW_CHANNEL,
+            op: "rollover_mark_sent",
+            token,
+          }).catch(() => { /* best-effort server stamp; local guard already prevents resend */ });
           state.error = "";
+          syncRolloverTicker();
           render();
         } catch (error) {
           state.error = `自动发送交接摘要异常：${error?.message || String(error)}`;
@@ -1771,6 +2103,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       // Phase 3: Concrete new chat path assigned -> auto-complete and rebind original AGY conversation.
       if (currentPath === fromPath || state.rolloverCompleting) return;
       state.rolloverCompleting = true;
+      render();
       try {
         await runtimeSend({
           channel: WORKFLOW_CHANNEL,
@@ -1782,13 +2115,19 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         saveRolloverState("");
         state.matchedRollover = null;
         state.activeRolloverForPath = null;
+        state.rolloverNavigatingId = "";
+        state.rolloverSendingId = "";
+        state.rolloverSendFailedId = "";
         state.error = "";
-        await poll();
+        syncRolloverTicker();
+        render();
+        requestPoll();
       } catch (error) {
         const msg = error?.message || String(error);
         if (error?.status === 404 || /expired|not found/i.test(msg)) {
           saveRolloverState("");
           state.matchedRollover = null;
+          syncRolloverTicker();
         }
         state.error = `切窗重绑失败：${msg}`;
         render();
@@ -2000,6 +2339,15 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         state.deleting = false;
         render();
       }
+      if (action === "rollover-now" && state.activeRolloverForPath) {
+        void executeInTabRollover(state.activeRolloverForPath);
+      }
+      if (action === "rollover-retry-send") {
+        state.rolloverSendFailedId = "";
+        state.error = "";
+        render();
+        void maybeProcessRollover();
+      }
       if (action === "rollover-cancel") cancelRollover();
       if (action === "rename-save") renameThread();
       if (action === "rename-cancel") {
@@ -2125,9 +2473,11 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     window.setInterval(() => {
       if (resetForPathChange()) {
         render();
-        void poll();
+        syncRolloverTicker();
+        void maybeProcessRollover();
+        requestPoll();
       }
-    }, 800);
+    }, 500);
     if (ext?.runtime?.onMessage?.addListener) {
       ext.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         if (!message || message.channel !== WORKFLOW_CHANNEL || message.op !== "wake") return false;
@@ -2180,6 +2530,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
   globalThis.shouldInjectWebBrief = shouldInjectWebBrief;
   globalThis.isSendButtonUsable = isSendButtonUsable;
   globalThis.isSameComposerText = isSameComposerText;
+  globalThis.composerContainsText = composerContainsText;
   globalThis.visible = visible;
   globalThis.findComposer = findComposer;
   globalThis.insertComposer = insertComposer;
@@ -2187,8 +2538,11 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
   globalThis.isConcreteGeminiChatPath = isConcreteGeminiChatPath;
   globalThis.extractRolloverTokenFromHash = extractRolloverTokenFromHash;
   globalThis.estimateWebContextMetrics = estimateWebContextMetrics;
+  globalThis.ROLLOVER_MIN_IDLE_MS = ROLLOVER_MIN_IDLE_MS;
   globalThis.shouldTriggerInTabRollover = shouldTriggerInTabRollover;
   globalThis.appendComposerText = appendComposerText;
+  globalThis.findNewChatButton = findNewChatButton;
+  globalThis.inspectGeminiIdle = inspectGeminiIdle;
   globalThis.createConnectionStability = () => {
     let connected = false;
     let disconnectStreak = 0;
