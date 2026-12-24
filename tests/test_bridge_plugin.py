@@ -89,7 +89,7 @@ class HubHandler(BaseHTTPRequestHandler):
                 "lsRegistration": {"token": "also-secret"},
             }
             if self.server.state_include_inbox:
-                payload["inbox"] = [{"id": "msg-1", "kind": "report", "body": "done"}]
+                payload["inbox"] = [{"id": "msg-1", "kind": "report", "body": "x" * 1500}]
         elif parsed.path == "/api/tasks/dispatch-agy":
             payload = {
                 "ok": True,
@@ -250,10 +250,18 @@ class BridgePluginTests(unittest.TestCase):
         self.assertEqual(query["view"], ["compact"])
         self.assertEqual(query["to"], ["web"])
         self.assertEqual(query["limit"], ["5"])
-        self.assertEqual(query["maxBodyChars"], ["800"])
+        self.assertEqual(query["maxBodyChars"], ["1600"])
         self.assertEqual(query["threadId"], ["thread-1"])
         self.assertEqual(query["webChatPath"], ["/u/1/app/demo"])
         self.assertNotIn("verbose", query)
+
+    def test_status_compact_keeps_1500_char_unread_report_body(self):
+        status = self.call("agy_workflow_status", project="antigravity", thread_id="thread-1")
+        message = status["state"]["inbox"][0]
+        self.assertEqual(message["id"], "msg-1")
+        self.assertEqual(len(message["body"]), 1500)
+        self.assertEqual(message["body"], "x" * 1500)
+        self.assertFalse(message.get("truncated", False))
 
     def test_status_explicit_thread_id_retains_target_and_matched_thread(self):
         status = self.call("agy_workflow_status", project="antigravity", thread_id="  thread-1  ")

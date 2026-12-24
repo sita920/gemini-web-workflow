@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHubServer } from '../server/hub-daemon.mjs';
-import { WorkflowStore, normalizePath, normalizeWebChatPath, pathsOverlap, resolveLeasePath, atomicWriteFile } from '../server/store.mjs';
+import { WorkflowStore, DEFAULT_SETTINGS, normalizePath, normalizeWebChatPath, pathsOverlap, resolveLeasePath, atomicWriteFile } from '../server/store.mjs';
 import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, DEFAULT_WEB_SCOPE, DEFAULT_AGY_SCOPE, inferNeedsReply, buildRoleBrief, buildRelayPolicy, renderReceipt } from '../server/protocol.mjs';
 import { evaluateRouting, readControlMcpUsage, resetControlUsageCache } from '../server/quota.mjs';
 import { normalizeReduxQuota, readAgyReduxQuota, resetAgyQuotaReaderCache, maybeSyncAgyReduxQuota, parseAgyConversationFromUrl, readFocusedAgyWindow, discoverAgyLsSession, openAgyConversationWindow, buildAgyConversationUrl } from '../server/agy-quota-reader.mjs';
@@ -213,6 +213,18 @@ assert.equal(normalizeWebChatPath('https://gemini.google.com/app/abc/?tab=chat#l
 assert.equal(normalizeWebChatPath('https://gemini.google.com/'), '');
 
 const store = new WorkflowStore({ dataDir, bridgeMemoryDir: bridgeDir, agySnapshotPath: join(root, 'no-agy-snapshot.json') });
+assert.equal(DEFAULT_SETTINGS.autoRelayEnabled, false, 'auto-wake default must stay off');
+assert.equal(store.settings.autoRelayEnabled, false, 'fresh store must start with auto-wake off');
+const idleStore = new WorkflowStore({ dataDir: join(root, 'idle-data'), bridgeMemoryDir: bridgeDir, agySnapshotPath: join(root, 'no-agy-snapshot.json') });
+const idleCompact = idleStore.snapshot({ compactStatus: true, to: 'web' });
+const idleCompactJson = JSON.stringify(idleCompact);
+assert.ok(idleCompactJson.length <= 1500, `idle compact status is ${idleCompactJson.length} chars`);
+assert.equal(idleCompact.inbox.length, 0);
+assert.equal('leases' in idleCompact, false);
+assert.equal('presence' in idleCompact, false);
+assert.equal('openWindows' in idleCompact, false);
+assert.equal('bridgeStatus' in idleCompact, false);
+assert.equal(idleCompactJson.includes('renderedReceipt'), false);
 let mockConversations = [];
 let mockConversationsByLs = {};
 let mockListCalls = 0;
@@ -582,12 +594,31 @@ try {
   const bigInboxItem = compact.json.inbox.find((message) => message.bodyLength === largeSummary.length);
   assert.ok(bigInboxItem);
   assert.equal(bigInboxItem.truncated, true);
-  assert.ok(bigInboxItem.body.length <= 800);
+  assert.equal(bigInboxItem.body.length, 1600);
   assert.equal(typeof bigInboxItem.renderedReceipt, 'string');
   assert.ok(bigInboxItem.renderedReceipt.length <= 2400);
   assert.match(bigInboxItem.renderedReceipt, /\[Antigravity 回执\]/);
 
-  // P1.3: /api/status defaults to compact <=1500 chars; verbose=1 restores full fields.
+  const reportBody = 'R'.repeat(1500);
+  const reportSend = await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId, from: 'agy', to: 'web', kind: 'task_report', title: '1500 report', body: reportBody },
+  });
+  assert.equal(reportSend.status, 201);
+  const statusWithReport = await api('/api/status?view=compact&to=web');
+  assert.equal(statusWithReport.status, 200);
+  const reportItem = statusWithReport.json.inbox.find((message) => message.id === reportSend.json.message.id);
+  assert.ok(reportItem);
+  assert.equal(reportItem.bodyLength, 1500);
+  assert.equal(reportItem.body, reportBody);
+  assert.equal(reportItem.truncated, false);
+  assert.equal('renderedReceipt' in reportItem, false);
+  assert.equal('leases' in statusWithReport.json, false);
+  assert.equal('presence' in statusWithReport.json, false);
+  assert.equal('openWindows' in statusWithReport.json, false);
+  assert.equal('bridgeStatus' in statusWithReport.json, false);
+
+  // Compact status keeps unread bodies readable while trimming secondary metadata first.
   const slimStatus = await api('/api/status?view=compact&to=web&limit=5&maxBodyChars=800');
   assert.equal(slimStatus.status, 200);
   assert.equal('leases' in slimStatus.json, false);
@@ -596,7 +627,9 @@ try {
   assert.equal('bridgeStatus' in slimStatus.json, false);
   assert.equal(slimStatus.json.threads.every((thread) => !('roleBrief' in thread)), true);
   assert.equal(slimStatus.json.inbox.every((message) => !('renderedReceipt' in message)), true);
-  assert.ok(JSON.stringify(slimStatus.json).length <= 1500, `compact status is ${JSON.stringify(slimStatus.json).length} chars`);
+  assert.ok(slimStatus.json.inbox.every((message) => message.body.length <= 800));
+  assert.ok(slimStatus.json.inbox.some((message) => message.body.length >= 240), 'explicit maxBodyChars=800 must not be crushed to tiny text');
+  assert.ok(JSON.stringify(slimStatus.json).length <= 5380, `compact status is ${JSON.stringify(slimStatus.json).length} chars`);
   const verboseStatus = await api('/api/status?verbose=1&view=compact&to=web');
   assert.equal(verboseStatus.status, 200);
   assert.equal('leases' in verboseStatus.json, false);
@@ -611,7 +644,10 @@ try {
   assert.equal(focusedStatus.json.matchedThreadId, threadId);
   assert.ok(focusedStatus.json.threads.some((thread) => thread.id === threadId));
   assert.equal(focusedStatus.json.threads.filter((thread) => thread.id === threadId).length, 1);
-  assert.ok(JSON.stringify(focusedStatus.json).length <= 1500);
+  assert.ok(JSON.stringify(focusedStatus.json).length <= 9380);
+  assert.equal('presence' in focusedStatus.json, false);
+  assert.equal('openWindows' in focusedStatus.json, false);
+  assert.equal('bridgeStatus' in focusedStatus.json, false);
   const focusedAlias = await api(`/api/status?view=compact&to=web&thread_id=${threadId}`);
   assert.equal(focusedAlias.status, 200);
   assert.equal(focusedAlias.json.matchedThreadId, threadId);

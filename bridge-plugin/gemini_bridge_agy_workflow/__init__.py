@@ -255,7 +255,7 @@ def _sanitize(value):
 def _status(ctx, project, thread_id, chat_path, include_inbox, verbose=False):
     name, _ = _project(ctx, project)
     thread_id = thread_id.strip() if isinstance(thread_id, str) else ""
-    query = {"view": "compact", "to": "web", "limit": 5, "maxBodyChars": 800}
+    query = {"view": "compact", "to": "web", "limit": 5, "maxBodyChars": 1600}
     if thread_id:
         query["threadId"] = thread_id
     if chat_path:

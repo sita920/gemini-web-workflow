@@ -229,6 +229,15 @@ export function publicThread(thread) {
 }
 
 const COMPACT_STATUS_MAX_CHARS = 1380;
+const COMPACT_STATUS_DEFAULT_BODY_CHARS = 1600;
+const COMPACT_STATUS_MIN_BODY_CHARS = 1500;
+
+function compactMaxBodyChars(value, fallback = COMPACT_STATUS_DEFAULT_BODY_CHARS) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(0, Math.min(MAX_MESSAGE_BODY_CHARS, Math.floor(parsed)));
+}
 
 function compactStatusThread(thread) {
   if (!thread) return null;
@@ -284,28 +293,16 @@ function compactStatusRouting(routing) {
   };
 }
 
-function fitCompactStatus(status, maxChars = COMPACT_STATUS_MAX_CHARS) {
+function fitCompactStatus(
+  status,
+  maxChars = COMPACT_STATUS_MAX_CHARS,
+  minBodyChars = COMPACT_STATUS_MIN_BODY_CHARS,
+) {
   const size = () => JSON.stringify(status).length;
-  if (size() <= maxChars) return status;
-  const truncateBodies = (limit) => {
-    for (const message of status.inbox || []) {
-      const body = String(message.body ?? '');
-      if (body.length > limit) {
-        message.body = body.slice(0, limit);
-        message.truncated = true;
-      }
-    }
-  };
-  for (const limit of [200, 120, 60, 30]) {
-    truncateBodies(limit);
-    if (size() <= maxChars) return status;
-  }
-  for (const keep of [3, 2, 1]) {
-    if ((status.inbox || []).length > keep) {
-      status.inbox = status.inbox.slice(-keep);
-      if (size() <= maxChars) return status;
-    }
-  }
+  const inboxBodyChars = (status.inbox || [])
+    .reduce((sum, message) => sum + String(message?.body ?? '').length, 0);
+  const budget = Math.max(maxChars, COMPACT_STATUS_MAX_CHARS + inboxBodyChars);
+  if (size() <= budget) return status;
   if (Array.isArray(status.threads) && status.threads.length > 1) {
     const matched = status.matchedThreadId || null;
     status.threads = [...status.threads].sort((a, b) => {
@@ -317,32 +314,45 @@ function fitCompactStatus(status, maxChars = COMPACT_STATUS_MAX_CHARS) {
     });
     for (const keep of [3, 2, 1]) {
       status.threads = status.threads.slice(0, keep);
-      if (size() <= maxChars) return status;
+      if (size() <= budget) return status;
     }
   }
   for (const lease of status.activeLeases || []) delete lease.paths;
-  if (size() <= maxChars) return status;
+  if (size() <= budget) return status;
   for (const keep of [2, 1, 0]) {
     if ((status.activeLeases || []).length > keep) {
       status.activeLeases = status.activeLeases.slice(0, keep);
-      if (size() <= maxChars) return status;
+      if (size() <= budget) return status;
     }
   }
   if (status.routing) {
     delete status.routing.hint;
-    if (size() <= maxChars) return status;
+    if (size() <= budget) return status;
     delete status.routing.highContextWarning;
-    if (size() <= maxChars) return status;
+    if (size() <= budget) return status;
   }
   for (const key of ['settings', 'roleCharter', 'charterHash', 'lsConnected']) {
     if (key in status) {
       delete status[key];
-      if (size() <= maxChars) return status;
+      if (size() <= budget) return status;
     }
   }
   if (status.routing) {
     delete status.routing;
-    if (size() <= maxChars) return status;
+    if (size() <= budget) return status;
+  }
+  for (const keep of [3, 2, 1]) {
+    if ((status.inbox || []).length > keep) {
+      status.inbox = status.inbox.slice(-keep);
+      if (size() <= budget) return status;
+    }
+  }
+  for (const message of status.inbox || []) {
+    const body = String(message?.body ?? '');
+    if (body.length > minBodyChars) {
+      message.body = body.slice(0, minBodyChars);
+      message.truncated = true;
+    }
   }
   return status;
 }
@@ -1358,7 +1368,7 @@ export class WorkflowStore {
       isolatedThreadId = matchedThreadId || '__web_path_no_match__';
     }
     const limit = Math.max(1, Math.min(50, Number(options.limit) || 5));
-    const maxBodyChars = Math.max(0, Math.min(MAX_MESSAGE_BODY_CHARS, Number(options.maxBodyChars) || 800));
+    const maxBodyChars = compactMaxBodyChars(options.maxBodyChars);
     const page = this.getInboxPage({
       to,
       threadId: isolatedThreadId,
@@ -1366,10 +1376,9 @@ export class WorkflowStore {
       unreadOnly: true,
       limit,
     });
-    const bodyLimit = Math.min(maxBodyChars || 240, 240);
     const inbox = page.messages.map((message) => {
       const bodyLength = String(message.body || '').length;
-      const truncated = bodyLimit > 0 && bodyLength > bodyLimit;
+      const truncated = maxBodyChars > 0 && bodyLength > maxBodyChars;
       return {
         id: message.id,
         threadId: message.threadId,
@@ -1377,7 +1386,7 @@ export class WorkflowStore {
         to: message.to,
         kind: message.kind,
         title: message.title,
-        body: truncated ? message.body.slice(0, bodyLimit) : message.body,
+        body: truncated ? message.body.slice(0, maxBodyChars) : message.body,
         truncated,
         bodyLength,
         needsReply: message.needsReply,
@@ -1402,7 +1411,11 @@ export class WorkflowStore {
       unreadCount: page.total,
       inbox,
     };
-    return fitCompactStatus(status);
+    return fitCompactStatus(
+      status,
+      COMPACT_STATUS_MAX_CHARS,
+      Math.min(COMPACT_STATUS_MIN_BODY_CHARS, maxBodyChars),
+    );
   }
 
   snapshot(options = {}) {
@@ -1457,7 +1470,7 @@ export class WorkflowStore {
         unreadOnly: true,
       };
       const limit = Math.max(1, Math.min(50, Number(options.limit) || 5));
-      const maxBodyChars = Math.max(0, Math.min(MAX_MESSAGE_BODY_CHARS, Number(options.maxBodyChars) || 800));
+      const maxBodyChars = compactMaxBodyChars(options.maxBodyChars);
       const page = this.getInboxPage({ ...inboxFilter, limit });
       result.unreadCount = page.total;
       result.inbox = page.messages.map((message) => {

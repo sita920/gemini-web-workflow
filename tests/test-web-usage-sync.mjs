@@ -460,6 +460,8 @@ assert.equal(relayContext.shouldAutoRelay({ kind: "fyi", needsReply: false }), f
 assert.equal(relayContext.shouldAutoRelay({ kind: "progress" }), false);
 assert.equal(relayContext.shouldAutoRelay({ kind: "chat", needsReply: false }), false);
 assert.equal(relayContext.shouldAutoRelay({ kind: "question", needsReply: true }), true);
+assert.match(relaySource, /autoRelayEnabled:\s*false\b/, "relay fallback default must keep auto-wake off");
+assert.match(relaySource, /if \(!state\.settings\.autoRelayEnabled \|\| state\.settings\.emergencyStopped\) return;/, "disabled auto-relay must block auto-submit even for needsReply:true messages");
 
 assert.equal(typeof relayContext.createConnectionStability, "function", "createConnectionStability must be exposed for tests");
 const stab = relayContext.createConnectionStability();
