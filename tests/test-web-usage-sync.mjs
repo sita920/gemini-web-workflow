@@ -517,7 +517,7 @@ assert.equal(firstTurn.injected, true);
 assert.equal(firstTurn.text, "[AGY已联·th:th-live-1 Web自评90%能力内(留10%余量)自闭环；前端视觉/改建调/重回归/重启派AGY，查路由调agy_workflow_status；切新窗续聊必调agy_workflow_send(kind=\"web_rollover\")传交接摘要，勿只贴文本]\n帮我排查一个构建问题");
 assert.ok(firstTurn.header.includes('kind="web_rollover"'), "first-turn header must teach web_rollover tool usage");
 assert.ok(firstTurn.header.length <= 150, "first-turn header must stay compact");
-const badgeBlockStart = relaySource.indexOf("const suggestRollover = Boolean(");
+const badgeBlockStart = relaySource.indexOf("const longContextActive = Boolean(");
 const badgeBlockEnd = relaySource.indexOf("const slotLabel", badgeBlockStart);
 const badgeBlock = relaySource.slice(badgeBlockStart, badgeBlockEnd);
 assert.ok(badgeBlockStart >= 0 && badgeBlockEnd > badgeBlockStart);
@@ -627,16 +627,80 @@ assert.equal(relayContext.ROLLOVER_INTENT_RE.test("帮我查日志"), false);
 assert.ok(relaySource.includes('data-action="rollover-ask"'), "one-click rollover-ask action must exist in relay");
 assert.equal(relayContext.extractRolloverTokenFromHash("#wf_rollover=0123456789abcdef"), "0123456789abcdef");
 assert.equal(relayContext.extractRolloverTokenFromHash("#other=1"), "");
-const belowContext = relayContext.estimateWebContextMetrics({ turns: 10, chars: 12000 });
+const belowContext = relayContext.estimateWebContextMetrics({ turns: 29, chars: 79999 });
 assert.equal(belowContext.longContext, false);
 assert.equal(belowContext.hint, "");
-const turnsContext = relayContext.estimateWebContextMetrics({ turns: 26, chars: 12000 });
+const turnsContext = relayContext.estimateWebContextMetrics({ turns: 30, chars: 12000 });
 assert.equal(turnsContext.longContext, true);
 assert.ok(turnsContext.hint.includes("切新窗续聊"));
 assert.equal(/按钮|手动切换|点击切换/.test(turnsContext.hint), false, "hint must be reminder-only, not a manual button flow");
-const charsContext = relayContext.estimateWebContextMetrics({ turns: 10, chars: 50000 });
+const charsContext = relayContext.estimateWebContextMetrics({ turns: 10, chars: 80000 });
 assert.equal(charsContext.longContext, true);
 assert.ok(charsContext.hint.includes("切新窗续聊"));
+
+/* ------------------------------------------- web context stats + snooze */
+const ctxTextNode = (value) => ({ nodeType: 3, nodeValue: value, textContent: value });
+const ctxElement = (tagName, children = [], { attrs = {}, hidden = false, style = {}, open = false } = {}) => {
+  const node = {
+    nodeType: 1,
+    tagName: tagName.toUpperCase(),
+    childNodes: children,
+    hidden,
+    style,
+    open,
+    getAttribute(name) {
+      if (name === "open") return open ? "" : null;
+      return attrs[name] ?? null;
+    },
+    closest() { return null; },
+  };
+  Object.defineProperty(node, "textContent", {
+    get() { return children.map((child) => child.nodeValue ?? child.textContent ?? "").join(""); },
+  });
+  node.contains = (target) => target === node || children.some((child) => child === target || (typeof child.contains === "function" && child.contains(target)));
+  return node;
+};
+const nestedUserQuery = ctxElement("div", [ctxTextNode("Hello")], { attrs: { "data-test-id": "user-query" } });
+const outerUserQuery = ctxElement("user-query", [nestedUserQuery], { attrs: { "data-test-id": "user-query" } });
+const hiddenNode = ctxElement("div", [ctxTextNode("HIDDEN_SECRET")], { hidden: true });
+const ariaHiddenNode = ctxElement("div", [ctxTextNode("ARIA_SECRET")], { attrs: { "aria-hidden": "true" } });
+const displayNoneNode = ctxElement("div", [ctxTextNode("DISPLAY_SECRET")], { style: { display: "none" } });
+const buttonNode = ctxElement("button", [ctxTextNode("BUTTON_SECRET")]);
+const roleButtonNode = ctxElement("div", [ctxTextNode("ROLE_SECRET")], { attrs: { role: "button" } });
+const collapsedDetails = ctxElement("details", [ctxTextNode("DETAILS_SECRET")], { open: false });
+const modelResponseNode = ctxElement("model-response", [
+  ctxTextNode("Answer"), hiddenNode, ariaHiddenNode, displayNoneNode, buttonNode, roleButtonNode, collapsedDetails,
+]);
+const statsRoot = {
+  querySelectorAll(selector) {
+    if (selector.includes("user-query")) return [outerUserQuery, nestedUserQuery];
+    if (selector.includes("model-response")) return [modelResponseNode];
+    return [];
+  },
+};
+const stats = relayContext.collectWebContextStats(statsRoot);
+assert.equal(stats.turns, 1, "nested user-query wrappers must count as one turn");
+assert.equal(stats.chars, "Hello".length + "Answer".length, "only visible conversation text may be counted");
+const fallbackContainerA = ctxElement("div", [ctxTextNode("one")], { attrs: { class: "conversation-container" } });
+const fallbackContainerB = ctxElement("div", [ctxTextNode("two")], { attrs: { class: "conversation-container" } });
+const fallbackRoot = {
+  querySelectorAll(selector) {
+    return selector === ".conversation-container" ? [fallbackContainerA, fallbackContainerB] : [];
+  },
+};
+const fallbackStats = relayContext.collectWebContextStats(fallbackRoot);
+assert.equal(fallbackStats.turns, 2, "without message nodes, count unique conversation containers");
+assert.equal(fallbackStats.chars, "one".length + "two".length);
+
+const snoozeMap = {};
+const snoozeUntil = relayContext.nextLongContextSnoozeTurns(30);
+assert.equal(snoozeUntil, 40, "snooze must defer at least 10 turns");
+snoozeMap["/u/1/app/snooze-chat"] = snoozeUntil;
+assert.equal(relayContext.isLongContextSnoozed({ path: "/u/1/app/snooze-chat", turns: 39, snoozeMap }), true);
+assert.equal(relayContext.isLongContextSnoozed({ path: "/u/1/app/snooze-chat", turns: 40, snoozeMap }), false);
+assert.equal(relayContext.isLongContextSnoozed({ path: "/u/1/app/other-chat", turns: 30, snoozeMap }), false);
+assert.ok(relaySource.includes('data-action="rollover-snooze"'), "rollover snooze action must exist");
+assert.ok(relaySource.includes('data-action="rollover-ask"'), "manual rollover-ask action must remain");
 const rolloverGate = {
   id: "roll-1",
   token: "0123456789abcdef",
