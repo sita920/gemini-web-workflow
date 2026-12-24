@@ -366,10 +366,20 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     return null;
   }
 
-  function normalizeComposerCompare(value) {
-    return String(value || "")
-      .replace(/[\u200b-\u200d\ufeff]/g, "")
+  function stripComposerMentionPrefix(value) {
+    let text = String(value || "")
+      .replace(/[\u200b-\u200f\u2060\ufeff]/g, "")
       .replace(/\u00a0/g, " ")
+      .trim();
+    const mentionRe = /^(?:@\s*)?gemini\s+bridge(?:\s*[:：,-])?(?:\s+|$)/i;
+    while (mentionRe.test(text)) {
+      text = text.replace(mentionRe, "").trim();
+    }
+    return text;
+  }
+
+  function normalizeComposerCompare(value) {
+    return stripComposerMentionPrefix(value)
       .replace(/\s+/g, " ")
       .trim();
   }
@@ -562,6 +572,9 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     if (String(button.getAttribute?.("aria-disabled") || "").toLowerCase() === "true") return false;
     if (String(button.getAttribute?.("data-disabled") || "").toLowerCase() === "true") return false;
     if (button.classList?.contains?.("stop") || button.classList?.contains?.("disabled")) return false;
+    if (typeof button.closest === "function" && button.closest(`[data-gemini-bridge-host], [data-gemini-workflow-host], #${HOST_ID}`)) {
+      return false;
+    }
     const label = [
       button.getAttribute?.("aria-label") || "",
       button.getAttribute?.("title") || "",
@@ -571,7 +584,48 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     return true;
   }
 
-  function sendButton() {
+  function isNearbySendCandidate(button) {
+    if (!button || !visible(button) || !isSendButtonUsable(button)) return false;
+    const type = String(button.getAttribute?.("type") || button.type || "").toLowerCase();
+    const meta = [
+      button.getAttribute?.("aria-label") || "",
+      button.getAttribute?.("title") || "",
+      button.getAttribute?.("data-test-id") || "",
+      typeof button.className === "string" ? button.className : "",
+      button.textContent || "",
+      button.querySelector?.("mat-icon, [fonticon]")?.getAttribute?.("fonticon") || "",
+      button.querySelector?.("mat-icon, [fonticon]")?.textContent || "",
+    ].join(" ");
+    if (/\b(stop|mic|microphone|voice|audio|upload|attach|add|plus|menu|more|tool|canvas|search|deep|model|mode|close|cancel|clear)\b|停止|中止|麦克风|语音|上传|添加|附件|菜单|工具|模型|模式|取消|关闭/i.test(meta)) {
+      return false;
+    }
+    if (type === "submit") return true;
+    return /\b(send|submit|arrow_upward|send_spark)\b|发送|傳送|送信/i.test(meta);
+  }
+
+  function findNearbySendButton(composerHint = null) {
+    const composer = composerHint || findComposer();
+    if (!composer) return null;
+    const scopes = [];
+    const matchedContainer = typeof composer.closest === "function"
+      ? composer.closest("input-container, .input-area, .input-area-container, .text-input-field, form, [class*='input-area'], [class*='composer']")
+      : null;
+    if (matchedContainer) scopes.push(matchedContainer);
+    let node = composer.parentElement;
+    for (let depth = 0; node && depth < 5; depth += 1, node = node.parentElement) {
+      if (!scopes.includes(node)) scopes.push(node);
+    }
+    for (const scope of scopes) {
+      if (typeof scope.querySelectorAll !== "function") continue;
+      const candidates = scope.querySelectorAll('button, [role="button"]');
+      for (const button of candidates) {
+        if (isNearbySendCandidate(button)) return button;
+      }
+    }
+    return null;
+  }
+
+  function sendButton(composerHint = null) {
     const selectors = [
       '[data-test-id="send-button-container"] button',
       "gem-icon-button.send-button button",
@@ -586,16 +640,27 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     for (const selector of selectors) {
       for (const button of document.querySelectorAll(selector)) {
         if (!visible(button) || !isSendButtonUsable(button)) continue;
-        if (button.closest(`[data-gemini-bridge-host], [data-gemini-workflow-host], #${HOST_ID}`)) continue;
         return button;
       }
     }
-    return null;
+    return findNearbySendButton(composerHint);
   }
 
-  function clickSend() {
-    const button = sendButton();
+  function clickSend(composerHint = null) {
+    const button = sendButton(composerHint);
     if (!button) return false;
+    try { button.focus?.(); } catch { /* ignore */ }
+    const mouseInit = { bubbles: true, cancelable: true, view: typeof window !== "undefined" ? window : undefined };
+    try {
+      if (typeof PointerEvent === "function") {
+        button.dispatchEvent(new PointerEvent("pointerdown", { ...mouseInit, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+      }
+      button.dispatchEvent(new MouseEvent("mousedown", mouseInit));
+      if (typeof PointerEvent === "function") {
+        button.dispatchEvent(new PointerEvent("pointerup", { ...mouseInit, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+      }
+      button.dispatchEvent(new MouseEvent("mouseup", mouseInit));
+    } catch { /* fall back to direct click */ }
     button.click();
     return true;
   }
@@ -658,6 +723,26 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     // instead of consuming a Gemini Web chat turn automatically.
     if (kind === "task_report") return message.needsReply !== false;
     return !isNoReply(message, policy);
+  }
+
+  function getAutoRelayStatusReason({
+    autoRelayEnabled = false,
+    emergencyStopped = false,
+    latest = null,
+    autoLatest = null,
+    pauseReason = "",
+    relayPolicy = null,
+  } = {}) {
+    if (!autoRelayEnabled || emergencyStopped) return "";
+    if (pauseReason === "manual_draft") return "未自动发送：检测到手动草稿暂停";
+    if (pauseReason === "send_button_not_ready") return "未自动发送：发送按钮未就绪";
+    if (!autoLatest && latest && latest.unread !== false && !shouldAutoRelay(latest, relayPolicy)) {
+      const kind = String(latest.kind || "").toLowerCase();
+      return kind === "task_report"
+        ? "未自动发送：完工汇报待手动确认"
+        : "未自动发送：该消息无需自动回复";
+    }
+    return "";
   }
 
   function briefStorage() {
@@ -834,6 +919,8 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         .manual-bind{margin-top:7px;border-top:1px dashed rgba(130,170,255,.2);padding-top:6px}
         .manual-bind summary{cursor:pointer;font-size:10px;color:#91a0bb;outline:none}
         .manual-bind .bind-line{margin-top:5px}
+        .relay-status{display:none;margin:6px 0 2px;padding:5px 8px;border-radius:7px;font-size:10.5px;line-height:1.4;color:#fde68a;background:rgba(245,158,11,.14);border:1px solid rgba(245,158,11,.32)}
+        .relay-status.show{display:block}
         .thread b{color:#f8fbff}
       </style>
       <div class="wrap" id="wrap">
@@ -880,6 +967,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
             </details>
           </div>
           <div class="meta" id="meta"></div>
+          <div class="relay-status" id="relay-status"></div>
           <div id="leases"></div>
           <div id="card"></div>
           <div class="actions">
@@ -920,6 +1008,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       lastDispatchedHash: "",
       dispatchedIds: new Set(),
       pendingAutoSend: null,
+      autoRelayPauseReason: "",
       autoSending: false,
       polling: false,
       repollRequested: false,
@@ -1581,6 +1670,24 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         <span>轮次：${count}/${max || 0}</span>
         <span>冷却：${Math.max(5, Number(state.settings.autoRelayCooldownSec || 15))}s</span>
         ${routingLabel ? `<span>路由：${esc(routingLabel)}${esc(agyPct)}</span>` : ""}`;
+      const relayStatusEl = $("relay-status");
+      if (relayStatusEl) {
+        const autoLatest = hasThread
+          ? ([...state.inbox].reverse().find((item) => shouldAutoRelay(item, state.relayPolicy)) || null)
+          : null;
+        const statusReason = hasThread
+          ? getAutoRelayStatusReason({
+              autoRelayEnabled: Boolean(state.settings.autoRelayEnabled),
+              emergencyStopped: Boolean(state.settings.emergencyStopped),
+              latest: state.latest,
+              autoLatest,
+              pauseReason: state.autoRelayPauseReason,
+              relayPolicy: state.relayPolicy,
+            })
+          : "";
+        relayStatusEl.textContent = statusReason;
+        relayStatusEl.classList.toggle("show", Boolean(statusReason));
+      }
       const leases = state.leases.slice(0, 6);
       $("leases").innerHTML = leases.length
         ? `<div class="muted">活跃文件租约</div>${leases.map((lease) => {
@@ -1713,6 +1820,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       state.dispatchedIds.clear();
       state.lastDispatchedHash = "";
       state.pendingAutoSend = null;
+      state.autoRelayPauseReason = "";
       return true;
     }
 
@@ -2236,15 +2344,27 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       return true;
     }
 
+    function setAutoRelayPauseReason(reason) {
+      const next = String(reason || "");
+      if (state.autoRelayPauseReason !== next) {
+        state.autoRelayPauseReason = next;
+        render();
+      }
+    }
+
     function maybeAutoRelay() {
       if (!state.connected || !state.thread || !state.threadId) return;
       if (!String(state.thread.webChatPath || "").trim()) return;
       if (normalizePath(state.thread.webChatPath) !== normalizePath(location.pathname)) return;
-      if (!state.settings.autoRelayEnabled || state.settings.emergencyStopped) return;
+      if (!state.settings.autoRelayEnabled || state.settings.emergencyStopped) {
+        setAutoRelayPauseReason("");
+        return;
+      }
       if (state.autoSending) return;
       const autoLatest = [...state.inbox].reverse().find((item) => shouldAutoRelay(item, state.relayPolicy)) || null;
       if (!autoLatest) {
         state.pendingAutoSend = null;
+        setAutoRelayPauseReason("");
         return;
       }
       const max = autoMaxOf();
@@ -2265,15 +2385,21 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
       const composer = findComposer();
       if (!composer) return;
       const currentComposerText = composerText(composer).trim();
+      const currentComposerBody = stripComposerMentionPrefix(currentComposerText);
       const reusingPending = Boolean(
         state.pendingAutoSend
         && state.pendingAutoSend.id === messageId
-        && currentComposerText
-        && isSameComposerText(currentComposerText, state.pendingAutoSend.text),
+        && currentComposerBody
+        && isSameComposerText(currentComposerBody, state.pendingAutoSend.text),
       );
-      // Never overwrite a draft the user is typing, but allow retrying our own pending auto-filled receipt.
-      if (!reusingPending && currentComposerText.length > 0) return;
+      // Never overwrite a draft the user is typing, but ignore leading @Gemini Bridge mention chips
+      // and allow retrying our own pending auto-filled receipt.
+      if (!reusingPending && currentComposerBody.length > 0) {
+        setAutoRelayPauseReason("manual_draft");
+        return;
+      }
 
+      setAutoRelayPauseReason("");
       state.autoSending = true;
       try {
         const payloadText = reusingPending ? state.pendingAutoSend.text : receiptText(latest);
@@ -2286,6 +2412,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
         state.pendingAutoSend = { id: messageId, hash, text: payloadText, ts: Date.now() };
         const confirmDispatched = () => {
           state.pendingAutoSend = null;
+          setAutoRelayPauseReason("");
           state.lastAutoSendAt = Date.now();
           state.lastDispatchedHash = hash;
           if (messageId) state.dispatchedIds.add(messageId);
@@ -2302,13 +2429,14 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
             });
         };
         const tryClickSend = (attempt) => {
-          const clicked = clickSend();
-          const sentAttempt = clicked || (attempt >= 3 && pressEnterSend());
+          const activeComposer = findComposer();
+          const clicked = clickSend(activeComposer);
+          const sentAttempt = clicked || (attempt >= 6 && pressEnterSend());
           if (sentAttempt) {
             setTimeout(() => {
               const afterComposer = findComposer();
-              const afterText = composerText(afterComposer).trim();
-              const cleared = !afterText || !isSameComposerText(afterText, payloadText);
+              const afterBody = stripComposerMentionPrefix(composerText(afterComposer));
+              const cleared = !afterBody || !isSameComposerText(afterBody, payloadText);
               if (cleared || !isGeminiIdle()) {
                 confirmDispatched();
                 return;
@@ -2319,11 +2447,11 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
                 return;
               }
               state.autoSending = false;
+              setAutoRelayPauseReason("send_button_not_ready");
             }, 280);
             return;
           }
           if (attempt < 7) {
-            const activeComposer = findComposer();
             if (activeComposer && (attempt === 1 || attempt === 3 || attempt === 5)) {
               nudgeComposer(activeComposer, payloadText);
             }
@@ -2332,6 +2460,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
           }
           // Keep pendingAutoSend so the next poll or tab focus retries Send without composerIsEmpty deadlock.
           state.autoSending = false;
+          setAutoRelayPauseReason("send_button_not_ready");
         };
         setTimeout(() => tryClickSend(0), 220);
       } catch (error) {
@@ -2550,9 +2679,15 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
 
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) {
-        poll().finally(schedule);
+        if (state.pendingAutoSend) maybeAutoRelay();
+        poll().then(() => { if (state.pendingAutoSend) maybeAutoRelay(); }).finally(schedule);
       } else {
         schedule();
+      }
+    });
+    window.addEventListener("focus", () => {
+      if (!document.hidden && state.pendingAutoSend) {
+        maybeAutoRelay();
       }
     });
     window.setInterval(() => {
@@ -2614,7 +2749,11 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
   globalThis.prependWebFirstTurnHeader = prependWebFirstTurnHeader;
   globalThis.shouldInjectWebBrief = shouldInjectWebBrief;
   globalThis.isSendButtonUsable = isSendButtonUsable;
+  globalThis.sendButton = sendButton;
+  globalThis.clickSend = clickSend;
+  globalThis.stripComposerMentionPrefix = stripComposerMentionPrefix;
   globalThis.isSameComposerText = isSameComposerText;
+  globalThis.getAutoRelayStatusReason = getAutoRelayStatusReason;
   globalThis.composerContainsText = composerContainsText;
   globalThis.visible = visible;
   globalThis.findComposer = findComposer;

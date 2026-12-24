@@ -497,7 +497,7 @@ assert.equal(relayContext.shouldAutoRelay({ kind: "progress" }), false);
 assert.equal(relayContext.shouldAutoRelay({ kind: "chat", needsReply: false }), false);
 assert.equal(relayContext.shouldAutoRelay({ kind: "question", needsReply: true }), true);
 assert.match(relaySource, /autoRelayEnabled:\s*false\b/, "relay fallback default must keep auto-wake off");
-assert.match(relaySource, /if \(!state\.settings\.autoRelayEnabled \|\| state\.settings\.emergencyStopped\) return;/, "disabled auto-relay must block auto-submit even for needsReply:true messages");
+assert.match(relaySource, /if \(!state\.settings\.autoRelayEnabled \|\| state\.settings\.emergencyStopped\) \{\s*setAutoRelayPauseReason\(""\);\s*return;/, "disabled auto-relay must gate auto-relay work even for needsReply:true messages");
 
 assert.equal(typeof relayContext.createConnectionStability, "function", "createConnectionStability must be exposed for tests");
 const stab = relayContext.createConnectionStability();
@@ -859,6 +859,107 @@ const stateAfterCancel = await invoke(
   { frameId: 0, url: "https://gemini.google.com/u/1/app/rollover-new", tab: { id: 7002, url: "https://gemini.google.com/u/1/app/rollover-new" } },
 );
 assert.equal(stateAfterCancel.data.tabRolloverToken, undefined);
+
+/* -------------------------------------- fill-only auto-relay regressions */
+assert.equal(relayContext.stripComposerMentionPrefix("@Gemini Bridge \u200b\n待发正文"), "待发正文");
+assert.equal(relayContext.stripComposerMentionPrefix("Gemini Bridge 待发正文"), "待发正文");
+assert.equal(relayContext.stripComposerMentionPrefix("@Gemini Bridge"), "");
+assert.equal(relayContext.isSameComposerText("@Gemini Bridge \u200b\n待发正文", "待发正文"), true);
+assert.equal(relayContext.isSameComposerText("Gemini Bridge 待发正文", "待发正文"), true);
+assert.equal(relayContext.isSameComposerText("@Gemini Bridge 我在改代码", "待发正文"), false);
+
+class SendEventMock { constructor(type) { this.type = type; } }
+relayContext.PointerEvent = SendEventMock;
+relayContext.MouseEvent = SendEventMock;
+relayContext.document.hidden = false;
+class SendButtonMock extends FakeElement {
+  constructor({ label = "Send", type = "", disabled = false, host = false, classes = [], icon = "" } = {}) {
+    super();
+    this.label = label;
+    this.type = type;
+    this.disabled = disabled;
+    this.host = host;
+    this.classes = classes;
+    this.icon = icon;
+    this.className = classes.join(" ");
+    this.events = [];
+    this.style = { display: "block", visibility: "visible", opacity: "1" };
+    this.classList = { contains: (name) => classes.includes(name) };
+  }
+  getAttribute(name) {
+    if (name === "aria-label") return this.label;
+    if (name === "type") return this.type;
+    if (name === "title") return "";
+    if (name === "data-test-id") return "";
+    if (name === "aria-disabled") return this.disabled ? "true" : null;
+    return null;
+  }
+  closest(selector) {
+    if (this.host && /data-gemini-(?:bridge|workflow)-host/.test(selector)) return {};
+    return null;
+  }
+  querySelector(selector) {
+    if (!this.icon || !/mat-icon|fonticon/.test(selector)) return null;
+    return { getAttribute: (name) => (name === "fonticon" ? this.icon : null), textContent: this.icon };
+  }
+  getBoundingClientRect() { return { width: 36, height: 36 }; }
+  focus() { this.focused = true; }
+  dispatchEvent(event) { this.events.push(event.type); return true; }
+  click() { this.events.push("click"); }
+}
+const conventionalSend = new SendButtonMock({ label: "发送" });
+relayContext.document.querySelectorAll = (selector) => (
+  selector === 'button[aria-label*="Send" i]' || selector === 'button[aria-label*="发送"]'
+    ? [conventionalSend]
+    : []
+);
+assert.equal(relayContext.sendButton(), conventionalSend);
+assert.equal(relayContext.clickSend(), true);
+assert.deepEqual(conventionalSend.events, ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]);
+
+const excludedButtons = [
+  new SendButtonMock({ label: "Stop response" }),
+  new SendButtonMock({ label: "停止生成" }),
+  new SendButtonMock({ label: "Microphone" }),
+  new SendButtonMock({ label: "Attach file" }),
+  new SendButtonMock({ label: "Menu" }),
+  new SendButtonMock({ label: "Model" }),
+  new SendButtonMock({ label: "Send", host: true }),
+];
+const nearbySubmit = new SendButtonMock({ type: "submit", label: "" });
+const nearbyScope = {
+  querySelectorAll(selector) {
+    return selector === 'button, [role="button"]' ? [...excludedButtons, nearbySubmit] : [];
+  },
+};
+const nearbyComposer = new FakeTextArea();
+nearbyComposer.getBoundingClientRect = () => ({ width: 400, height: 48 });
+nearbyComposer.closest = (selector) => (/input-area|\.form|^form$/.test(selector) ? nearbyScope : null);
+relayContext.document.querySelectorAll = () => [];
+assert.equal(relayContext.sendButton(nearbyComposer), nearbySubmit, "nearby form submit button must be fallback");
+assert.equal(relayContext.clickSend(nearbyComposer), true);
+
+const nearbyArrow = new SendButtonMock({ label: "", icon: "arrow_upward" });
+const arrowScope = { querySelectorAll: (selector) => (selector === 'button, [role="button"]' ? [nearbyArrow] : []) };
+const arrowComposer = new FakeTextArea();
+arrowComposer.getBoundingClientRect = () => ({ width: 400, height: 48 });
+arrowComposer.closest = (selector) => (/input-area|^form$/.test(selector) ? arrowScope : null);
+assert.equal(relayContext.sendButton(arrowComposer), nearbyArrow, "nearby arrow_upward send icon must be fallback");
+
+assert.equal(relayContext.getAutoRelayStatusReason({
+  autoRelayEnabled: true,
+  latest: { unread: true, kind: "task_report", needsReply: false },
+}), "未自动发送：完工汇报待手动确认");
+assert.equal(relayContext.getAutoRelayStatusReason({
+  autoRelayEnabled: true,
+  pauseReason: "send_button_not_ready",
+}), "未自动发送：发送按钮未就绪");
+assert.equal(relayContext.getAutoRelayStatusReason({
+  autoRelayEnabled: true,
+  pauseReason: "manual_draft",
+}), "未自动发送：检测到手动草稿暂停");
+assert.equal(relayContext.getAutoRelayStatusReason({ autoRelayEnabled: false, pauseReason: "manual_draft" }), "");
+assert.equal(relayContext.getAutoRelayStatusReason({ autoRelayEnabled: true, emergencyStopped: true, pauseReason: "manual_draft" }), "");
 
 /* ------------------------------------------------ strict-mode regression */
 const strictContext = {
