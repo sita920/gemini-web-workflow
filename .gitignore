@@ -9,3 +9,4 @@ bridge-plugin/build/
 *.log
 .DS_Store
 Thumbs.db
+.dsh-tmp/
