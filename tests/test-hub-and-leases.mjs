@@ -386,6 +386,84 @@ try {
   assert.equal(defaultInbox.json.messages.at(-1).body.length, 3000);
   assert.equal(defaultInbox.json.messages.at(-1).truncated, true);
 
+  // --- 3-layer anti-small-task guardrail: Web must not offload small tasks to AGY ---
+  const guardTasksBefore = store.state.tasks.length;
+  const guardMessagesBefore = store.state.messages.length;
+  const guardQuotaSnapshot = structuredClone(store.state.quota);
+  const blockedSmallTasks = [
+    'git commit and push',
+    '同步 agy-profile 配置备份仓',
+    '核对状态 检查工作区干净',
+    '规则微调 更新 README 文案',
+  ];
+  for (const smallText of blockedSmallTasks) {
+    const blockedDispatch = await api('/api/tasks/dispatch-agy', {
+      method: 'POST',
+      body: { threadId, project: 'demo', title: smallText, goal: smallText },
+    });
+    assert.equal(blockedDispatch.status, 400, `dispatch must be blocked: ${smallText}`);
+    assert.equal(blockedDispatch.json.ok, false);
+    assert.equal(blockedDispatch.json.blocked, true);
+    assert.equal(blockedDispatch.json.code, 'SMALL_TASK_BLOCKED');
+    assert.equal(store.state.tasks.length, guardTasksBefore, `blocked dispatch must not enqueue a task: ${smallText}`);
+
+    const blockedSend = await api('/api/messages/send', {
+      method: 'POST',
+      body: { threadId, from: 'web', to: 'agy', kind: 'task', title: smallText, body: smallText },
+    });
+    assert.equal(blockedSend.status, 400, `send must be blocked: ${smallText}`);
+    assert.equal(blockedSend.json.ok, false);
+    assert.equal(blockedSend.json.blocked, true);
+    assert.equal(blockedSend.json.code, 'SMALL_TASK_BLOCKED');
+    assert.equal(store.state.messages.length, guardMessagesBefore, `blocked send must not enqueue a message: ${smallText}`);
+  }
+
+  // Allowed: heavy frontend work (owned path => heavy) is dispatched normally.
+  const heavyUiDispatch = await api('/api/tasks/dispatch-agy', {
+    method: 'POST',
+    body: { project: 'guard-heavy-ui', projectRoot: 'C:/Repo', title: '前端视觉修复', goal: '修复面板视觉样式', ownedPaths: ['C:/Repo/ui/panel.tsx'] },
+  });
+  assert.equal(heavyUiDispatch.status, 200);
+  assert.equal(heavyUiDispatch.json.ok, true);
+  await api('/api/leases/release', { method: 'POST', body: { threadId: heavyUiDispatch.json.thread.id, owner: 'agy' } });
+
+  // Allowed: heavy regression/restart work (heavy text) is dispatched normally.
+  const heavyRegressionDispatch = await api('/api/tasks/dispatch-agy', {
+    method: 'POST',
+    body: { project: 'guard-heavy-regression', projectRoot: 'C:/Repo', title: '服务重启与全量回归排障', goal: '重启服务并做全量回归排障' },
+  });
+  assert.equal(heavyRegressionDispatch.status, 200);
+  assert.equal(heavyRegressionDispatch.json.ok, true);
+
+  // Allowed: exempt message kinds pass even when body mentions commit/push.
+  for (const exemptKind of ['web_rollover', 'fyi', 'ack', 'closed']) {
+    const exemptSend = await api('/api/messages/send', {
+      method: 'POST',
+      body: { threadId, from: 'web', to: 'agy', kind: exemptKind, title: '交接', body: 'git commit and push 交接摘要' },
+    });
+    assert.equal(exemptSend.status, 201, `exempt kind ${exemptKind} must be allowed`);
+    assert.equal(exemptSend.json.ok, true);
+  }
+
+  // Allowed: agy -> web traffic is never small-task guarded.
+  const agyToWebSend = await api('/api/messages/send', {
+    method: 'POST',
+    body: { threadId, from: 'agy', to: 'web', kind: 'task_report', title: '回执', body: 'git commit and push 已完成' },
+  });
+  assert.equal(agyToWebSend.status, 201);
+  assert.equal(agyToWebSend.json.ok, true);
+
+  // Allowed: explicit force override bypasses the guard.
+  const forcedDispatch = await api('/api/tasks/dispatch-agy', {
+    method: 'POST',
+    body: { threadId, project: 'demo', title: '[force-agy] git commit and push', goal: 'git commit and push', forceAgy: true },
+  });
+  assert.equal(forcedDispatch.status, 200);
+  assert.equal(forcedDispatch.json.ok, true);
+
+  // Restore quota so guardrail dispatches don't perturb later routing assertions.
+  store.state.quota = guardQuotaSnapshot;
+
   const webClaim = await api('/api/leases/claim', {
     method: 'POST',
     body: { owner: 'web', threadId, paths: ['src/App'] },

@@ -55,7 +55,7 @@ export function evaluateDispatchContract({ acceptance, ownedPaths } = {}) {
 export const DEFAULT_WEB_SCOPE = '后端架构/审阅+90%能力内自闭环(文档/配置/可控改码单测/终审后常规commit+push与profile同步等收尾小活,留~10%余量,禁派小活与收尾推仓,禁主导前端视觉;改前占租约;派单给目标/红线/验收/锚点且先删后加)';
 export const DEFAULT_AGY_SCOPE = '主导前端视觉与3问重活(多轮改建调/并行重回归/服务重启受限环境),误派小活可退回;拥施工前架构否决权(遇叠补丁/双真相源/只增不减/二次补丁未断根须暂停带减法方案打回);主脑定模保缓存,子代理同域复用/跨域污染即焚';
 export const DEFAULT_ROLE_CHARTER = 'Web:后端架构/审阅+90%能力内自闭环(留~10%余量,终审后常规commit/push/同步profile等收尾小活必须就地自闭环,禁派小活,禁主导前端视觉;派单给目标/红线/验收/锚点,先删后加)。AGY:接前端视觉+3问重活(改建调/并行重回归/重启受限),误派小活可退回;拥施工前架构否决权(遇叠补丁/双真相源/只增不减/二次补丁须带减法方案打回);主脑定模保缓存,子代理同域复用/跨域污染即焚。错峰git;≤500/≤1500字;禁终态往返。';
-export const RELAY_CHARTER_LINE = '[分工与路由] Web自评90%能力内(留10%余量)自闭环(禁派小活/禁主导前端视觉,先删后加); AGY接前端视觉与重活并拥施工前架构否决权(禁叠补丁,主脑定模保缓存,子代理污染即焚); 错峰git。≤500/≤1500字; 禁终态往返。';
+export const RELAY_CHARTER_LINE = '[分工与路由] Web自评90%能力内(留10%余量)自闭环(禁派提交/推送/备份/微调等小活,禁主导前端视觉,先删后加); AGY接前端视觉与重活并拥施工前架构否决权(禁叠补丁,主脑定模保缓存,子代理污染即焚); 错峰git。≤500/≤1500字; 禁终态往返。';
 export const CHARTER_HASH = createHash('sha256').update(DEFAULT_ROLE_CHARTER).digest('hex').slice(0, 12);
 export const NO_REPLY_KINDS = new Set(['fyi', 'ack', 'progress', 'closed']);
 
@@ -128,6 +128,81 @@ export function renderReceipt(message, { maxChars = RECEIPT_MAX_CHARS } = {}) {
   const suffixWithNote = `${baseSuffix}\n${TERMINAL_RECEIPT_NOTE}`;
   head = joined.slice(0, Math.max(0, limit - suffixWithNote.length)).replace(/\s+$/, '');
   return head + suffixWithNote;
+}
+
+const FORCE_AGY_RE = /(?:force[_-]?agy|\[force-agy\]|强制派\s*agy|强制交\s*agy|豁免小活|强制转派)/i;
+const HEAVY_PATH_RE = /(^|[\\/])(web-mount|ui|extension-chromium)([\\/]|$)|\.(html|css|scss|tsx|jsx|vue|svelte)$/i;
+const HEAVY_TEXT_RE = /(?:前端|视觉|样式|布局|交互|浮窗|弹窗|面板|扩展壳|浏览器验收|重回归|全量回归|多步排查|深度排查|根因排查|排障|重启|热重启|启动服务|构建|编译|打包|esbuild|npm\s+run\s+build|架构|重做|硬护栏|硬拦截|并行编排|受限目录|web-mount|workflow_relay|panel-app)/i;
+const SMALL_TASK_RULES = [
+  {
+    category: 'git_commit_push',
+    re: /(?:git\s+(?:commit|push|status|diff|pull|add)|提交并?推送|提交推送|推\s*github|推送\s*origin|推送远端|推库|推仓|终审放行.*提交|提交两仓|提交代码)/i,
+  },
+  {
+    category: 'profile_backup_sync',
+    re: /(?:agy-profile|配置备份|备份仓|一键迁移|迁移同步|sync-from-local)/i,
+  },
+  {
+    category: 'status_check',
+    re: /(?:核对状态|查状态|状态检查|状态核对|复核状态|看下状态|检查状态|工作区干净)/i,
+  },
+  {
+    category: 'minor_doc_rule_tweak',
+    re: /(?:规则微调|文档微调|微调文案|小改文档|更新\s*readme|改下\s*readme|改一下文档|改下文案|文案微调|规则文档微调|微调规则)/i,
+  },
+];
+
+function guardText(value) {
+  if (Array.isArray(value)) return value.map((item) => guardText(item)).join('\n');
+  if (value && typeof value === 'object') {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
+  }
+  return String(value ?? '');
+}
+
+/**
+ * Hard guardrail: Web must close small tasks locally instead of dispatching them to AGY.
+ * Force overrides and genuine heavy/frontend work remain allowed.
+ */
+export function evaluateWebSmallTaskGuard({ from, to, kind, title, body, payload, ownedPaths } = {}) {
+  const source = String(from || '').toLowerCase();
+  const target = String(to || '').toLowerCase();
+  const messageKind = String(kind || '').toLowerCase();
+  const exemptKinds = new Set(['web_rollover', 'fyi', 'ack', 'closed']);
+  if (source !== 'web' || target === 'web' || exemptKinds.has(messageKind)) {
+    return { blocked: false };
+  }
+  const payloadText = guardText(payload);
+  const forceText = [title, body, payloadText].map(guardText).join('\n');
+  if (payload?.forceAgy === true || FORCE_AGY_RE.test(forceText)) {
+    return { blocked: false, reason: 'force_override' };
+  }
+  const paths = Array.isArray(ownedPaths) ? ownedPaths.map(guardText) : [];
+  if (paths.some((path) => HEAVY_PATH_RE.test(path))) {
+    return { blocked: false };
+  }
+  const acceptance = Array.isArray(payload?.acceptance) ? payload.acceptance : [payload?.acceptance];
+  const constraints = Array.isArray(payload?.constraints) ? payload.constraints : [payload?.constraints];
+  const heavyText = [title, body, ...acceptance, ...constraints].map(guardText).join('\n');
+  if (HEAVY_TEXT_RE.test(heavyText)) {
+    return { blocked: false };
+  }
+  const smallText = [title, body, payloadText].map(guardText).join('\n');
+  for (const rule of SMALL_TASK_RULES) {
+    if (rule.re.test(smallText)) {
+      return {
+        blocked: true,
+        code: 'SMALL_TASK_BLOCKED',
+        category: rule.category,
+        reason: `检测到小活（${rule.category}）：请 Web 就地完成，勿派 AGY；确需强制转派请在标题/正文加 [force-agy]。`,
+      };
+    }
+  }
+  return { blocked: false };
 }
 
 export function buildRelayPolicy(routing = null) {

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { WorkflowStore, PLUGIN_ROOT, resolveDataDir, publicThread, normalizeWebChatPath, atomicWriteFile, isActiveSlot } from './store.mjs';
 import { createAgyClient } from './agy-client.mjs';
-import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, evaluateMessageBudget, evaluateDispatchContract, renderReceipt } from './protocol.mjs';
+import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, evaluateMessageBudget, evaluateDispatchContract, evaluateWebSmallTaskGuard, renderReceipt } from './protocol.mjs';
 import { isRateLimitText } from './quota.mjs';
 import { maybeSyncAgyReduxQuota, createFocusedWindowReader, discoverAgyLsSession, openAgyConversationWindow } from './agy-quota-reader.mjs';
 
@@ -1258,6 +1258,17 @@ export function createHubServer(options = {}) {
         json(res, 400, { ok: false, error: 'body is required' });
         return;
       }
+      const guard = evaluateWebSmallTaskGuard({
+        from, to, kind: body.kind, title: body.title, body: body.body,
+        payload: body.payload, ownedPaths: body.ownedPaths,
+      });
+      if (guard.blocked) {
+        json(res, 400, {
+          ok: false, blocked: true, code: guard.code, category: guard.category,
+          error: guard.reason, reason: guard.reason,
+        });
+        return;
+      }
       if (Array.isArray(body.ownedPaths) && body.ownedPaths.length) {
         const check = store.checkLeases({ owner: from, paths: body.ownedPaths, threadId: thread.id });
         if (!check.ok) {
@@ -1389,6 +1400,17 @@ export function createHubServer(options = {}) {
         return;
       }
       const ownedPaths = Array.isArray(body.ownedPaths) ? body.ownedPaths.map(String).filter(Boolean) : [];
+      const guard = evaluateWebSmallTaskGuard({
+        from: 'web', to: 'agy', kind: 'task_dispatch', title: body.title,
+        body: body.goal, payload: body, ownedPaths,
+      });
+      if (guard.blocked) {
+        json(res, 400, {
+          ok: false, blocked: true, code: guard.code, category: guard.category,
+          error: guard.reason, reason: guard.reason,
+        });
+        return;
+      }
       const requestedMode = ['auto', 'linked_window', 'dedicated_session'].includes(body.mode) ? body.mode : 'auto';
       let existing = store.findThread({ threadId: body.threadId, webChatPath: body.webChatPath });
       const resolvedMode = requestedMode === 'auto'

@@ -30,6 +30,13 @@ DEFAULT_ROLE_CHARTER = (
 _LAST_STATUS_CHARTER_HASH: Optional[str] = None
 
 
+class HubResponseError(RuntimeError):
+    def __init__(self, status: int, payload: dict[str, Any]):
+        super().__init__(str(payload.get("error") or payload.get("reason") or f"HTTP {status}"))
+        self.status = status
+        self.payload = payload
+
+
 def _data_dir() -> Path:
     override = os.environ.get("GEMINI_WEB_WORKFLOW_DATA_DIR", "").strip()
     if override:
@@ -81,6 +88,12 @@ def _request(
             raw = response.read()
     except HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:500]
+        try:
+            error_payload = json.loads(detail)
+        except (TypeError, ValueError):
+            error_payload = None
+        if exc.code == 400 and isinstance(error_payload, dict) and error_payload.get("blocked") is True:
+            raise HubResponseError(exc.code, error_payload) from exc
         if exc.code == 423:
             raise RuntimeError(
                 f"Gemini Web Workflow hub is emergency-stopped (HTTP 423): {detail or 'resume the workflow first'}"
@@ -109,6 +122,10 @@ def _json(value: Any) -> str:
 def _run(operation) -> str:
     try:
         return _json(operation())
+    except HubResponseError as exc:
+        if exc.payload.get("blocked") is True:
+            return _json(exc.payload)
+        return _json({"ok": False, "error": str(exc)})
     except Exception as exc:
         return _json({"ok": False, "error": str(exc)})
 

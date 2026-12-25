@@ -514,9 +514,11 @@ const firstTurn = relayContext.prependWebFirstTurnHeader("帮我排查一个构�
   alreadyBriefed: false,
 });
 assert.equal(firstTurn.injected, true);
-assert.equal(firstTurn.text, "[AGY已联·th:th-live-1 Web自评90%能力内(留10%余量)自闭环；前端视觉/改建调/重回归/重启派AGY，查路由调agy_workflow_status；切新窗续聊必调agy_workflow_send(kind=\"web_rollover\")传交接摘要，勿只贴文本]\n帮我排查一个构建问题");
+assert.equal(firstTurn.text, "[AGY已联·th:th-live-1 Web自评90%能力内(留10%余量)自闭环，禁派提交/推送/备份/微调等小活；前端视觉/改建调/重回归/重启派AGY，查路由调agy_workflow_status；切新窗续聊必调agy_workflow_send(kind=\"web_rollover\")传交接摘要，勿只贴文本]\n帮我排查一个构建问题");
 assert.ok(firstTurn.header.includes('kind="web_rollover"'), "first-turn header must teach web_rollover tool usage");
-assert.ok(firstTurn.header.length <= 150, "first-turn header must stay compact");
+assert.ok(firstTurn.header.includes("禁派提交/推送/备份/微调等小活"), "first-turn header must warn against small-task dispatch");
+assert.ok(relaySource.includes("禁派提交/推送/备份/微调等小活"), "relay source must carry the small-task guardrail line");
+assert.ok(firstTurn.header.length <= 165, "first-turn header must stay compact");
 const badgeBlockStart = relaySource.indexOf("const longContextActive = Boolean(");
 const badgeBlockEnd = relaySource.indexOf("const slotLabel", badgeBlockStart);
 const badgeBlock = relaySource.slice(badgeBlockStart, badgeBlockEnd);
