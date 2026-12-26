@@ -52,10 +52,10 @@ export function evaluateDispatchContract({ acceptance, ownedPaths } = {}) {
       : '',
   };
 }
-export const DEFAULT_WEB_SCOPE = '后端架构/审阅+90%能力内自闭环(文档/配置/可控改码单测/终审后常规commit+push与profile同步等收尾小活,留~10%余量,禁派小活与收尾推仓,前端视觉先出计划与交互预览拍板再派AGY落地;改前占租约;派单给目标/红线/验收/锚点且先删后加)';
-export const DEFAULT_AGY_SCOPE = '接前端视觉落地(按Web预览定案实机验收)与3问重活(多轮改建调/并行重回归/服务重启受限环境),误派小活可退回;拥施工前架构否决权(遇叠补丁/双真相源/只增不减/二次补丁未断根须暂停带减法方案打回);主脑定模保缓存,子代理同域复用/跨域污染即焚';
-export const DEFAULT_ROLE_CHARTER = 'Web:后端架构/审阅+90%能力内自闭环(留~10%余量,终审后常规commit/push/同步profile等收尾小活必须就地自闭环,禁派小活,前端视觉先出计划与交互预览拍板再派AGY落地;派单给目标/红线/验收/锚点,先删后加)。AGY:接前端视觉+3问重活(改建调/并行重回归/重启受限),误派小活可退回;拥施工前架构否决权(遇叠补丁/双真相源/只增不减/二次补丁须带减法方案打回);主脑定模保缓存,子代理同域复用/跨域污染即焚。错峰git;≤500/≤1500字;禁终态往返。';
-export const RELAY_CHARTER_LINE = '[分工与路由] Web自评90%能力内(留10%余量)自闭环(禁派提交/推送/备份/微调等小活,前端视觉先出计划/交互预览拍板再派AGY,先删后加); AGY接前端视觉落地与重活并拥施工前架构否决权(禁叠补丁,主脑定模保缓存,子代理污染即焚); 错峰git。≤500/≤1500字; 禁终态往返。';
+export const DEFAULT_WEB_SCOPE = '后端架构/审阅+90%能力内自闭环(文档/配置/可控改码单测/终审后常规commit+push与profile同步等收尾小活,留~10%余量,禁派小活与收尾推仓);前端按长板分工:Web主视觉设计/交互预览拍板(定稿源码原样落盘作唯一基准)+轻量静态微调;改前占租约;派单给目标/红线/验收/锚点且先删后加';
+export const DEFAULT_AGY_SCOPE = '前端按长板承接工程落地(严格按Web定稿源码1:1移植禁自由发挥改构图配色/接真实接口/跑全测/实机浏览器截图验收)与3问重活(多轮改建调/并行重回归/服务重启受限环境),误派小活可退回;拥施工前架构否决权(遇叠补丁/双真相源/只增不减/二次补丁未断根须暂停带减法方案打回);主脑定模保缓存,子代理同域复用/跨域污染即焚';
+export const DEFAULT_ROLE_CHARTER = 'Web:后端架构/审阅+90%能力内自闭环(留~10%余量,终审后常规commit/push/同步profile等收尾小活必须就地自闭环,禁派小活);前端主视觉设计/交互预览拍板(定稿源码落盘作唯一基准)+轻量微调;派单给目标/红线/验收/锚点,先删后加。AGY:接前端1:1工程落地(禁改定稿构图配色/接真接口/全测/实机截图)+3问重活(改建调/并行重回归/重启受限),误派小活可退回;拥施工前架构否决权(遇叠补丁/双真相源/只增不减/二次补丁须带减法方案打回);主脑定模保缓存,子代理同域复用/跨域污染即焚。错峰git;≤500/≤1500字;禁终态往返。';
+export const RELAY_CHARTER_LINE = '[分工与路由] Web自评90%能力内(留10%余量)自闭环(禁派提交/推送/备份/微调等小活;前端主视觉设计/交互预览定稿落盘+轻量微调,先删后加); AGY接前端1:1工程落地(接真接口/全测/实机截图,禁改定稿)与重活并拥架构否决权(禁叠补丁,主脑定模保缓存,子代理污染即焚); 错峰git。≤500/≤1500字; 禁终态往返。';
 export const CHARTER_HASH = createHash('sha256').update(DEFAULT_ROLE_CHARTER).digest('hex').slice(0, 12);
 export const NO_REPLY_KINDS = new Set(['fyi', 'ack', 'progress', 'closed']);
 
@@ -66,7 +66,7 @@ export function inferNeedsReply(kind, explicit) {
 
 export function buildRoleBrief(thread = {}) {
   const project = String(thread.project || '未命名').slice(0, 24);
-  return `【${project}】Web:自评90%能力内自闭环(留10%余量) | AGY:前端视觉/重活+架构否决(禁叠补丁) | 额度路由 | charter:${CHARTER_HASH}`.slice(0, 140);
+  return `【${project}】Web:架构/自闭环+前端视觉定稿 | AGY:前端1:1落地实机测/重活+架构否决 | 额度路由 | charter:${CHARTER_HASH}`.slice(0, 140);
 }
 
 function compactFilesLine(value) {
