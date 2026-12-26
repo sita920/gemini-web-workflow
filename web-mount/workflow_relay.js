@@ -816,7 +816,7 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
 
   const BRIEFED_PATHS_KEY = "gww_briefed_paths_v1";
   const NO_REPLY_KINDS = new Set(["fyi", "ack", "progress", "closed"]);
-  const CHARTER_LINE = "[分工与路由] Web自评90%能力内(留10%余量)自闭环(禁派提交/推送/备份/微调等小活;前端主视觉设计/交互预览定稿落盘+轻量微调,先删后加); AGY接前端1:1工程落地(接真接口/全测/实机截图,禁改定稿)与重活并拥架构否决权(禁叠补丁,主脑定模保缓存,子代理污染即焚); 错峰git。≤500/≤1500字; 禁终态往返。";
+  const CHARTER_LINE = "[双端分工] Web：架构审阅、前端视觉/交互预览定稿+90%能力内自闭环（禁派提交/推送/备份/微调等小活）。AGY：前端按定稿1:1工程落地与实机验收、多轮排障/构建/重回归/服务重启；误派小活可退回，遇叠补丁/双真相源拥架构否决权。错峰git；≤500/≤1500字；终态禁往返。";
 
   function isNoReply(message, policy = null) {
     if (message?.needsReply === false) return true;
@@ -2882,18 +2882,22 @@ if (!globalThis.__GEMINI_WEB_WORKFLOW_RELAY__) {
     }
   }
 
-  function buildWebFirstTurnHeader({ thread } = {}) {
+  function buildWebFirstTurnHeader({ thread, relayPolicy } = {}) {
     if (!thread || !isActiveSlot(thread)) return "";
     const tid = String(thread.threadId || thread.id || "").trim();
     const agyId = String(thread.agyConversationId || "").trim();
     if (!tid || !agyId) return "";
-    return `[AGY已联·th:${tid} Web自评90%能力内(留10%余量)自闭环，禁派提交/推送/备份/微调等小活；前端Web定稿/AGY落地，重活派AGY，查路由调agy_workflow_status；切新窗续聊必调agy_workflow_send(kind="web_rollover")传交接摘要，勿只贴文本]`;
+    const policyLine = String(relayPolicy?.charterLine || "").replace(/^\[[^\]]+\]\s*/, "").trim();
+    const charterBrief = policyLine && policyLine.length <= 100
+      ? policyLine
+      : "Web自评90%能力内自闭环，禁派提交/推送/备份/微调等小活；前端Web定稿、AGY按定稿1:1落地，重活派AGY并拥架构否决权";
+    return `[AGY已联·th:${tid} ${charterBrief}；查路由调agy_workflow_status；切新窗必调agy_workflow_send(kind="web_rollover")传摘要]`;
   }
 
   function prependWebFirstTurnHeader(rawText, { thread, relayPolicy, alreadyBriefed = false } = {}) {
     const text = String(rawText || "");
     if (!text.trim() || alreadyBriefed) return { text, injected: false };
-    if (/^\s*(\[AGY已联|\[已结对 AGY|\[分工与路由\]|\[Antigravity 回执\])/.test(text)) {
+    if (/^\s*(\[AGY已联|\[已结对 AGY|\[双端分工\]|\[分工与路由\]|\[Antigravity 回执\])/.test(text)) {
       return { text, injected: false, alreadyHasHeader: true };
     }
     const header = buildWebFirstTurnHeader({ thread, relayPolicy });

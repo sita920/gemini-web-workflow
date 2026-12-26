@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHubServer } from '../server/hub-daemon.mjs';
 import { WorkflowStore, DEFAULT_SETTINGS, normalizePath, normalizeWebChatPath, pathsOverlap, resolveLeasePath, atomicWriteFile } from '../server/store.mjs';
-import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, DEFAULT_WEB_SCOPE, DEFAULT_AGY_SCOPE, inferNeedsReply, buildRoleBrief, buildRelayPolicy, renderReceipt } from '../server/protocol.mjs';
+import { DEFAULT_ROLE_CHARTER, CHARTER_HASH, MAX_MESSAGE_BODY_CHARS, DEFAULT_WEB_SCOPE, DEFAULT_AGY_SCOPE, inferNeedsReply, buildRoleBrief, buildRelayPolicy, evaluateWebSmallTaskGuard, renderReceipt } from '../server/protocol.mjs';
 import { evaluateRouting, readControlMcpUsage, resetControlUsageCache } from '../server/quota.mjs';
 import { normalizeReduxQuota, readAgyReduxQuota, resetAgyQuotaReaderCache, maybeSyncAgyReduxQuota, parseAgyConversationFromUrl, readFocusedAgyWindow, discoverAgyLsSession, openAgyConversationWindow, buildAgyConversationUrl } from '../server/agy-quota-reader.mjs';
 import { createAgyClient } from '../server/agy-client.mjs';
@@ -119,6 +119,30 @@ assert.equal(dualMode(80, 10).mode, 'web_heavy');
 assert.equal(dualMode(33, 67).mode, 'agy_heavy');
 assert.equal(dualMode(60, 60).mode, 'balanced');
 assert.equal(dualMode(80, 30).recommendedAgyModel, 'flash');
+const legacyBase = () => ({
+  web: { pct5h: 100, pctWeekly: 100, burn5h: [], burnWeekly: [] },
+  agy: { pct5h: 100, pctWeekly: 100, burn5h: [], burnWeekly: [] },
+});
+const legacyUsage = { calls3h: 0, estTokens3h: 0, heavy: false };
+const legacyBalanced = evaluateRouting({ quotaState: legacyBase(), snapshot: { available: false }, now: quotaNow, mcpUsage3h: legacyUsage });
+assert.equal(legacyBalanced.mode, 'balanced');
+assert.equal(legacyBalanced.label, '均衡');
+const legacyHeavy = evaluateRouting({ quotaState: legacyBase(), snapshot: { available: false }, now: quotaNow, mcpUsage3h: { calls3h: 90, estTokens3h: 9000, heavy: true } });
+assert.equal(legacyHeavy.mode, 'agy_heavy');
+assert.equal(legacyHeavy.label, 'AGY主力');
+const legacyBusy = evaluateRouting({ quotaState: legacyBase(), snapshot: { available: true, runningCount: 2, anomalyCount: 0, usedPct: 10 }, now: quotaNow, mcpUsage3h: legacyUsage });
+assert.equal(legacyBusy.mode, 'web_heavy');
+assert.equal(legacyBusy.label, 'Web主力');
+const legacyLimitedQuota = legacyBase();
+legacyLimitedQuota.agyRateLimitedUntil = new Date(quotaNow + 10 * 60_000).toISOString();
+legacyLimitedQuota.webBurnTimestamps = Array.from({ length: 24 }, (_, i) => quotaNow - i * 1000);
+const legacyConserve = evaluateRouting({ quotaState: legacyLimitedQuota, snapshot: { available: false }, now: quotaNow, mcpUsage3h: legacyUsage });
+assert.equal(legacyConserve.mode, 'conserve');
+assert.equal(legacyConserve.label, '双端保守');
+for (const legacyResult of [legacyBalanced, legacyHeavy, legacyBusy, legacyConserve]) {
+  assert.match(legacyResult.hint, /额度倾斜只调重活分担，不打破小活就地收口底线；已绑定AGY主脑不中途切模/);
+  assert.equal(legacyResult.hint.includes('能力驱动默认分工'), false);
+}
 const halfWindow = new Date(quotaNow - 2.5 * 3600_000).toISOString();
 const rebound = evaluateRouting({
   quotaState: {
@@ -395,6 +419,7 @@ try {
     '同步 agy-profile 配置备份仓',
     '核对状态 检查工作区干净',
     '规则微调 更新 README 文案',
+    '按现有架构更新文档并提交',
   ];
   for (const smallText of blockedSmallTasks) {
     const blockedDispatch = await api('/api/tasks/dispatch-agy', {
@@ -434,6 +459,25 @@ try {
   });
   assert.equal(heavyRegressionDispatch.status, 200);
   assert.equal(heavyRegressionDispatch.json.ok, true);
+
+  // Allowed: frontend/ path is heavy even without visual keywords; acceptance "工作区干净" alone is not a small task.
+  const heavyFrontendDirDispatch = await api('/api/tasks/dispatch-agy', {
+    method: 'POST',
+    body: { project: 'guard-heavy-frontend', projectRoot: 'C:/Repo', title: '实现页面', goal: '按定稿实现页面', ownedPaths: ['C:/Repo/frontend/App.tsx'] },
+  });
+  assert.equal(heavyFrontendDirDispatch.status, 200);
+  assert.equal(heavyFrontendDirDispatch.json.ok, true);
+  await api('/api/leases/release', { method: 'POST', body: { threadId: heavyFrontendDirDispatch.json.thread.id, owner: 'agy' } });
+  const acceptanceOnly = evaluateWebSmallTaskGuard({
+    from: 'web', to: 'agy', kind: 'task_dispatch', title: '实现功能', body: '完成实现',
+    payload: { acceptance: ['确认工作区干净'] },
+  });
+  assert.equal(acceptanceOnly.blocked, false);
+  const architectureSmall = evaluateWebSmallTaskGuard({
+    from: 'web', to: 'agy', kind: 'task_dispatch', title: '按现有架构更新文档并提交', body: '按现有架构更新文档并提交',
+  });
+  assert.equal(architectureSmall.blocked, true);
+  assert.equal(architectureSmall.code, 'SMALL_TASK_BLOCKED');
 
   // Allowed: exempt message kinds pass even when body mentions commit/push.
   for (const exemptKind of ['web_rollover', 'fyi', 'ack', 'closed']) {
@@ -1055,6 +1099,17 @@ try {
   assert.equal(autoModelDispatch.json.task.model, 'flash');
   assert.equal(autoModelDispatch.json.contract.ok, false);
   assert.deepEqual(autoModelDispatch.json.contract.missing, ['acceptance', 'ownedPaths']);
+  const linkedNoDowngrade = await api('/api/tasks/dispatch-agy', {
+    method: 'POST',
+    body: {
+      threadId: linkedId, project: 'linked', mode: 'linked_window',
+      title: '前端1:1工程落地与实机验收', goal: '按定稿完成前端1:1工程落地并实机验收',
+    },
+  });
+  assert.equal(linkedNoDowngrade.status, 200);
+  assert.equal(linkedNoDowngrade.json.mode, 'linked_window');
+  assert.notEqual(linkedNoDowngrade.json.task.model, 'flash');
+  assert.equal(linkedNoDowngrade.json.task.model, store.settings.defaultAgyModel);
   assert.match(autoModelDispatch.json.contractWarning, /acceptance.*ownedPaths/);
   const explicitModelDispatch = await api('/api/tasks/dispatch-agy', {
     method: 'POST',

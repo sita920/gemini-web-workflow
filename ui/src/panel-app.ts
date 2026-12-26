@@ -2363,8 +2363,8 @@ function demoSnapshot(): Snapshot {
     routing: {
       mode: "web_heavy",
       label: "Web主力",
-      hint: "AGY近期触发限流：Web主动承接更多顺手编码与重构，AGY仅做构建/受限目录并降档flash",
-      reason: "AGY近期触发限流：Web主动承接更多顺手编码与重构，AGY仅做构建/受限目录并降档flash",
+      hint: "AGY额度紧张/限流：Web主力承接；已绑定AGY主脑不中途切模保缓存，新独立会话降档flash。",
+      reason: "AGY额度紧张/限流：Web主力承接；已绑定AGY主脑不中途切模保缓存，新独立会话降档flash。",
       recommendedAgyModel: "flash",
       highContextWarning: "当前AGY窗口上下文已达82%，重型任务建议新开dedicated_session或先/compact",
       agy: { usedPct: 82, rateLimited: false, available: true, runningCount: 1 },

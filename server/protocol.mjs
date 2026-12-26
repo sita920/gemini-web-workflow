@@ -52,10 +52,10 @@ export function evaluateDispatchContract({ acceptance, ownedPaths } = {}) {
       : '',
   };
 }
-export const DEFAULT_WEB_SCOPE = '后端架构/审阅+90%能力内自闭环(文档/配置/可控改码单测/终审后常规commit+push与profile同步等收尾小活,留~10%余量,禁派小活与收尾推仓);前端按长板分工:Web主视觉设计/交互预览拍板(定稿源码原样落盘作唯一基准)+轻量静态微调;改前占租约;派单给目标/红线/验收/锚点且先删后加';
-export const DEFAULT_AGY_SCOPE = '前端按长板承接工程落地(严格按Web定稿源码1:1移植禁自由发挥改构图配色/接真实接口/跑全测/实机浏览器截图验收)与3问重活(多轮改建调/并行重回归/服务重启受限环境),误派小活可退回;拥施工前架构否决权(遇叠补丁/双真相源/只增不减/二次补丁未断根须暂停带减法方案打回);主脑定模保缓存,子代理同域复用/跨域污染即焚';
-export const DEFAULT_ROLE_CHARTER = 'Web:后端架构/审阅+90%能力内自闭环(留~10%余量,终审后常规commit/push/同步profile等收尾小活必须就地自闭环,禁派小活);前端主视觉设计/交互预览拍板(定稿源码落盘作唯一基准)+轻量微调;派单给目标/红线/验收/锚点,先删后加。AGY:接前端1:1工程落地(禁改定稿构图配色/接真接口/全测/实机截图)+3问重活(改建调/并行重回归/重启受限),误派小活可退回;拥施工前架构否决权(遇叠补丁/双真相源/只增不减/二次补丁须带减法方案打回);主脑定模保缓存,子代理同域复用/跨域污染即焚。错峰git;≤500/≤1500字;禁终态往返。';
-export const RELAY_CHARTER_LINE = '[分工与路由] Web自评90%能力内(留10%余量)自闭环(禁派提交/推送/备份/微调等小活;前端主视觉设计/交互预览定稿落盘+轻量微调,先删后加); AGY接前端1:1工程落地(接真接口/全测/实机截图,禁改定稿)与重活并拥架构否决权(禁叠补丁,主脑定模保缓存,子代理污染即焚); 错峰git。≤500/≤1500字; 禁终态往返。';
+export const DEFAULT_WEB_SCOPE = '负责架构设计、调研审阅、前端视觉与交互预览定稿（定稿源码落盘作唯一基准）及90%能力内自闭环（留~10%余量；常规改码、单测、文档规则、终审后commit/push与配置备份同步均须就地完成，严禁派小活）；改前占租约；派单给目标/红线/验收/锚点，遵循先删后加';
+export const DEFAULT_AGY_SCOPE = '承接前端按定稿1:1工程落地（禁改构图配色，负责接真接口/全测/实机浏览器验收）及重型闭环（多轮改建调、重排障、并行重回归、服务重启与扩展/受限目录）；误派小活直接退回；拥施工前架构否决权（遇叠补丁/双真相源/只增不减/二次补丁未断根须先带减法方案打回）；主脑定模保缓存，子代理同域复用、污染即焚';
+export const DEFAULT_ROLE_CHARTER = 'Web：架构审阅、前端视觉与交互预览定稿（定稿源码落盘作唯一基准）+90%能力内自闭环（留~10%余量；常规改码/单测/文档规则/终审后commit+push与配置备份同步均就地完成，严禁派小活）；派单给目标/验收/锚点，先删后加。AGY：前端按定稿1:1工程落地（禁改构图配色，接真接口/全测/实机截图验收）+重型闭环（多轮改建调/重排障/并行重回归/服务重启/扩展与受限目录），误派小活直接退回；拥施工前架构否决权（遇叠补丁/双真相源/只增不减须先带减法方案打回）；主脑定模保缓存，子代理污染即焚。错峰git；≤500/≤1500字；终态禁往返。';
+export const RELAY_CHARTER_LINE = '[双端分工] Web：架构审阅、前端视觉/交互预览定稿+90%能力内自闭环（提交/推送/备份/状态核对/文档微调均就地完成，禁派小活）。AGY：前端按定稿1:1工程落地与实机验收、多轮排障/构建/重回归/服务重启；误派小活可退回，遇叠补丁/双真相源拥架构否决权。错峰git；≤500/≤1500字；终态禁往返。';
 export const CHARTER_HASH = createHash('sha256').update(DEFAULT_ROLE_CHARTER).digest('hex').slice(0, 12);
 export const NO_REPLY_KINDS = new Set(['fyi', 'ack', 'progress', 'closed']);
 
@@ -66,7 +66,7 @@ export function inferNeedsReply(kind, explicit) {
 
 export function buildRoleBrief(thread = {}) {
   const project = String(thread.project || '未命名').slice(0, 24);
-  return `【${project}】Web:架构/自闭环+前端视觉定稿 | AGY:前端1:1落地实机测/重活+架构否决 | 额度路由 | charter:${CHARTER_HASH}`.slice(0, 140);
+  return `【${project}】Web:架构审阅/视觉与交互定稿+小活自闭环 | AGY:定稿1:1落地/实机验收+重活+架构否决 | 额度路由 | charter:${CHARTER_HASH}`.slice(0, 140);
 }
 
 function compactFilesLine(value) {
@@ -131,8 +131,8 @@ export function renderReceipt(message, { maxChars = RECEIPT_MAX_CHARS } = {}) {
 }
 
 const FORCE_AGY_RE = /(?:force[_-]?agy|\[force-agy\]|强制派\s*agy|强制交\s*agy|豁免小活|强制转派)/i;
-const HEAVY_PATH_RE = /(^|[\\/])(web-mount|ui|extension-chromium)([\\/]|$)|\.(html|css|scss|tsx|jsx|vue|svelte)$/i;
-const HEAVY_TEXT_RE = /(?:前端|视觉|样式|布局|交互|浮窗|弹窗|面板|扩展壳|浏览器验收|重回归|全量回归|多步排查|深度排查|根因排查|排障|重启|热重启|启动服务|构建|编译|打包|esbuild|npm\s+run\s+build|架构|重做|硬护栏|硬拦截|并行编排|受限目录|web-mount|workflow_relay|panel-app)/i;
+const HEAVY_PATH_RE = /(^|[\\/])(web-mount|ui|extension-chromium|frontend)([\\/]|$)|(^|[\\/])capsule\.mjs$|\.(html|css|scss|tsx|jsx|vue|svelte)$/i;
+const HEAVY_TEXT_RE = /(?:前端|视觉|样式|布局|交互|浮窗|弹窗|面板|扩展壳|浏览器验收|重回归|全量回归|多步排查|深度排查|根因排查|排障|重启|热重启|启动服务|构建|编译|打包|esbuild|npm\s+run\s+build|架构重构|架构重做|重构|重做|硬护栏|硬拦截|并行编排|受限目录|web-mount|workflow_relay|panel-app)/i;
 const SMALL_TASK_RULES = [
   {
     category: 'git_commit_push',
@@ -148,7 +148,7 @@ const SMALL_TASK_RULES = [
   },
   {
     category: 'minor_doc_rule_tweak',
-    re: /(?:规则微调|文档微调|微调文案|小改文档|更新\s*readme|改下\s*readme|改一下文档|改下文案|文案微调|规则文档微调|微调规则)/i,
+    re: /(?:规则微调|文档微调|微调文案|小改文档|更新文档|更新\s*readme|改下\s*readme|改一下文档|改下文案|文案微调|规则文档微调|微调规则)/i,
   },
 ];
 
@@ -191,14 +191,14 @@ export function evaluateWebSmallTaskGuard({ from, to, kind, title, body, payload
   if (HEAVY_TEXT_RE.test(heavyText)) {
     return { blocked: false };
   }
-  const smallText = [title, body, payloadText].map(guardText).join('\n');
+  const smallText = [title, body].map(guardText).join('\n');
   for (const rule of SMALL_TASK_RULES) {
     if (rule.re.test(smallText)) {
       return {
         blocked: true,
         code: 'SMALL_TASK_BLOCKED',
         category: rule.category,
-        reason: `检测到小活（${rule.category}）：请 Web 就地完成，勿派 AGY；确需强制转派请在标题/正文加 [force-agy]。`,
+        reason: `检测到小活（${rule.category}）：提交/推送/备份/状态核对/文档微调请由 Web 就地自闭环，勿派 AGY；确需强制转派请加 [force-agy]。`,
       };
     }
   }

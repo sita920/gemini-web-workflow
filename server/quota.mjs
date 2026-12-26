@@ -1,4 +1,4 @@
-﻿import { createHash } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
@@ -208,13 +208,14 @@ function modeLabel(mode) {
 }
 
 function modeHint(mode, recommendedModel = 'pro') {
+  const shared = '额度倾斜只调重活分担，不打破小活就地收口底线；已绑定AGY主脑不中途切模。';
   return {
-    conserve: '双端额度均紧张：仅处理P0阻塞，合并批处理，新会话可降档flash并减少往返。',
+    conserve: `双端额度紧张：仅处理P0阻塞并合并批处理；${shared}新独立会话可降档flash。`,
     web_heavy: recommendedModel === 'flash'
-      ? 'AGY额度紧张/限流：Web主力承接；已绑定AGY主脑不中途切模保缓存，新独立会话降档flash。'
-      : 'AGY相对偏紧：Web优先承接(含前端视觉定稿与轻量微调)，AGY聚焦前端工程落地实机测与必要重活（主脑定模保缓存，重活交子代理）。',
-    agy_heavy: 'Web额度紧张：成块重活与批处理整包交AGY，查状态/微调/常规提交等1-2步小活仍由Web就地收口。',
-    balanced: '双端额度均衡：按能力边界正常分工（Web自评90%能力内自闭环+前端视觉定稿/轻量微调，AGY接前端1:1落地实机测与重活+架构否决）。',
+      ? `AGY额度紧张/限流：Web主力承接；${shared}新独立会话降档flash。`
+      : `AGY相对偏紧：Web主力承接；${shared}`,
+    agy_heavy: `Web额度紧张：成块重活与批处理整包交AGY，查状态/微调/常规提交等1-2步小活仍由Web就地收口；${shared}`,
+    balanced: `双端额度均衡：按能力边界正常分工；${shared}`,
   }[mode];
 }
 
@@ -290,16 +291,18 @@ function evaluateLegacyRouting({ quotaState = {}, snapshot = { available: false 
   const mcpHeavy = Boolean(usage?.heavy);
   const webWeeklyLow = Number(webPctWeekly) <= WEB_WEEKLY_LOW_PCT;
   let mode = 'balanced';
-  let label = '均衡';
-  let hint = '能力驱动默认分工：Web主力开发(留10%冗余)，AGY专攻排障/构建/并行/受限目录';
   let recommendedAgyModel = 'pro';
   if (agyRateLimited && webHeavyBurn) {
-    mode = 'conserve'; label = '双端省流'; hint = 'AGY限流且Web高强度消耗：仅处理P0阻塞，合并批处理，AGY优先降档flash/dsh'; recommendedAgyModel = 'flash';
+    mode = 'conserve';
+    recommendedAgyModel = 'flash';
   } else if (agyRateLimited || agyBusy) {
-    mode = 'web_heavy'; label = 'Web主力'; hint = agyRateLimited ? 'AGY近期触发限流：Web主动承接更多顺手编码与重构，AGY仅做构建/受限目录并降档flash' : 'AGY高并发/高异常负载：Web优先承接顺手开发，减少AGY队列积压'; recommendedAgyModel = 'flash';
+    mode = 'web_heavy';
+    recommendedAgyModel = 'flash';
   } else if (mcpHeavy || webWeeklyLow || (webHeavyBurn && (!snapshot?.available || (!agyHighContext && (Number(snapshot.runningCount) || 0) === 0)))) {
-    mode = 'agy_heavy'; label = 'AGY分担'; hint = mcpHeavy ? '近3h MCP调用/令牌消耗偏高：成块重活与批处理分摊给AGY，1-2步小活仍由Web就地收口' : 'Web近3h高强度消耗且AGY空闲：Web单轮打包指令省轮次，可批处理编码/单测分摊给AGY'; recommendedAgyModel = 'pro';
+    mode = 'agy_heavy';
   }
+  const label = modeLabel(mode);
+  const hint = modeHint(mode, recommendedAgyModel);
   return { mode, label, hint, recommendedAgyModel, agyRateLimited, agyBusy, agyHighContext, webBurn3h, webBurn24h, webHeavyBurn };
 }
 

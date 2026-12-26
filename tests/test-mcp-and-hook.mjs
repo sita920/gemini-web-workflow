@@ -269,6 +269,8 @@ try {
   assert.equal(linkedHook.injectSteps.length, 1);
   assert.match(linkedHook.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW CHARTER/);
   assert.match(linkedHook.injectSteps[0].systemMessage.systemMessage, /WEB-WORKFLOW PAIRED/);
+  assert.match(linkedHook.injectSteps[0].systemMessage.systemMessage, /\[WEB-WORKFLOW PAIRED\] Paired 1:1 with Gemini Web/);
+  assert.doesNotMatch(linkedHook.injectSteps[0].systemMessage.systemMessage, /Apply \[WEB-WORKFLOW CHARTER\]/);
   assert.match(linkedHook.injectSteps[0].systemMessage.systemMessage, /Unread handoff/);
   assert.match(linkedHook.injectSteps[0].systemMessage.systemMessage, /soft lease/i);
   assert.equal(linkedHook.terminationBehavior, '');

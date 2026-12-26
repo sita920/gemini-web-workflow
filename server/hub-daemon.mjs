@@ -1449,7 +1449,12 @@ export function createHubServer(options = {}) {
         ? (routing.recommendedAgyModel || 'flash')
         : (store.settings.defaultAgyModel || 'pro');
       const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
-      const model = requestedModel && requestedModel.toLowerCase() !== 'auto' ? requestedModel : adaptiveModel;
+      const explicitModel = requestedModel && requestedModel.toLowerCase() !== 'auto' ? requestedModel : '';
+      const linkedModel = (existing && typeof existing.model === 'string' && existing.model.trim())
+        || (thread && typeof thread.model === 'string' && thread.model.trim())
+        || store.settings.defaultAgyModel
+        || 'pro';
+      const model = explicitModel || (resolvedMode === 'linked_window' ? linkedModel : adaptiveModel);
       const task = store.createTask({
         threadId: thread.id,
         project: body.project,

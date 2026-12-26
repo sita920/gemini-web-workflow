@@ -23,9 +23,12 @@ TOOLS = {
     "agy_workflow_claim_lease",
 }
 DEFAULT_ROLE_CHARTER = (
-    "Web: backend arch/review & self-close within 90% capability (~10% headroom; no small tasks to AGY; no frontend UI lead; subtract-before-add). "
-    "AGY: frontend UI + heavy debug/tests/restarts; pre-flight veto on patch stacking/dual truth/bloat; fixed lead, dispose polluted/one-shot subagents. "
-    "<=500/<=1500; no ping-pong."
+    "Web：架构审阅、前端视觉与交互预览定稿（定稿源码落盘作唯一基准）+90%能力内自闭环"
+    "（留~10%余量；常规改码/单测/文档规则/终审后commit+push与配置备份同步均就地完成，严禁派小活）；"
+    "派单给目标/验收/锚点，先删后加。AGY：前端按定稿1:1工程落地（禁改构图配色，接真接口/全测/实机截图验收）"
+    "+重型闭环（多轮改建调/重排障/并行重回归/服务重启/扩展与受限目录），误派小活直接退回；"
+    "拥施工前架构否决权（遇叠补丁/双真相源/只增不减须先带减法方案打回）；主脑定模保缓存，子代理污染即焚。"
+    "错峰git；≤500/≤1500字；终态禁往返。"
 )
 _LAST_STATUS_CHARTER_HASH: Optional[str] = None
 
@@ -443,7 +446,7 @@ class AgyWorkflowPlugin:
                                   constraints: list[str] | None = None,
                                   acceptance: list[str] | None = None, chat_path: str = "",
                                   thread_id: str = "") -> str:
-            """Dispatch a heavy implementation goal to the local Antigravity executor."""
+            """Web 负责视觉定稿与小活自闭环；AGY 负责定稿1:1工程落地/实机验收与重活，禁派提交/推送/备份等小活。"""
             return _run(lambda: _dispatch(
                 ctx, project, title, goal, mode, model, owned_paths, constraints, acceptance,
                 chat_path, thread_id,
@@ -455,7 +458,7 @@ class AgyWorkflowPlugin:
                               needs_reply: Optional[bool] = None,
                               title: str = "",
                               dedupe_key: str = "") -> str:
-            """Send a workflow message (<=500 chars, reports <=1500). For rollover/switch to a new chat (切新窗/换新对话续聊), MUST call kind="web_rollover" with a concise handoff summary; never only paste a handoff document."""
+            """发消息/切窗用 web_rollover；Web 负责视觉定稿与小活自闭环，AGY 负责定稿1:1工程落地/实机验收与重活，禁派提交/推送/备份等小活。"""
             return _run(lambda: _send(
                 ctx, project, thread_id, message, kind, owned_paths, needs_reply, title, dedupe_key,
             ))

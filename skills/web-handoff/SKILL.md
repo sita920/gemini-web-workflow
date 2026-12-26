@@ -5,8 +5,8 @@ description: Execute a Web-to-AGY handoff with pre-flight architecture veto, sof
 
 # Web Handoff
 
-1. Read work via `workflow_get_inbox` (`autoAck: true`) and check `routing` from `workflow_status` / hook injection.
-2. **Pre-Flight Gate**: Reject trivial small tasks. **Architecture Veto**: Before editing, pause and return a leaner alternative via `workflow_send_to_web` if the plan stacks patches/fallbacks onto existing debt, duplicates a source of truth, bloats code without removing dead logic, or patches the same bug a 3rd time.
-3. Claim paths with `workflow_claim_lease`; respect active Web leases and stagger `git commit/push` or full test runs.
-4. Adapt to `routing` (keep AGY lead model fixed for KV cache; tune batching/worker tier; dispose polluted or one-shot subagents). Report 429 via `workflow_report_rate_limit`.
+1. Read work via `workflow_get_inbox` (`autoAck: true`) and check `routing` from `workflow_status` / hook.
+2. **Pre-Flight Gate**: Reject small tasks (commit/push/backup/status/doc tweaks). **Architecture Veto**: Pause and return a leaner plan via `workflow_send_to_web` if it stacks patches, duplicates truth, bloats without deleting dead code, or patches the same bug a 3rd time.
+3. Claim paths with `workflow_claim_lease`; respect Web leases and stagger `git commit/push` or full tests.
+4. Frontend: Web signs off visual/preview; AGY ports 1:1 with real APIs, full tests & browser verify. Keep AGY lead model fixed for KV cache; dispose polluted/one-shot subagents. Report 429 via `workflow_report_rate_limit`.
 5. Close via `workflow_complete_task` (logs by path; justify net line growth) and release leases. Skip ping-pong on `needsReply: false`, terminal PASS, or single-step progress.

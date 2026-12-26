@@ -268,8 +268,8 @@ async function main(input) {
   }
   if (needsRoleBrief) {
     parts.push(periodicRemind && !needsCharter
-      ? `[WEB-WORKFLOW PAIRED] Reminder: paired 1:1 with Gemini Web (${currentWebPath}, thread ${thread.id}). Apply the active workflow charter (incl. pre-flight veto) and report via workflow_complete_task or workflow_send_to_web.`
-      : `[WEB-WORKFLOW PAIRED] Paired 1:1 with Gemini Web (${currentWebPath}, thread ${thread.id}). Apply [WEB-WORKFLOW CHARTER] above (including pre-flight architecture veto) and report via workflow_complete_task or workflow_send_to_web (plain text is NOT auto-relayed to Web).`);
+      ? `[WEB-WORKFLOW PAIRED] Reminder: paired 1:1 with Gemini Web (${currentWebPath}, thread ${thread.id}); report via workflow_complete_task or workflow_send_to_web.`
+      : `[WEB-WORKFLOW PAIRED] Paired 1:1 with Gemini Web (${currentWebPath}, thread ${thread.id}); report via workflow_complete_task or workflow_send_to_web (plain text is NOT auto-relayed to Web).`);
   }
   if (routingChanged || (routing.mode !== 'balanced' && unreadChanged)) {
     parts.push(`[WEB-WORKFLOW ROUTING] [${routing.mode}] ${routing.hint}`);
